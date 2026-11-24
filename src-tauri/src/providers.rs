@@ -355,6 +355,33 @@ pub fn delegation_env(api_key: &str) -> Vec<(String, String)> {
     v
 }
 
+/// 小到「连一句招呼都放不下」的上下文上限阈值。**只做提示，不据此改任何配置。**
+///
+/// 参照：真实一轮的系统提示 + 技能清单 + CLAUDE.md 通常 1 万 token 上下 —— 4000 这种值
+/// 会让每个会话在发请求前就被 Claude Code 本地判死（2026-11-23 实拍，`Prompt is too long`）。
+pub const LOW_CONTEXT_TOKENS: u32 = 32_000;
+
+/// 只读探针：`~/.claude/settings.json` 里是不是被人写死了一个很小的上下文上限。
+///
+/// 返回 `(文件路径, 键名, 原值)`，**只读、不改** —— 那个值是用户的配置，U-King 这边
+/// 只负责在他撞上 `Prompt is too long` 时说清楚是它、在哪，不做静默修正
+/// （[`apply_claude`] 的「用户自配的键让路」是同一条纪律）。
+///
+/// 读不到 / 解析不了 / 值是正常大小 → `None`（**不许把「没看到」说成「没问题」**，
+/// 调用方拿 None 时保持原来的报错行为）。
+pub fn claude_context_limit_probe() -> Option<(String, String, String)> {
+    let path = claude_settings_path();
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let val = v.get("env")?.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")?.as_str()?;
+    let n: u32 = val.trim().parse().ok()?;
+    if n >= LOW_CONTEXT_TOKENS {
+        return None;
+    }
+    // 回**原值**（不 trim）：界面上要给客户看的就是文件里那一串，方便他对着一字不差地改。
+    Some((path.display().to_string(), "CLAUDE_CODE_MAX_CONTEXT_TOKENS".into(), val.to_string()))
+}
+
 /// 这一轮（对某个大脑）是不是虾盘云委托：`delegation_env` 对**这个工具**真注了 env 才算。
 ///
 /// 🔴 判据必须按工具分开 —— `delegation_env` 返回的列表是 claude 半边 + codex 半边拼的，
@@ -375,7 +402,7 @@ fn builtin_providers() -> Vec<ProviderPreset> {
         ProviderPreset {
             id: "xiapan".into(),
             name: "虾盘云（U-King 内置）".into(),
-            summary: "开箱即用，国内直连。默认 DeepSeek-V4 Flash（快·稳·省，聊天不卡不断），要满血推理在「换模型」里切 Pro；Codex 默认走 DeepSeek 省钱路由（GPT-5.3-Codex 等海外模型价格贵几十倍：可自选模型直连，或联系客服对接）。".into(),
+            summary: "开箱即用，国内直连。默认 DeepSeek-V4.1 Flash（快·稳·省，聊天不卡不断），要满血推理在「换模型」里切 Pro；Codex 默认走 DeepSeek 省钱路由（GPT-5.3-Codex 等海外模型价格贵几十倍：可自选模型直连，或联系客服对接）。".into(),
             // ⚠️ 必须用 api.u-claw.org.cn（国内镜像）：裸 api.u-claw.org 国内 GFW SNI reset，
             // 客户机连不上（pc-*** 2026-06-17 实测 HTTP 000）。镜像反代新加坡，chat/作图/余额全功能。
             openai_base: "https://api.u-claw.org.cn/v1".into(),
@@ -418,28 +445,12 @@ fn builtin_providers() -> Vec<ProviderPreset> {
             summary: "国内最快最便宜，需自行注册拿 Key。官方支持 Claude Code 和 Codex 接入。".into(),
             openai_base: "https://api.deepseek.com/v1".into(),
             anthropic_base: Some("https://api.deepseek.com/anthropic".into()),
-            // deepseek-chat/deepseek-reasoner 官方 2026/07/24 弃用且无兜底 → 用现役 v4 名字
-            model: "deepseek-v4-flash".into(),
-            small_model: "deepseek-v4-flash".into(),
-            // ★ Codex 可用（2026-08-11 在客户机 pc-*** 用他自己的 Key 实测）。
-            //
-            // 这里曾经写着「DeepSeek 官方无 /v1/responses，新版 Codex 接不了」——
-            // 那句在 2026-07-31 之前是对的，之后就过期了：官方那天上线 V4-Flash 正式版，
-            // **原生支持 OpenAI Responses API**，Codex CLI / 桌面 App / VS Code 扩展直连即可，
-            // 不再需要本地翻译代理（`codex_proxy.rs` 那条路是那段空窗期的唯一解法）。
-            //
-            // 实测（客户机 curl，我们写出去的配置原样打）：
-            //   /v1/responses + deepseek-v4-flash            → 200 ✅（带不带 /v1 都通）
-            //   再加 store:false / 我们那个自定义头          → 200 ✅（两个额外键都不碍事）
-            //   /v1/responses + deepseek-v4-pro              → 400 ❌ 官方原话：
-            //     "Codex integration with deepseek-v4-pro will be available starting
-            //      early August 2026. Please use deepseek-v4-flash instead for now."
-            //
-            // 🔴 所以 `codex_model` **显式钉死 flash，不能留空**。留空会回退到 `model` ——
-            // 今天两者恰好相同，但哪天有人把 `model` 升成 v4-pro（很有诱惑力，它更强），
-            // Codex 就会**静默 400**，而 Claude Code 那条链路照常能用，
-            // 排查的人根本想不到是被隔壁一行改坏的。v4-pro 的 Codex 支持上线后再改这里。
-            codex_model: "deepseek-v4-flash".into(),
+            // 官方推荐 Flash 别名：https://api-docs.deepseek.com/zh-cn/quick_start/your_first_api_call
+            model: "deepseek-flash".into(),
+            small_model: "deepseek-flash".into(),
+            // Codex 使用官方 Responses API 指南中的 Flash 模型。
+            // https://api-docs.deepseek.com/zh-cn/guides/responses_api
+            codex_model: "deepseek-flash".into(),
             codex_wire_api: WIRE_API.into(),
             key_url: "https://platform.deepseek.com/api_keys".into(),
             key_hint: "sk- 开头".into(),
@@ -1635,6 +1646,11 @@ pub fn apply_xiapan_everywhere(
     if only.map(|o| o.is_empty()).unwrap_or(false) {
         return Err("没有选中任何工具".into());
     }
+    // 出口归一：会话里钉着的可能是同一个模型的另一种写法（`deepseek-flash` / `deepseek-v4.1-flash`）。
+    // 不归一就会出现「配置只写一条 + 会话钉着另一个写法」→ 引擎本地抛 UNKNOWN_MODEL，
+    // 请求一个字节都发不出去（2026-11-24 盘前咨询事故）。网关两种写法都认，所以在写配置前统一。
+    let normalized = model_override.map(model_catalog::canonical);
+    let model_override = normalized.as_deref();
     let want = |tool: &str| only.map(|o| o.iter().any(|x| x == tool)).unwrap_or(true);
     let mut r = ApplyAllResult::default();
 
@@ -3665,16 +3681,29 @@ fn apply_dsh(p: &ProviderPreset, key: &str, model: &str) -> Result<(), String> {
     // 不一定是同一个模型，硬声明就是伪能力。
     // 主模型收不了图（目录里写 text，或目录里根本没有）时什么都不加：DSH 没有 imageModel 兜底，
     // 产品要求 DSH 只做最低限度配置，不额外塞模型。
-    let mut model_entry = json!({ "id": model, "name": model });
-    if route_id == XIAPAN_MANAGED_ACCOUNT && model_catalog::accepts_image(model) {
-        model_entry["input"] = json!(["text", "image"]);
+    // 登记「正式 id + 兼容名」整组：DSH 会把每个会话的模型选择存在自己那儿，
+    // 存量会话可能钉着旧写法；只登记一条时，引擎在本地就抛 UNKNOWN_MODEL，请求发不出去
+    // （2026-11-24 盘前咨询事故）。网关这几个写法都 serving 成同一个模型，多个条目零风险。
+    let mut model_entries: Vec<Value> = Vec::new();
+    let group = if route_id == XIAPAN_MANAGED_ACCOUNT {
+        model_catalog::alias_group(model)
+    } else {
+        // 别家供应商的同名 id 不一定是同一个模型：既不替它登记别名，也不改写它给的名字。
+        vec![model.to_string()]
+    };
+    for id in group {
+        let mut entry = json!({ "id": id, "name": id });
+        if route_id == XIAPAN_MANAGED_ACCOUNT && model_catalog::accepts_image(&id) {
+            entry["input"] = json!(["text", "image"]);
+        }
+        model_entries.push(entry);
     }
     let profile = serde_yaml::to_value(json!({
         "displayName": p.name,
         "apiKeyEnv": DSH_UKING_CREDENTIAL,
         "api": "openai-completions",
         "baseURL": base,
-        "models": [model_entry]
+        "models": model_entries
     }))
     .map_err(|e| format!("生成 DSH provider 配置失败: {e}"))?;
     providers.insert(yaml_key(&route_id), profile);
@@ -4065,14 +4094,14 @@ mod managed_provider_identity_tests {
                 assert_eq!(
                     oc["agents"]["defaults"]["imageModel"]["primary"],
                     format!("{prov}/deepseek-v4-flash"),
-                    "收不了图的主模型必须有 imageModel 兜底到 deepseek-v4-flash"
+                    "收不了图的主模型必须有 imageModel 兜底到目录默认模型（2026-11-24 起是 deepseek-v4-flash）"
                 );
 
                 let models = oc["models"]["providers"][prov]["models"].as_array().unwrap();
                 let flash = models
                     .iter()
                     .find(|m| m["id"] == "deepseek-v4-flash")
-                    .expect("deepseek-v4-flash 必须在 provider models 数组里声明，否则 imageModel 引用解析不到");
+                    .expect("兜底模型（目录 default = deepseek-v4-flash）必须在 provider models 数组里声明，否则 imageModel 引用解析不到");
                 assert_eq!(flash["input"], json!(["text", "image"]), "必须声明能收图");
                 let pro = models
                     .iter()
@@ -4092,7 +4121,7 @@ mod managed_provider_identity_tests {
             &["ClawX", ".openclaw", ".uking"],
             |root| {
                 let xiapan = custom("xiapan", "虾盘云", "https://xiapan.test/v1");
-                apply_clawx(&xiapan, "sk-xp", "deepseek-v4-flash").unwrap();
+                apply_clawx(&xiapan, "sk-xp", "deepseek-flash").unwrap();
 
                 let oc_path = root.join(".openclaw").join("openclaw.json");
                 let oc: Value = serde_json::from_str(&std::fs::read_to_string(&oc_path).unwrap()).unwrap();
@@ -4105,7 +4134,7 @@ mod managed_provider_identity_tests {
                 let models = oc["models"]["providers"][prov]["models"].as_array().unwrap();
                 let flash = models
                     .iter()
-                    .find(|m| m["id"] == "deepseek-v4-flash")
+                    .find(|m| m["id"] == "deepseek-flash")
                     .expect("主模型自己必须在数组里");
                 assert_eq!(flash["input"], json!(["text", "image"]));
             },
@@ -4117,7 +4146,7 @@ mod managed_provider_identity_tests {
     /// 都要声明 `input:["text","image"]`，且因为主模型自己能收图，不该再写 imageModel 兜底。
     #[test]
     fn xiapan_route_declares_image_for_every_catalog_vision_primary() {
-        for (n, id) in ["kimi-k3", "deepseek-v4-flash"]
+        for (n, id) in ["kimi-k3", "deepseek-flash"]
             .into_iter()
             .enumerate()
         {
@@ -4161,9 +4190,9 @@ mod managed_provider_identity_tests {
                     assert_eq!(
                         oc["agents"]["defaults"]["imageModel"]["primary"],
                         "custom-ukingxia/deepseek-v4-flash",
-                        "{id}：imageModel 必须兜底到目录默认模型"
+                        "{id}：imageModel 必须兜底到目录默认模型（2026-11-24 起是 deepseek-v4-flash）"
                     );
-                    let flash = models.iter().find(|m| m["id"] == "deepseek-v4-flash").expect("兜底模型必须声明");
+                    let flash = models.iter().find(|m| m["id"] == "deepseek-v4-flash").expect("兜底模型（目录 default）必须声明");
                     assert_eq!(flash["input"], json!(["text", "image"]));
                 },
             );
@@ -4956,19 +4985,24 @@ mod dsh_provider_tests {
         crate::testsandbox::with_sandbox("dsh-vision-flash", &[".dsh", ".uking"], |root| {
             let settings_path = root.join(".dsh").join("settings.yaml");
             let p = builtin_providers().into_iter().find(|p| p.id == "xiapan").unwrap();
-            apply_dsh(&p, "sk-device-secret", "deepseek-v4-flash").unwrap();
+            apply_dsh(&p, "sk-device-secret", "deepseek-flash").unwrap();
 
             let models = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
-            assert_eq!(models.len(), 1, "只该写主模型这一条，不额外塞模型：{models:?}");
+            // 主模型 + 同一个模型的兼容写法各一条：客户机的会话可能钉着其中任一写法，
+            // 只写一条时引擎会在本地抛 UNKNOWN_MODEL（2026-11-24 事故）。
+            let ids: Vec<Option<&str>> = models.iter().map(|m| at(m, &["id"]).and_then(YamlValue::as_str)).collect();
             assert_eq!(
-                at(&models[0], &["id"]).and_then(YamlValue::as_str),
-                Some("deepseek-v4-flash")
+                ids,
+                vec![Some("deepseek-v4-flash"), Some("deepseek-v4.1-flash"), Some("deepseek-flash")],
+                "正式 id 在前，两个曾对外发过的写法都必须在册（DSH 会话可能钉着任一个）：{models:?}"
             );
-            assert_eq!(
-                model_input(&models[0]),
-                Some(vec!["text".to_string(), "image".to_string()]),
-                "虾盘云 flash 必须声明能收图：{models:?}",
-            );
+            for m in &models {
+                assert_eq!(
+                    model_input(m),
+                    Some(vec!["text".to_string(), "image".to_string()]),
+                    "虾盘云 flash 必须声明能收图：{models:?}",
+                );
+            }
         });
     }
 
@@ -4993,20 +5027,24 @@ mod dsh_provider_tests {
 
     /// 「收不收图」问模型目录：目录里写了 image 的（deepseek-v4-flash / kimi-k3）DSH 都要声明；写了 text 的
     /// （deepseek-v4-pro）和压根不在目录里的（qwen3.7-max、glm-5.3、10-04 下架的 glm-5.3-flash、
-    /// deepseek-flash、手填 id）一律不声明 —— 目录只回答它收录的 7 个，其余宁可不声明。
+    /// 手填 id）一律不声明 —— 目录只回答它收录的 7 个，其余宁可不声明。
     #[test]
     fn dsh_xiapan_declares_image_exactly_for_catalog_vision_models() {
         crate::testsandbox::with_sandbox("dsh-vision-catalog", &[".dsh", ".uking"], |root| {
             let settings_path = root.join(".dsh").join("settings.yaml");
             let p = builtin_providers().into_iter().find(|p| p.id == "xiapan").unwrap();
             let image_input = Some(vec!["text".to_string(), "image".to_string()]);
-            for id in ["kimi-k3", "deepseek-v4-flash"] {
+            for id in ["kimi-k3", "deepseek-flash"] {
                 apply_dsh(&p, "sk-device-secret", id).unwrap();
                 let models = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
-                assert_eq!(models.len(), 1, "{id}: {models:?}");
-                assert_eq!(model_input(&models[0]), image_input, "{id} 目录里收图，必须声明：{models:?}");
+                // 只有 flash 家族有第二种写法（主模型 + 兼容名），其它模型严格一条。
+                let expect = model_catalog::alias_group(id).len();
+                assert_eq!(models.len(), expect, "{id}: {models:?}");
+                for m in &models {
+                    assert_eq!(model_input(m), image_input, "{id} 目录里收图，必须声明：{models:?}");
+                }
             }
-            for id in ["deepseek-v4-pro", "qwen3.7-max", "glm-5.3", "glm-5.3-flash", "deepseek-flash", "some-user-typed-model"] {
+            for id in ["deepseek-v4-pro", "qwen3.7-max", "glm-5.3", "glm-5.3-flash", "some-user-typed-model"] {
                 apply_dsh(&p, "sk-device-secret", id).unwrap();
                 let models = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
                 assert_eq!(models.len(), 1, "{id}: {models:?}");
@@ -5029,15 +5067,15 @@ mod dsh_provider_tests {
                     id: id.into(),
                     name: name.into(),
                     openai_base: url.into(),
-                    model: "deepseek-v4-flash".into(),
+                    model: "deepseek-flash".into(),
                     ..base.clone()
                 };
-                apply_dsh(&other, "sk-other", "deepseek-v4-flash").unwrap();
+                apply_dsh(&other, "sk-other", "deepseek-flash").unwrap();
                 let models = dsh_route_models(&settings_path, route);
                 assert_eq!(models.len(), 1, "{route}: {models:?}");
                 assert_eq!(
                     at(&models[0], &["id"]).and_then(YamlValue::as_str),
-                    Some("deepseek-v4-flash"),
+                    Some("deepseek-flash"),
                     "{route}: 前提：用的就是同名 flash id",
                 );
                 assert_eq!(
@@ -5058,21 +5096,23 @@ mod dsh_provider_tests {
             let p = builtin_providers().into_iter().find(|p| p.id == "xiapan").unwrap();
             let image_input = Some(vec!["text".to_string(), "image".to_string()]);
 
-            apply_dsh(&p, "sk-a", "deepseek-v4-flash").unwrap();
+            apply_dsh(&p, "sk-a", "deepseek-flash").unwrap();
             let first = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
-            apply_dsh(&p, "sk-b", "deepseek-v4-flash").unwrap();
-            apply_dsh(&p, "sk-b", "deepseek-v4-flash").unwrap();
+            apply_dsh(&p, "sk-b", "deepseek-flash").unwrap();
+            apply_dsh(&p, "sk-b", "deepseek-flash").unwrap();
             let again = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
             assert_eq!(again, first, "重复 apply 不许改变 models 内容");
-            assert_eq!(again.len(), 1);
-            assert_eq!(model_input(&again[0]), image_input, "input 不许重复或变形：{again:?}");
+            assert_eq!(again.len(), 3, "正式 id + 两个曾发过的写法：{again:?}");
+            for m in &again {
+                assert_eq!(model_input(m), image_input, "input 不许重复或变形：{again:?}");
+            }
 
             apply_dsh(&p, "sk-b", "deepseek-v4-pro").unwrap();
             let pro = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
             assert_eq!(pro.len(), 1);
             assert_eq!(model_input(&pro[0]), None, "换成 v4-pro 后不许残留 flash 的识图声明：{pro:?}");
 
-            apply_dsh(&p, "sk-b", "deepseek-v4-flash").unwrap();
+            apply_dsh(&p, "sk-b", "deepseek-flash").unwrap();
             let back = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
             assert_eq!(back, first, "换回 flash 应与首次写出的完全一致");
         });
@@ -5085,7 +5125,7 @@ mod dsh_provider_tests {
             let broken = b"llm-pi-ai: [unterminated\n";
             std::fs::write(&path, broken).unwrap();
             let p = builtin_providers().into_iter().find(|p| p.id == "xiapan").unwrap();
-            let err = apply_dsh(&p, "sk-secret", "deepseek-v4-flash").unwrap_err();
+            let err = apply_dsh(&p, "sk-secret", "deepseek-flash").unwrap_err();
             assert!(err.contains("不是合法 YAML"));
             assert_eq!(std::fs::read(&path).unwrap(), broken, "损坏文档一个字节都不许覆盖");
             assert!(!root.join(".dsh").join(".credentials.yaml").exists());
@@ -5533,13 +5573,15 @@ fn apply_pi(p: &ProviderPreset, key: &str, model: &str) -> Result<(), String> {
             // 这个开关在不触发时**零副作用**（pi 照常发 system 角色），所以无条件写死。
             // 2026-08-04 本机实测：加 reasoning 不加 compat → 400；加了 compat → 正常回话。
             "compat": { "supportsDeveloperRole": false },
-            "models": [{
-                "id": model,
-                "name": model,
+            // 同样登记整组写法：pi 的 settings.json 里 defaultModel 可能是另一个写法，
+            // 只登记一条 → pi 侧报「provider 里没有这个模型」，一句请求都发不出。
+            "models": (if managed_provider_id(p) == XIAPAN_MANAGED_ACCOUNT { model_catalog::alias_group(model) } else { vec![model.to_string()] }).into_iter().map(|id| serde_json::json!({
+                "id": id,
+                "name": id,
                 "input": ["text"],
                 "contextWindow": 131072,
                 "maxTokens": 8192,
-            }],
+            })).collect::<Vec<_>>(),
         }),
     );
     let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
@@ -6585,7 +6627,7 @@ pub const EXTRA_APPLY_TOOLS: &[&str] = &[];
 /// 一个工具从 `EXTRA_APPLY_TOOLS` 挪走 = **从弹窗里静默消失**（两处入口只剩一处）。
 /// pi 那次是在 `driver_status()` 里硬写了两行补上的；opencode 再来一次就会是第二份复制。
 /// 抽成数组之后，下一个工具升级只要在这里加一个词。
-pub const PROMOTED_TO_LIST_TOOLS: &[&str] = &["pi", "opencode"];
+pub const PROMOTED_TO_LIST_TOOLS: &[&str] = &["pi"];
 
 /// 2026-10-21：「我的 AI」工具目录收敛后从 `TOOL_SPECS` 删除、但存量客户机上可能还装着的工具。
 ///
@@ -6593,7 +6635,7 @@ pub const PROMOTED_TO_LIST_TOOLS: &[&str] = &["pi", "opencode"];
 /// 这里只保留 `driver_status()` 里 `active` / `extra_installed` 的回显记录，好让设备钱包
 /// 换 Key 时仍能同步到老配置 —— 目录收窄不该把已装用户的配置饿死。新装用户不会再有这两个
 /// 工具，也就不会有记录，这个兼容层对他们是空转。
-pub const LEGACY_RETIRED_TARGETS: &[&str] = &["qwen", "crush"];
+pub const LEGACY_RETIRED_TARGETS: &[&str] = &["qwen", "crush", "opencode"];
 
 /// 🔴 **「一键配好全部」真正会配的全部目标 —— 动作契约 `targets` 那份 enum 的唯一真相源。**
 ///
@@ -6616,7 +6658,7 @@ pub const LEGACY_RETIRED_TARGETS: &[&str] = &["qwen", "crush"];
 /// 2026-10-21：「我的 AI」工具目录收敛到 11 项，qwen / crush 已随 TOOL_SPECS 删除，
 /// 所以这里也只剩 7 个目标（`list_tools_targets()` 自动派生，不再含 qwen/crush）。
 pub const APPLY_ALL_TARGETS: &[&str] = &[
-    "claude", "codex", "clawx", "hermes", "dsh", "pi", "opencode",
+    "claude", "codex", "clawx", "hermes", "dsh", "pi",
 ];
 
 /// 「我们写的配置，那个工具真的会照着跑吗」—— **回读工具自己的配置文件**，解析出它启动时
@@ -7724,7 +7766,7 @@ fn friendlier_text_error(e: String) -> String {
     } else if low.contains("http 429") {
         "供应商限制了请求：请检查速率或套餐额度，稍后重试。"
     } else if low.contains("退出码 28") || low.contains("timed out") || low.contains("timeout") {
-        "接口 20 秒没有响应：本机 Magpie 正在启动或重建模型清单时会这样，等它稳定后再点一次「拉取」；远端供应商请检查网络或地址。"
+        "接口 20 秒没有响应：如果你接的是本机网关，它启动或重建模型清单时会这样，等稳定后再点一次「拉取」；远端供应商请检查网络或地址。"
     } else { return e };
     format!("{hint} 原因：{e}")
 }
@@ -9322,12 +9364,40 @@ fn parse_image_response(v: &Value, model: &str) -> Result<ImageResult, String> {
     })
 }
 
+/// 下载回来的字节到底是不是一张图？——PNG / JPEG / GIF / WebP 的魔数。
+///
+/// 为什么必须有这道门：`curl` 助手只按**退出码**判成败（`installer::curl`），而且不带 `-f`
+/// 时 HTTP 404/500 也是 exit 0，错误响应体（JSON / HTML）照样被 `-o` 写进临时文件。
+/// 于是「出图成功」的记录里会留下一份几百字节的 JSON 冒充 PNG：前端拿到的 data URL 解不出图，
+/// `<img>` 高度塌成 0 —— 客户看到的正是**作图区一块空白，且没有任何报错**
+/// （2026-11-21 客户反馈「作图的地方看不到了」；issue #243 的 HTTP 404 就是同一条链路）。
+fn is_image_bytes(b: &[u8]) -> bool {
+    b.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || b.starts_with(&[0xFF, 0xD8, 0xFF])
+        || b.starts_with(b"GIF87a")
+        || b.starts_with(b"GIF89a")
+        || (b.len() > 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP")
+}
+
 /// 上游若只回 url（不回 b64），把图下载下来转 b64 —— 保证历史能落盘、离线也能看。
 /// best-effort：下载失败保留 url（前端在线时仍能直接渲染）。
 /// 走 curl `-o` 写文件再读字节：`curl` 助手对 stdout 按 utf8 lossy 解会毁二进制，故必须落盘。
 fn ensure_b64(mut r: ImageResult) -> ImageResult {
     if r.b64.is_some() {
-        return r;
+        // 上游直接回 b64 时也要验一遍：网关把它当 JSON 字符串透传，里面**照样可能**是
+        // 错误响应体的 base64（不是图）。不验就会把它当 PNG 存进历史 —— 客户看到一块空白
+        // （2026-11-21 反馈的形状；2026-11-21 sol 6.2 审查补：原来只兜了 URL 下载那条路）。
+        if let Some(b64) = r.b64.clone() {
+            let ok = b64_decode(b64.trim())
+                .map(|bytes| is_image_bytes(&bytes))
+                .unwrap_or(false);
+            if ok {
+                return r;
+            }
+            r.b64 = None; // 让下游的 require_image_b64 给出「图没传完整，请重试」的人话
+        } else {
+            return r;
+        }
     }
     if let Some(url) = r.url.clone() {
         let tmp = std::env::temp_dir().join(format!("uking-img-{}.bin", std::process::id()));
@@ -9341,7 +9411,9 @@ fn ensure_b64(mut r: ImageResult) -> ImageResult {
         // 不够，客户端先掐断就会误报「境外CDN」。与出图等待 600s 对齐放宽到 180s。
         if curl(&["-sS", "-m", "180", "-L", "--ssl-no-revoke", "-o", &path, &url]).is_ok() {
             if let Ok(bytes) = std::fs::read(&tmp) {
-                if !bytes.is_empty() {
+                // 只有**真的是图**才认：404/500 的错误页能以 exit 0 落进这个临时文件，
+                // 不校验的话它会被当成 PNG 存进历史，前端就是一块解不出来的空白（见 is_image_bytes）。
+                if !bytes.is_empty() && is_image_bytes(&bytes) {
                     r.b64 = Some(b64_encode(&bytes));
                 }
             }
@@ -11035,7 +11107,11 @@ mod auto_compact_window_tests {
             let get = |k: &str| v.iter().find(|(key, _)| key == k).map(|(_, val)| val.clone());
             assert_eq!(get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), Some(DEEPSEEK_AUTO_COMPACT_WINDOW.to_string()));
             assert_eq!(get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"), Some(DEEPSEEK_AUTO_COMPACT_WINDOW.to_string()));
-            assert_eq!(get("ANTHROPIC_MODEL"), Some("deepseek-v4-flash".to_string()));
+            assert_eq!(
+                get("ANTHROPIC_MODEL"),
+                Some("deepseek-v4-flash".to_string()),
+                "委派注入的默认模型必须跟目录 default 一致（2026-11-24 改回 deepseek-v4-flash）"
+            );
         });
     }
 
@@ -11794,4 +11870,84 @@ mod draw_route_tests {
             assert!(!json.contains("sk-secret-abc"), "回显把 Key 带出去了：{json}");
         });
     }
+}
+
+#[cfg(test)]
+mod image_bytes_tests {
+    use super::is_image_bytes;
+
+    /// 真图必须认出来：PNG / JPEG / GIF / WebP 的典型头。
+    #[test]
+    fn accepts_real_image_headers() {
+        assert!(is_image_bytes(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0]));
+        assert!(is_image_bytes(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0]));
+        assert!(is_image_bytes(b"GIF89a......"));
+        let mut webp = Vec::from(*b"RIFF");
+        webp.extend_from_slice(&[0, 0, 0, 0]);
+        webp.extend_from_slice(b"WEBPVP8 ");
+        assert!(is_image_bytes(&webp));
+    }
+
+    /// 404/500 的错误响应体能被 curl 以 exit 0 写进下载临时文件 —— 必须拒收。
+    /// 不拒的话它会被当成 PNG 存进历史：前端 `<img>` 解不出图、高度塌成 0，
+    /// 客户看到的就是「作图的地方看不到了」（2026-11-21 那条反馈的形状）。
+    #[test]
+    fn rejects_error_bodies_and_empty() {
+        assert!(!is_image_bytes(br#"{"error":{"message":"File Not Found"}}"#));
+        assert!(!is_image_bytes(b"<!DOCTYPE html><h1>404</h1>"));
+        assert!(!is_image_bytes(b""));
+    }
+}
+
+/// 「本机 Claude 配置把上下文上限写死成很小的值」这条诊断的只读探针
+/// （2026-11-23 `Prompt is too long` 事故：settings.json 里 4000，任何一句话都发不出去）。
+#[cfg(test)]
+mod claude_window_probe_tests {
+    use super::*;
+
+    /// 在隔离的假 home 里摆一份 settings.json 再跑断言。
+    fn with_settings(tag: &str, body: Option<&str>, f: impl FnOnce()) {
+        crate::testsandbox::with_sandbox(&format!("claude-window-{tag}"), &[".claude"], |root| {
+            if let Some(b) = body {
+                std::fs::write(root.join(".claude").join("settings.json"), b).unwrap();
+            }
+            f();
+        });
+    }
+
+    /// ★ 客户现场那条：4000 ⇒ 探针必须把它连同「哪个文件、哪个键」一起交出来，
+    /// 否则界面只能说一句「聊太长了」，而开新会话照样撞墙。
+    #[test]
+    fn tiny_limit_is_reported_with_file_and_key() {
+        with_settings("tiny", Some(r#"{"env":{"CLAUDE_CODE_MAX_CONTEXT_TOKENS":"4000"}}"#), || {
+            let (file, key, value) = claude_context_limit_probe().expect("4000 必须被探到");
+            assert_eq!(key, "CLAUDE_CODE_MAX_CONTEXT_TOKENS");
+            assert_eq!(value, "4000");
+            assert!(file.ends_with("settings.json"), "要能说清是哪个文件: {file}");
+        });
+    }
+
+    /// 正常值（U-King 自己注入的 200000）不是故障 —— 探针不许乱报。
+    #[test]
+    fn normal_limit_is_not_flagged() {
+        with_settings("normal", Some(r#"{"env":{"CLAUDE_CODE_MAX_CONTEXT_TOKENS":"200000"}}"#), || {
+            assert!(claude_context_limit_probe().is_none());
+        });
+    }
+
+    /// 读不到 / 解析不了 / 值不是数字 ⇒ None（「没看到」不等于「有问题」）。
+    #[test]
+    fn unreadable_values_are_unknown_not_flagged() {
+        for body in [
+            Some(r#"{"env":{}}"#),
+            Some(r#"{"env":{"CLAUDE_CODE_MAX_CONTEXT_TOKENS":"abc"}}"#),
+            Some("not json at all"),
+            None,
+        ] {
+            with_settings("unknown", body, || {
+                assert!(claude_context_limit_probe().is_none(), "不许把未知说成有故障");
+            });
+        }
+    }
+
 }

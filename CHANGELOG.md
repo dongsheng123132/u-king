@@ -5,6 +5,40 @@
 > 版本号四处同步：`src/version.ts` / `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml`，
 > 外加官网下发的更新说明（自升级判据）。
 
+## 未发布
+
+- **默认对话模型改回 `deepseek-v4-flash`（2026-11-24）**。11-21 换成官方主线名 `deepseek-flash`
+  时只换了「新装默认」，没搬存量：客户机会话里钉着旧名、provider 只登记新名，引擎在本地就抛
+  `pi-ai provider "uking-xiapan" has no configured model "deepseek-v4-flash"`（DSH 的
+  `UNKNOWN_MODEL`），请求一个字节都没发出去 —— macOS 客户机 09:20「定制盘前咨询」事故。
+  现在：目录 `default` 与条目 id 回到 `deepseek-v4-flash`（version 4→5，走热下发）；
+  `apply_dsh` / `apply_pi` 在虾盘云路由上登记「正式 id + 兼容写法」两条，并在出口把任意写法
+  归一成正式 id；`accepts_image` 同时认 `deepseek-flash` / `deepseek-v4.1-flash`。
+  **别家供应商的模型名一个字节都不改写**（同名 id 不一定是同一个模型）。
+
+## 1.4.14（2026-11-21）
+
+按「面向小白，一次装好就能用」做减法，并把默认模型换成当前性价比最好的两个。
+
+- **移除 magpie 与「免费算力」**：前端页面、路由面板、后端 `magpie_route` 模块、供应商模板、
+  站点 `free.html` / `free-registry.json` 一并删除；供应商库 / 手填 Key / 第三方供应商
+  （DeepSeek 官方、Kimi 等）**保持可用**，默认仍是虾盘云。
+- **工具目录 11 → 8**：下架 opencode（近 60 天 13 条安装失败全部来自它，非交互模式在 Windows
+  上恒定挂死）、muse-code、antigravity-cli（前后端零引用）。存量已装用户仍能回显与换 Key 同步
+  （`LEGACY_RETIRED_TARGETS`），但不再有任何安装入口；热下发清单与安装入口两道过滤，
+  退役工具装不回来。**清单里保留这几条的 steps 是给 ≤1.4.13 老客户端的兼容层**。
+- **默认模型**：对话 → `deepseek-flash`（官方主线名；实测三个别名网关都 serving 成它）；
+  作图 → `gpt-image-2.6-1k`（实测文生图/图生图均 200，标了 `edits`）。Codex 仍钉
+  `deepseek-v4-flash-codex`（`deepseek-flash-codex` 不存在，503）。
+- **存量客户不受影响**：`accepts_image()` 增加旧名别名归一，旧配置里的 `deepseek-v4-flash`
+  仍按「能看图」处理，不会因为换了默认名把已装客户的识图能力摘掉。
+- **修作图看不到结果**：下载结果用图片魔数校验（上游 404/HTML 不再被当 PNG 落盘）；
+  直回 b64 同样校验；`<img>` 解码失败时给出「这张图在本机存坏了」而不是一片空白。
+- **修「上次异常退出」误报（#279）**：多开或两个构建并存时按**产品身份 + 镜像名**判定兄弟实例，
+  不再互相记假崩溃；同时堵住 pid 复用的漏记方向。
+- **修非 Windows 一键装 Codex 桌面版**：改为预检拦截并给出下一步（#283）。
+- 清理：16 条零引用英文词条、指向已删文件的注释；官网工具款数与文案同步。
+
 ## 1.4.13（2026-11-07）
 
 - **Magpie 作为一家普通供应商**：`供应商库 → 模型平台` 新增 Magpie（本机 `http://127.0.0.1:3425/v1`，

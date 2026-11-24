@@ -34,13 +34,6 @@ const SKILL_URLS: &[&str] = &[
     "https://u-king-org.vercel.app/skills/install-windows.json",
 ];
 
-/// 免费路线独立 Registry：只接受已人工核验的条目。自动巡检只能生成候选，不能越过
-/// `status=reviewed` 直接把新渠道送进客户页面。
-const FREE_REGISTRY_URLS: &[&str] = &[
-    "https://u-claw.org.cn/uking/free-registry.json",
-    "https://cloud.u-claw.org/uking/free-registry.json",
-    "https://www.u-king.org/free-registry.json",
-];
 
 // ============================================================
 // skill 清单模型
@@ -73,40 +66,6 @@ pub struct Skill {
     /// （同上面 `min_windows_build` 的先例；`Skill`/`ToolSpec` 全篇没有 `deny_unknown_fields`）。
     #[serde(default)]
     pub provider_templates: Vec<RemoteProviderTemplate>,
-    /// 「免费额度怎么领」教程（2026-08-24）——跟 `provider_templates` 同一条热下发通道。
-    /// 免费羊毛寿命以周计，某家下线/改条件只改线上 JSON，不发版；前端以内嵌的
-    /// `src/lib/freeGuide.ts` 兜底。同上，老客户端不认识这个字段，serde 忽略，下发安全。
-    #[serde(default)]
-    pub free_guide: Option<RemoteFreeGuide>,
-}
-
-/// 免费额度教程。**故意不带任何端点和 Key**：条目靠 `template` 按名字指向
-/// `provider_templates` 里已有的那条，端点只存在一份（宪法第 8 条：同一事实存几份就漂几份）。
-/// 我们也不替客户带 Key —— 没有 Key 是客户自己想办法的事，教程只负责说清去哪领。
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct RemoteFreeGuide {
-    /// 单调递增；客户端拿它跟本地记过的比，大了就提示「免费清单有更新」
-    pub version: u32,
-    /// 内容最后核实的日期，直接显示给客户 —— 让他知道这份有多旧
-    #[serde(default)]
-    pub checked: String,
-    #[serde(default)]
-    pub entries: Vec<RemoteFreeGuideEntry>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct RemoteFreeGuideEntry {
-    pub name: String,
-    /// 模板画廊里的 `name`，逐字相等才给「一键导入」按钮；对不上就只显示说明，不报错
-    #[serde(default)]
-    pub template: Option<String>,
-    #[serde(default)]
-    pub summary: String,
-    #[serde(default)]
-    pub key_url: Option<String>,
-    /// 客户会撞墙的条件（要不要卡 / 限不限量 / 有没有地域门槛）
-    #[serde(default)]
-    pub note: Option<String>,
 }
 
 /// 一条「添加供应商」模板。`openai_base` 是唯一必填项——空模板没有意义；
@@ -514,7 +473,19 @@ pub struct InstallToolResult {
 /// 这里要等下一次内嵌清单同步才跟上，属于「enum 略保守」而不是「凭空编了一份」。
 pub fn embedded_tool_ids() -> Vec<String> {
     let skill: Skill = serde_json::from_str(EMBEDDED_SKILL).expect("内嵌 install-windows.json 解析失败");
-    skill.tools.into_keys().collect()
+    skill.tools.into_keys().filter(|id| !is_retired_tool(id)).collect()
+}
+
+/// 已经下架的一方集成 / 工具 —— **清单里还留着它们的安装步骤，那是给老客户端用的兼容层**。
+///
+/// 为什么不直接从清单里删（2026-11-21 sol 6.2 审查指出）：清单是**热下发**的，
+/// 1.4.13 及更老的客户端会从同一个地址拉这份文件；那边「我的 AI」里还挂着这些工具卡，
+/// 一旦它们的 steps 被删，客户点安装就变成「skill 清单里没有工具 xxx」——点了没反应的死入口。
+/// 所以：**清单保留步骤（老客户端照常用），新客户端在代码里一律过滤**，谁都别想再装回来。
+pub const RETIRED_TOOL_IDS: &[&str] = &["magpie", "opencode", "muse-code", "antigravity-cli"];
+
+fn is_retired_tool(id: &str) -> bool {
+    RETIRED_TOOL_IDS.iter().any(|r| r.eq_ignore_ascii_case(id.trim()))
 }
 
 /// 加载 skill：先内嵌，再尝试服务器下发（version 更大才覆盖）。
@@ -522,10 +493,16 @@ pub fn load_skill() -> Skill {
     let mut skill: Skill =
         serde_json::from_str(EMBEDDED_SKILL).expect("内嵌 install-windows.json 解析失败");
     skill.source = "embedded".into();
+    select_skill(skill, fetch_remote_skill())
+}
 
-    if let Some(remote) = fetch_remote_skill() {
+fn select_skill(skill: Skill, remote: Option<Skill>) -> Skill {
+    if let Some(remote) = remote {
         if remote.version > skill.version {
             let mut remote = remote;
+            // 热下发清单可以更新其它安装项和供应商，但**已下线的集成不随清单恢复**。
+            remote.tools.retain(|id, _| !is_retired_tool(id));
+            remote.provider_templates.retain(|p| !p.name.trim().eq_ignore_ascii_case("magpie"));
             remote.source = "server".into();
             return remote;
         }
@@ -2436,8 +2413,28 @@ pub fn install_tool(
     tool_id: &str,
     on_log: &(dyn Fn(&str, &str) + Send + Sync),
 ) -> InstallToolResult {
-    if matches!(tool_id, "claude-app" | "magpie") && sandboxed() {
+    if is_retired_tool(tool_id) {
+        // 设计内拒绝：清单里可能还有它的 steps（给老客户端留的兼容层），但本版本不再提供它。
+        return blocked(
+            tool_id,
+            format!("「{tool_id}」已从本版本的 AI 工具目录下架，不再提供安装。已装好的仍可继续使用。"),
+        );
+    }
+    if tool_id == "claude-app" && sandboxed() {
         return fail(tool_id, 0, "沙箱禁止安装系统桌面应用；请在隔离测试机验证。".into());
+    }
+    // Codex 桌面版：微软商店 / MSIX 两条路都只有 Windows 有。
+    //
+    // 不加这道门会是什么样（issue #283，macOS v1.4.13 实测）：清单里 codex-app 的 steps
+    // 全带 `os: windows`，非 Windows 上一律「跳过」；但 `verify_cmd` 是裸 `powershell`，
+    // 平台判断只作用于 steps、管不到它 —— 于是验证必然报
+    // 「退出码 127：sh: powershell: command not found」→ 白跑一轮 repair（还是全跳过）→
+    // 再失败一次 → 还给 bug 仓库上报一条「install_failed」。客户看到的就是「装不上」。
+    //
+    // 这是**设计内拦截**（这台机器的平台就不支持一键装），所以走 `blocked`：不打 issue、
+    // 不进修复循环，直接给能照做的下一步。macOS 的官方 DMG 路径在目录里是 action=url。
+    if tool_id == "codex-app" && !codex_app_installable_on(cfg!(windows)) {
+        return blocked(tool_id, CODEX_APP_NON_WINDOWS.into());
     }
     // DeepSeek Harness（Windows）：不再用 npm 全局包，走官方桌面版静默安装（见 `dshdesk.rs`
     // 模块头注释）。这样向导 / `action run` / MCP 全都走同一条实现，不在前端再写一份安装逻辑。
@@ -3019,7 +3016,6 @@ const CLI_TOOL_COMMANDS: &[(&str, &str)] = &[
     ("pi", "pi"),
     ("openclaw", "openclaw"),
     ("hermes", "hermes"),
-    ("opencode", "opencode"),
 ];
 
 /// 这个工具装完后是否会在 npm / 便携 Node 目录里留下需要转发器的 CLI 命令。
@@ -3418,6 +3414,20 @@ fn blocked(tool: &str, err: String) -> InstallToolResult {
     InstallToolResult { precheck_blocked: true, ..fail(tool, 0, err) }
 }
 
+/// Codex 桌面版（微软商店 / MSIX）的一键装**只存在于 Windows**。
+///
+/// 抽成接受 `is_windows` 的纯函数而不是直接 `cfg!(windows)`：CI 只在
+/// windows-latest 上跑 `cargo test`（见 .github/workflows/ci.yml），
+/// 写成 `#[cfg(not(windows))]` 的用例在 CI 里根本不会执行 —— 那等于没测。
+/// 注入平台之后，两条分支在任何机器上都能断言。
+fn codex_app_installable_on(is_windows: bool) -> bool {
+    is_windows
+}
+
+/// 非 Windows 上试图一键装 Codex 桌面版时的提示。**必须说清下一步能照做什么** ——
+/// 客户点的是「安装」，回了句「不支持」等于把人晾在门口。
+const CODEX_APP_NON_WINDOWS: &str = "Codex 桌面版只有 Windows 能一键装（微软商店 / MSIX）。macOS 请到 https://developers.openai.com/codex/app 下载官方 DMG 手动安装——装好后回到「我的 AI」会自动识别，不用再点这里。";
+
 fn run_steps(
     skill: &Skill,
     steps: &[Step],
@@ -3767,26 +3777,6 @@ fn output_gate(out: &str, expect: Option<&str>, reject: Option<&str>) -> Result<
 }
 
 fn verify(tool_id: &str, spec: &ToolSpec, on_log: &(dyn Fn(&str, &str) + Send + Sync)) -> Result<String, String> {
-    if tool_id == "magpie" {
-        crate::desktop_app::invalidate();
-        let app = crate::desktop_app::find("magpie")
-            .ok_or_else(|| "未找到 magpie 桌面版主程序；仅有 CLI 不算安装成功".to_string())?;
-        let mut command = std::process::Command::new(&app.exe);
-        command.arg("--version");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
-        }
-        let out = output_with_timeout(command, 15)
-            .ok_or_else(|| "magpie 桌面版版本验证超时或无法启动".to_string())?;
-        let text = decode_console_by_line(&out.stdout);
-        if !out.status.success() || text.trim().is_empty() {
-            return Err("magpie 桌面版主程序无法返回版本，请检查系统兼容性".into());
-        }
-        on_log("verify", &format!("已找到桌面主程序并验证版本：{}", text.trim()));
-        return Ok(text.trim().to_string());
-    }
     if tool_id == "claude-app" {
         crate::desktop_app::invalidate();
         return crate::desktop_app::find("claude-app")
@@ -6100,7 +6090,7 @@ pub fn inspect_ai_process_health() -> AiProcessInspection {
 /// 2026-10-21：「我的 AI」工具目录收敛到 11 项，qwen / crush / kimi / mimo / codebuddy / qodercn
 /// 已从工具目录与装机清单删除，这里同步摘掉——保留它们只会让守卫表把已删工具又「认」回来。
 #[cfg_attr(not(windows), allow(dead_code))]
-const GUARDED_CLIS: &[&str] = &["claude", "codex", "pi", "openclaw", "hermes", "opencode"];
+const GUARDED_CLIS: &[&str] = &["claude", "codex", "pi", "openclaw", "hermes"];
 
 #[cfg(windows)]
 /// Build an ACP-safe `.cmd` body. Never interpolate a Unicode absolute path: Rust writes UTF-8
@@ -6127,22 +6117,6 @@ fn cli_command_guard_script(target: &Path, home: &Path, appdata: Option<&Path>) 
         ));
     }
     Some(format!("@echo off\r\nrem U-King CLI command guard\r\n{invoke}\r\n"))
-}
-
-/// 进入免费页时的轻量刷新。失败返回 None，由前端保留编进程序的最后可信清单；不把
-/// 网络错误伪装成空清单，也不缓存客户 Key（Registry 从设计上不允许有 Key 字段）。
-pub fn fetch_free_registry() -> Option<serde_json::Value> {
-    for url in FREE_REGISTRY_URLS {
-        let Ok(out) = curl(&["-sL", "-m", "6", url]) else { continue };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&out) else { continue };
-        let reviewed = value.get("status").and_then(|v| v.as_str()) == Some("reviewed");
-        let version = value.get("version").and_then(|v| v.as_u64());
-        let entries = value.get("entries").and_then(|v| v.as_array());
-        if reviewed && version.is_some() && entries.is_some() {
-            return Some(value);
-        }
-    }
-    None
 }
 
 /// 认「带标记的新格式」之前 U-King 写过的两种两行转发器（都只转发到 `.uking\runtime\node\<name>.cmd`）：
@@ -7750,45 +7724,43 @@ mod tests {
         assert_eq!(skill.provider_templates[0].name, "示例");
     }
 
-    /// `free_guide` 的双向兼容判据（2026-08-24 加字段时补）。两个方向都要成立，缺一个就出事：
-    ///  - **新清单 → 老/新客户端**：带 `free_guide` 的清单能解析（下同上面那条的规则）；
-    ///  - **老清单 → 新客户端**：**线上那份现在还没有这个字段**，解析必须落成 `None`
-    ///    而不是报错 —— 忘了 `Option` + `default` 的话，新版一发出去就会把整份清单读失败，
-    ///    连带装机的 node/tools 一起没了。这个方向才是会真出人命的那个。
+    /// 热下发清单再新，也不许把已下线的集成恢复出来（2026-11-21 sol 6.2 审查补：原来只过滤 magpie）。
     #[test]
-    fn free_guide_is_optional_in_both_directions() {
-        let base = serde_json::json!({
-            "skill": "uking-install-windows",
-            "version": 1,
-            "node": { "version": "v22.0.0", "url": "https://example.com/node.zip", "dir_name": "node-x" },
-            "npm_registry": "https://registry.npmmirror.com",
-            "tools": {},
-        });
+    fn newer_skill_cannot_restore_any_retired_integration() {
+        let embedded: Skill = serde_json::from_str(EMBEDDED_SKILL).unwrap();
+        let mut remote = embedded.clone();
+        remote.version = embedded.version + 1;
+        // 模拟「服务端清单还带着这些块」（兼容老客户端，见 RETIRED_TOOL_IDS 的注释）。
+        for id in RETIRED_TOOL_IDS {
+            remote.tools.insert((*id).into(), remote.tools["codex"].clone());
+        }
+        let mut retired = remote.provider_templates[0].clone();
+        retired.name = " Magpie ".into();
+        remote.provider_templates.push(retired);
 
-        // 老清单（没有这个字段）——线上此刻就是这个形状
-        let old: Skill = serde_json::from_value(base.clone()).expect("没有 free_guide 的清单必须照常解析");
-        assert!(old.free_guide.is_none(), "缺字段 = 没有教程，不是解析失败");
+        let selected = select_skill(embedded.clone(), Some(remote));
+        assert_eq!(selected.version, embedded.version + 1);
+        assert_eq!(selected.source, "server");
+        for id in RETIRED_TOOL_IDS {
+            assert!(!selected.tools.contains_key(*id), "{id} 不许随热下发恢复");
+        }
+        assert!(selected.tools.contains_key("codex"), "活着的工具不能被顺手删掉");
+        assert_eq!(selected.provider_templates.len(), embedded.provider_templates.len());
+        for name in ["DeepSeek 官方", "Kimi（月之暗面）"] {
+            assert!(selected.provider_templates.iter().any(|p| p.name == name), "保留的供应商模板不能丢：{name}");
+        }
+    }
 
-        // 新清单
-        let mut v = base;
-        v["free_guide"] = serde_json::json!({
-            "version": 7,
-            "checked": "2026-08-24",
-            "entries": [
-                { "name": "示例", "template": "OpenRouter", "summary": "有免费档",
-                  "unknown_nested_field": 1 }
-            ]
-        });
-        let new: Skill = serde_json::from_value(v).expect("带 free_guide 的清单必须能解析");
-        let g = new.free_guide.expect("free_guide 应当解析出来");
-        assert_eq!(g.version, 7);
-        assert_eq!(g.entries.len(), 1);
-        assert_eq!(g.entries[0].template.as_deref(), Some("OpenRouter"));
-        // 教程条目**不许**自带端点或 Key：端点只存在于 provider_templates 一份（宪法 8），
-        // Key 一律客户自己领（2026-08-24 用户拍板：没 Key 不是我们的问题）。
-        let fields = serde_json::to_value(&g.entries[0]).unwrap();
-        for banned in ["openai_base", "anthropic_base", "api_key", "key"] {
-            assert!(fields.get(banned).is_none(), "教程条目不该有 {banned} 字段");
+    /// 安装入口的硬门：哪怕清单里还留着 steps（给老客户端），本版本也拒绝装退役工具。
+    /// 这条守的是「点了会不会真去执行」—— 只靠前端隐藏卡片挡不住 `action run` / MCP / U-Chat。
+    #[test]
+    fn install_entry_refuses_retired_tools_without_reporting_a_bug() {
+        let skill: Skill = serde_json::from_str(EMBEDDED_SKILL).unwrap();
+        for id in RETIRED_TOOL_IDS {
+            let r = install_tool(&skill, id, &|_, _| {});
+            assert!(!r.ok, "{id} 不许装成功");
+            assert!(r.precheck_blocked, "{id} 是设计内下架，不该上报成 bug：{r:?}");
+            assert!(r.error.as_deref().unwrap_or_default().contains("下架"), "提示要说清是下架：{r:?}");
         }
     }
 
@@ -8003,6 +7975,24 @@ mod tests {
             "这些步骤是 Windows 专属写法却没标 os=windows，Mac 上会把整条安装拖垮：\n{}",
             untagged.join("\n")
         );
+    }
+
+    /// Codex 桌面版的一键装只在 Windows 成立；非 Windows 必须**在预检阶段就拦下**。
+    ///
+    /// issue #283（macOS v1.4.13）的链路：steps 全带 os=windows 被跳过 → 但 `verify_cmd`
+    /// 是裸 `powershell`，平台标签管不到它 → 必然 `退出码 127: sh: powershell: command not found`
+    /// → 白跑一轮 repair（同样全跳过）→ 再失败 → 还给 bug 仓库报一条 install_failed。
+    ///
+    /// 判据三件事一起钉：① 非 Windows 不支持；② Windows 仍支持（别把好的也拦了）；
+    /// ③ 提示里必须给出**能照做的下一步**（只有网址够不够？不够 —— 得说清装完会自动识别）。
+    #[test]
+    fn codex_app_one_click_install_is_windows_only_but_keeps_a_next_step() {
+        assert!(!codex_app_installable_on(false), "非 Windows 不该声称能一键装 Codex 桌面版");
+        assert!(codex_app_installable_on(true), "Windows 必须保留一键装");
+        let msg = CODEX_APP_NON_WINDOWS;
+        assert!(msg.contains("Windows"), "提示得说清是平台限制，否则客户以为是自己电脑坏了");
+        assert!(msg.contains("https://"), "提示里要给可点的下载入口");
+        assert!(msg.contains("自动识别"), "得告诉客户装完回来会发生什么，别让他以为还要再点一次");
     }
 
     /// 平台标签只认这三个值 —— 写错（比如 "win"）会被当成「和本机不匹配」**静默跳过**，
@@ -8984,28 +8974,6 @@ mod tests {
 
     /// 反向判据：内嵌清单里 OpenCode 必须真的带上门禁和冒烟。
     /// 只改代码不改清单 = 两层验收对它仍然是空转。
-    #[test]
-    fn embedded_manifest_gates_opencode_bun_shell() {
-        let skill: Skill = serde_json::from_str(EMBEDDED_SKILL).expect("内嵌清单应能解析");
-
-        let oc = skill.tools.get("opencode").expect("内嵌清单应含 opencode");
-        // Bun 壳的 `--version` 只吐 `1.3.14`，必须把 `--help` 拉进同一道门禁才拦得住。
-        assert!(
-            oc.verify_cmd.contains("--help"),
-            "OpenCode 的 verify_cmd 必须覆盖 --help，否则 Bun 壳假通过：{}",
-            oc.verify_cmd
-        );
-        assert_eq!(oc.verify_reject.as_deref(), Some("bun is a fast"), "OpenCode 必须钉死 Bun 指纹");
-        assert_eq!(oc.smoke_cmd.as_deref(), Some("opencode --help"));
-        assert_eq!(oc.smoke_expect.as_deref(), Some("opencode"));
-        assert_eq!(oc.smoke_reject.as_deref(), Some("bun is a fast"));
-        // 平台二进制是 optionalDependency，不拉会剩 Bun 壳（同 claude.exe 占位壳病根）。
-        for step in &oc.steps {
-            if let Step::NpmInstall { with_optional, .. } = step {
-                assert!(*with_optional, "opencode 的 npm_install 必须 with_optional");
-            }
-        }
-    }
 
     #[test]
     fn npm_bare_name_only_strips_version_not_scope() {

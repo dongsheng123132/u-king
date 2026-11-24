@@ -482,11 +482,11 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         launch_mode: if cfg!(windows) { LaunchMode::GuiApp } else { LaunchMode::RouteTab },
         route_tab: if cfg!(windows) { None } else { Some("dsh") },
     },
-    // 🔴 下面 pi/opencode 在 `TOOL_SPECS` 里的相对顺序不是随意的：
+    // 🔴 下面 pi 在 `TOOL_SPECS` 里的相对顺序不是随意的：
     // `providers::list_tools_targets()` 按本表原有顺序过滤派生 `LIST_TOOLS`，而
     // `apply_everywhere_contract_lists_every_target_the_backend_configures` 用例要求
     // 派生结果的**顺序**严格等于历史上手写的 `["claude","codex","clawx","hermes","dsh",
-    // "pi","opencode"]`（跟 `APPLY_ALL_TARGETS` 字面量顺序对齐）。这里的顺序
+    // "pi"]`（跟 `APPLY_ALL_TARGETS` 字面量顺序对齐）。这里的顺序
     // 就是照那份历史顺序摆的，挪动会让那条用例返工——不是巧合，动之前先看那条用例。
     ToolSpec {
         id: "pi",
@@ -498,25 +498,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         // apps.ts::TUI_APPS 专属 tab id 是 "pi" —— 有内嵌终端。
         launch_mode: LaunchMode::EmbeddedPty,
         route_tab: None,
-    },
-    ToolSpec {
-        id: "opencode",
-        cmd: "opencode",
-        config_target: Some("opencode"),
-        in_list_tools: true,
-        in_checkup: Some("OpenCode"),
-        probe_args: Some(&["run", crate::toolprobe::PROMPT]),
-        // apps.ts::TUI_APPS 专属 tab id 是 "opencode" —— 有内嵌终端。
-        launch_mode: LaunchMode::EmbeddedPty,
-        route_tab: None,
-    },
-    ToolSpec {
-        // magpie：GUI 程序（点开直接开窗，跟 DSH 一样），CLI 能力仍保留在工具中心。
-        // config_target=None、in_list_tools=false —— 不进「AI 设置」页（providers.rs 不写它）。
-        // 桌面版按专用落点探测；旧 CLI 不算已安装 GUI。
-        id: "magpie", cmd: "magpie", config_target: None,
-        in_list_tools: false, in_checkup: None, probe_args: None,
-        launch_mode: LaunchMode::GuiApp, route_tab: None,
     },
     ToolSpec {
         id: "uu-remote",
@@ -561,13 +542,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
 mod tool_specs_tests {
     use super::*;
     use std::collections::BTreeSet;
-
-    #[test]
-    fn magpie_gui_shortcut_uses_native_window_entry_and_preserves_cli() {
-        let spec = TOOL_SPECS.iter().find(|spec| spec.id == "magpie").unwrap();
-        assert_eq!(spec.launch_mode, LaunchMode::GuiApp, "GUI 程序点开直接开窗（2026-10-21 用户口径）");
-        assert!(crate::term::validate_cmd("magpie ls"));
-    }
 
     /// `TOOL_SPECS` 的 id 集合必须和 `list_tools()` 实际构造出的 `ToolInfo.id` 集合完全一致
     /// ——加/删一个工具，两边有一边忘了同步，这条测试就会红，而不是等到运行时才发现
@@ -619,7 +593,6 @@ mod tool_specs_tests {
         assert_eq!(target_of("claude-code").as_deref(), Some("claude"));
         assert_eq!(target_of("dsh").as_deref(), Some("dsh"));
         assert_eq!(target_of("pi").as_deref(), Some("pi"));
-        assert_eq!(target_of("opencode").as_deref(), Some("opencode"));
         assert_eq!(target_of("hermes").as_deref(), Some("hermes"));
         assert_eq!(target_of("uu-remote"), None);
 
@@ -998,24 +971,6 @@ fn catalog_with_probes(
 ) -> Vec<ToolInfo> {
     let mut v = vec![
         ToolInfo {
-            // magpie（yetone/magpie，MIT，Go 单二进制）：配置委托层——把 AI 工具的
-            // provider/模型配置交给 magpie 维护，U-King 只做下载/校验/落地/回滚与钱包计费。
-            // 安装官方桌面发行物。config_target=None：
-            // magpie 不是 U-King 的驱动配置目标（providers.rs 不认识它，也不写它的配置）。
-            // ★ 2026-10-22 重新上架（撤销 10-21 的 hidden=true 下架）：装不装都必须露出。
-            id: "magpie".into(),
-            name: "magpie".into(),
-            summary: "AI 模型与供应商配置、用量和路由管理。安装官方桌面版后直接打开独立窗口；模型和账号由 magpie 管理。".into(),
-            kind: "utility".into(),
-            installed: false,
-            action: "install".into(),
-            target: "".into(),
-            launch_cmd: "magpie".into(),
-            launch_app: "magpie".into(),
-            hidden: false,
-            config_target: None, version: None, launch_mode: LaunchMode::None,
-        },
-        ToolInfo {
             id: "claude-code".into(),
             name: "Claude Code CLI".into(),
             summary: "Anthropic 官方命令行编程助手。一键安装 + 国内驱动直连。".into(),
@@ -1055,28 +1010,6 @@ fn catalog_with_probes(
             target: "".into(),
             launch_cmd: "pi".into(),
             launch_app: "".into(),
-            hidden: false,
-            config_target: None, version: None, launch_mode: LaunchMode::None,
-        },
-        ToolInfo {
-            // ★ 2026-08-03 上架，**仅 TUI**。社区最大的开源 coding agent（★192k），
-            // 交互式界面成熟；但非交互 `opencode run` 本机三轮实测恒定挂死零输出
-            // （详见 apps.ts / providers::apply_opencode 的注释），所以它不进竞技场。
-            id: "opencode".into(),
-            name: "OpenCode".into(),
-            summary: "社区最大的开源终端编程 agent（★19 万）。交互式界面成熟、生态插件多，一键接虾盘云。注：装包 153MB、文件多，慢网要等一会儿；它的非交互模式在 Windows 上跑不起来，只当终端界面用。".into(),
-            kind: "standalone".into(),
-            installed: false,
-            action: "install".into(),
-            target: "".into(),
-            launch_cmd: "opencode".into(),
-            launch_app: "".into(),
-            // 2026-08-05 隐藏：与主推线重叠 + 153MB/18718 文件，慢网装得最久。
-            // 2026-08-24 取消隐藏（用户点名：「在我的 ai 里边也要一个」）——
-            // 🔴 隐藏它的代价一直没被算进来：`App.tsx` 是 `raw.filter(x => !x.hidden)` 全局过滤，
-            // 所以**连已经装了 opencode 的用户也一个像素都看不到它**，既不能启动也不能卸载。
-            // 「装得慢」是安装时才付的代价，不该换来「装完也找不到」。慢的那条已写进 summary
-            // 里明说（153MB），让用户自己决定，而不是替他决定看不见。
             hidden: false,
             config_target: None, version: None, launch_mode: LaunchMode::None,
         },
@@ -1256,7 +1189,6 @@ fn probe_tool(id: &str) -> Option<bool> {
         "claude-code" => crate::installer::tool_installed("claude"),
         "codex" => crate::installer::tool_installed("codex"),
         "pi" => crate::installer::tool_installed("pi"),
-        "opencode" => crate::installer::tool_installed("opencode"),
         "clawx" => crate::providers::clawx_app_installed(),
         "hermes" => crate::installer::tool_installed("hermes") || tool_dir_installed("hermes"),
         "dsh" => if cfg!(windows) {
@@ -1266,7 +1198,6 @@ fn probe_tool(id: &str) -> Option<bool> {
             },
         "uu-remote" => crate::installer::managed_desktop_installed("uu-remote"),
         "codex-app" => crate::installer::codex_app_installed(),
-        "magpie" => crate::installer::managed_desktop_installed("magpie"),
         "workbuddy" => crate::installer::managed_desktop_installed("workbuddy"),
         // 没写分支的 id 一律到这里。编译期不报错，所以靠下面那条单测盯。
         _ => return None,
@@ -1321,7 +1252,7 @@ mod catalog_probe_tests {
     #[test]
     fn installed_agents_remain_visible_and_allowed_to_launch() {
         let catalog = catalog_with_probes(None, |_| true, |_| None);
-        for id in ["claude-code", "codex", "pi", "opencode"] {
+        for id in ["claude-code", "codex", "pi"] {
             let tool = catalog.iter().find(|tool| tool.id == id).expect("registered agent missing from catalog");
             assert!(tool.installed && !tool.hidden, "{id} must be visible after detection");
             assert_eq!(tool.launch_mode, LaunchMode::EmbeddedPty, "{id} needs a terminal launcher");
@@ -1330,14 +1261,6 @@ mod catalog_probe_tests {
         let clawx = catalog.iter().find(|tool| tool.id == "clawx").unwrap();
         assert_eq!(clawx.action, "url", "ClawX installer is not verified; offer the official download");
         assert_eq!(clawx.config_target.as_deref(), Some("clawx"), "ClawX keeps its provider target");
-        // 2026-10-22 magpie 重新上架：装没装都必须露出。前端是 `raw.filter(x => !x.hidden)`
-        // 全局过滤，hidden=true 等于装完一个像素都看不到、连卸载入口都没有（opencode 08-24 的旧账）。
-        let magpie = catalog.iter().find(|tool| tool.id == "magpie").expect("magpie 必须还在目录里");
-        assert!(magpie.installed && !magpie.hidden, "magpie 装完必须可见");
-        let empty = catalog_with_probes(None, |_| false, |_| None);
-        let magpie = empty.iter().find(|tool| tool.id == "magpie").expect("uninstalled magpie still shows");
-        assert!(!magpie.installed, "uninstalled magpie still shows");
-        assert!(!magpie.hidden, "magpie 上架后未装也要露出，才能引导安装");
     }
 
     #[cfg(windows)]

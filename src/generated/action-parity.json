@@ -1774,8 +1774,7 @@
                 "clawx",
                 "hermes",
                 "dsh",
-                "pi",
-                "opencode"
+                "pi"
               ],
               "type": "string"
             },
@@ -1893,8 +1892,7 @@
               "clawx",
               "hermes",
               "dsh",
-              "pi",
-              "opencode"
+              "pi"
             ],
             "type": "string"
           }
@@ -1955,8 +1953,7 @@
               "clawx",
               "hermes",
               "dsh",
-              "pi",
-              "opencode"
+              "pi"
             ],
             "type": "string"
           }
@@ -2009,8 +2006,7 @@
               "clawx",
               "hermes",
               "dsh",
-              "pi",
-              "opencode"
+              "pi"
             ],
             "type": "string"
           }
@@ -3027,16 +3023,12 @@
             "description": "Tool id from the home page cards, e.g. claude-code, codex, openclaw, hermes.",
             "enum": [
               "agent-browser",
-              "antigravity-cli",
               "claude-code",
               "codex",
               "codex-app",
               "dsh",
               "hermes",
-              "magpie",
-              "muse-code",
               "openclaw",
-              "opencode",
               "pi"
             ],
             "type": "string"
@@ -3062,7 +3054,7 @@
   "application": {
     "id": "org.u-king.desktop",
     "name": "U-King",
-    "version": "1.4.13"
+    "version": "1.4.14"
   },
   "conformance_targets": [
     "AP-1",
@@ -3070,7 +3062,7 @@
   ],
   "generated_from": {
     "generator": "U-King Action Registry host projection",
-    "revision": "1.4.13"
+    "revision": "1.4.14"
   },
   "spec_version": "0.5.0",
   "state": {

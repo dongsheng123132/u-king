@@ -33,7 +33,7 @@ const HOT_MODELS: { id: string; tag: string }[] = [
   { id: "gpt-5.4", tag: "OpenAI 旗舰" },
   { id: "gemini-3.1-pro-preview", tag: "谷歌" },
   { id: "kimi-k3", tag: "超长上下文" },
-  { id: "gpt-image-2", tag: "画图" },
+  { id: "gpt-image-2.6-1k", tag: "画图" },
 ];
 
 /** 「复制配置文档」生成的 markdown —— 整段粘给任意 AI（ClawX/Claude/Codex/任意聊天框），
@@ -60,7 +60,7 @@ function buildConfigBlob(key: string): string {
     "- 日常最快最省：deepseek-v4-flash",
     "- 写代码 / 改 bug：claude-sonnet-5",
     "- 综合最强：gpt-5.4",
-    "- 作图默认：gpt-image-2",
+    "- 作图默认：gpt-image-2.6-1k",
     "- 文生视频：doubao-seedance-2-0-mini-260615（火山 Seedance，中文好、国内直连）",
     "- 图生视频 / 让图片动起来：也用 doubao-seedance-2-0-mini-260615（要更清晰换 doubao-seedance-2-0-fast-260128）",
     "",
@@ -82,7 +82,7 @@ function buildConfigBlob(key: string): string {
     "",
     "## SkillHub 图片技能（ch12893719743826428329324）",
     `- Base URL：${BASE_OPENAI}`,
-    `- Model：gpt-image-2`,
+    `- Model：gpt-image-2.6-1k`,
     "- API Type：openai",
     "- 参考图：这个 SkillHub 技能走 OpenAI/GPT-Image 图片接口；视频不要用它，视频请用 U-King AIGC 的 gen-video.mjs。",
     "",

@@ -11,8 +11,9 @@
  *   "version": "1.3.2",
  *   "artifactDir": "D:/release/1.3.2",
  *   "websiteDir": "D:/work/u-king/website",
- *   "targets": [{ "host": "release-host", "downloadDir": "/srv/download", "versionPaths": ["/srv/site/uking/version.json"],
- *     "skillPaths": ["/srv/site/uking/install-windows.json"], "modelCatalogPaths": ["/srv/site/uking/xiapan-models.json"], "sudo": false }],
+ *   "targets": [{ "host": "release-host", "downloadDir": "/srv/download", "additionalDownloadDirs": ["/srv/site/uking/download"],
+ *     "versionPaths": ["/srv/site/uking/version.json"], "skillPaths": ["/srv/site/uking/install-windows.json"],
+ *     "modelCatalogPaths": ["/srv/site/uking/xiapan-models.json"], "sudo": false }],
  *   "oss": { "binary": "ossutil", "bucketPrefix": "oss://example-bucket/uking" }
  * }
  */
@@ -22,6 +23,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readPeFileVersion } from "./lib/pe-file-version.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(SCRIPT_DIR, "..");
@@ -170,11 +172,18 @@ async function readConfig(configArg) {
     if (host.startsWith("-")) fail(`config.targets[${index}].host 不允许以 - 开头`);
     if (host.includes("://") || /^[^@\s:]+:[^@\s]+@/.test(host)) fail(`config.targets[${index}].host 不允许内嵌凭据`);
     const downloadDir = requireRemotePath(target.downloadDir, `config.targets[${index}].downloadDir`);
+    const additionalDownloadDirs = target.additionalDownloadDirs === undefined ? [] : (() => {
+      if (!Array.isArray(target.additionalDownloadDirs)) fail(`config.targets[${index}].additionalDownloadDirs 必须是数组`);
+      return target.additionalDownloadDirs.map((entry, pathIndex) => requireRemotePath(entry, `config.targets[${index}].additionalDownloadDirs[${pathIndex}]`));
+    })();
+    const downloadDirs = [downloadDir, ...additionalDownloadDirs];
+    if (new Set(downloadDirs).size !== downloadDirs.length) fail(`config.targets[${index}] 下载目录不能重复`);
     if (!Array.isArray(target.versionPaths) || target.versionPaths.length === 0) fail(`config.targets[${index}].versionPaths 至少需要一项`);
     if (target.sudo !== undefined && typeof target.sudo !== "boolean") fail(`config.targets[${index}].sudo 必须是布尔值`);
     return {
       host,
       downloadDir,
+      downloadDirs,
       sudo: target.sudo === true,
       versionPaths: target.versionPaths.map((entry, pathIndex) => requireRemotePath(entry, `config.targets[${index}].versionPaths[${pathIndex}]`)),
       skillPaths: target.skillPaths === undefined ? [] : (() => {
@@ -305,11 +314,29 @@ function normalizeWindowsFileVersion(raw, artifactName) {
   return parts.join(".");
 }
 
+/**
+ * 读 Windows 产物的 FileVersion。
+ *
+ * Windows 上仍走 PowerShell（这条路径是历史验证过的）。**非 Windows 不再拒绝发布** ——
+ * 直接按 PE 结构读版本资源里的 VS_FIXEDFILEINFO（`scripts/lib/pe-file-version.mjs`）。
+ * 为什么要改：Mac 包本来就在这台 Mac 上出，发布器却因为一个数字强制要 Windows 机，
+ * 于是每次发版都得把产物搬去另一台机器才能校验；一旦有人图省事跳过，这个门禁就等于不存在。
+ * 解析器已用 1.4.13 的已知产物对过（Setup/便携 都读出 1.4.13.0），不是"读个大概"。
+ */
 async function windowsFileVersion(filePath, artifactName) {
-  if (process.platform !== "win32") fail(`校验 ${artifactName} 的 FileVersion 需要在 Windows 发布机运行`);
-  const command = `$ErrorActionPreference='Stop'; [Console]::Write((Get-Item -LiteralPath ${powershellQuote(filePath)}).VersionInfo.FileVersion)`;
-  const raw = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command]);
-  return normalizeWindowsFileVersion(raw, artifactName);
+  if (process.platform === "win32") {
+    const command = `$ErrorActionPreference='Stop'; [Console]::Write((Get-Item -LiteralPath ${powershellQuote(filePath)}).VersionInfo.FileVersion)`;
+    const raw = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command]);
+    return normalizeWindowsFileVersion(raw, artifactName);
+  }
+  let version;
+  try {
+    version = readPeFileVersion(await fs.readFile(filePath));
+  } catch (error) {
+    // 读不出来 ≠ 版本对：一律拦住发布，并说清是哪个产物。
+    fail(`${artifactName} 的 FileVersion 读不出来（${error.message}）`);
+  }
+  return normalizeWindowsFileVersion(version, artifactName);
 }
 
 async function readMacReleaseProof(config, source, artifacts) {
@@ -376,8 +403,29 @@ function remoteCommand(target, command) {
   return target.sudo ? `sudo -n sh -c ${shQuote(command)}` : command;
 }
 
+/**
+ * 远端那个路径现在的哈希；文件不在或读不出来一律返回 null（= 当不一致，照常上传）。
+ *
+ * 为什么要有：发布链路要能**接着上次跑**。2026-11-21 实测新加坡机直连只有 ~11KB/s，
+ * 一次 40MB 上传要几十分钟，命令 10 分钟超时就会中断；而发布器原来对每个目标、每个目录
+ * 无条件重传，等于「断了就只能从头再来」。有了这一步，重跑时已经一致的文件直接跳过，
+ * 中断也不至于把时间全花在重复上传上。**只跳过哈希相同**的，内容不同仍然上传。
+ */
+async function remoteFileHash(target, remotePath) {
+  const script = `set -eu; if [ -f ${shQuote(remotePath)} ]; then sha256sum -- ${shQuote(remotePath)} | awk '{print $1}'; fi`;
+  try {
+    const out = (await run("ssh", sshArgs(target, remoteCommand(target, script)))).trim().split(/\s+/)[0];
+    return /^[a-f0-9]{64}$/i.test(out ?? "") ? out : null;
+  } catch {
+    return null;
+  }
+}
+
 async function remoteStage(target, localPath, remotePath, expectedHash, releaseId) {
   if (await sha256(localPath) !== expectedHash) fail(`本地冻结快照已变化：${path.basename(localPath)}`);
+  if (await remoteFileHash(target, remotePath) === expectedHash) {
+    return { remotePath, expectedHash, skip: true };
+  }
   const directory = path.posix.dirname(remotePath);
   const temporaryDir = path.posix.join(directory, ".uking-release-tmp", releaseId);
   const temporaryPath = path.posix.join(temporaryDir, path.posix.basename(remotePath));
@@ -388,12 +436,14 @@ async function remoteStage(target, localPath, remotePath, expectedHash, releaseI
   const stageScript = `set -eu; mkdir -p -- ${shQuote(temporaryDir)}; install -m 0644 -- ${shQuote(userStagingPath)} ${shQuote(temporaryPath)}; sha256sum -- ${shQuote(temporaryPath)} | awk '{print $1}'`;
   const actual = (await run("ssh", sshArgs(target, remoteCommand(target, stageScript)))).trim().split(/\s+/)[0];
   if (actual !== expectedHash) fail(`目标暂存文件哈希不匹配：${path.posix.basename(remotePath)}`);
-  return { remotePath, temporaryPath, expectedHash, backupPath: path.posix.join(directory, ".uking-backup", releaseId, path.posix.basename(remotePath)) };
+  return { remotePath, temporaryPath, expectedHash, skip: false, backupPath: path.posix.join(directory, ".uking-backup", releaseId, path.posix.basename(remotePath)) };
 }
 
 async function remoteCommit(target, staged) {
+  const pending = staged.filter((file) => !file.skip);
+  if (pending.length === 0) return; // 目标上已经全是本次要发的字节，什么都不用做
   const commands = ["set -eu"];
-  for (const file of staged) {
+  for (const file of pending) {
     commands.push(`mkdir -p -- ${shQuote(path.posix.dirname(file.backupPath))}`);
     commands.push(`if [ -f ${shQuote(file.remotePath)} ]; then cp -p -- ${shQuote(file.remotePath)} ${shQuote(file.backupPath)}; fi`);
     commands.push(`mv -f -- ${shQuote(file.temporaryPath)} ${shQuote(file.remotePath)}`);
@@ -481,8 +531,10 @@ async function publish(config, plan, journal, persistJournal) {
   for (let index = 0; index < config.targets.length; index += 1) {
     const target = config.targets[index];
     const staged = [];
-    for (const artifact of plan.artifacts) {
-      staged.push(await remoteStage(target, artifact.path, remoteJoin(target.downloadDir, artifact.name), artifact.sha256, releaseId));
+    for (const downloadDir of target.downloadDirs) {
+      for (const artifact of plan.artifacts) {
+        staged.push(await remoteStage(target, artifact.path, remoteJoin(downloadDir, artifact.name), artifact.sha256, releaseId));
+      }
     }
     journal.inFlight = { phase: "target-binaries", targetIndex: index };
     await persistJournal();
