@@ -5,16 +5,19 @@
 > 版本号四处同步：`src/version.ts` / `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml`，
 > 外加官网下发的更新说明（自升级判据）。
 
-## 未发布
+## 1.4.15（2026-11-24）
 
-- **默认对话模型改回 `deepseek-v4-flash`（2026-11-24）**。11-21 换成官方主线名 `deepseek-flash`
-  时只换了「新装默认」，没搬存量：客户机会话里钉着旧名、provider 只登记新名，引擎在本地就抛
-  `pi-ai provider "uking-xiapan" has no configured model "deepseek-v4-flash"`（DSH 的
-  `UNKNOWN_MODEL`），请求一个字节都没发出去 —— macOS 客户机 09:20「定制盘前咨询」事故。
-  现在：目录 `default` 与条目 id 回到 `deepseek-v4-flash`（version 4→5，走热下发）；
-  `apply_dsh` / `apply_pi` 在虾盘云路由上登记「正式 id + 兼容写法」两条，并在出口把任意写法
-  归一成正式 id；`accepts_image` 同时认 `deepseek-flash` / `deepseek-v4.1-flash`。
-  **别家供应商的模型名一个字节都不改写**（同名 id 不一定是同一个模型）。
+- **修掉「模型名一改就炸」这一类问题（2026-11-24「盘前咨询」事故）**。11-21 把默认名换成
+  `deepseek-flash` 时只换了新装默认、没搬存量：客户机会话里钉着旧名，而 `apply_dsh` / `apply_pi`
+  只往 provider 写一条 → 引擎在本地查表就抛 `pi-ai provider "uking-xiapan" has no configured
+  model "deepseek-v4-flash"`（DSH 的 `UNKNOWN_MODEL`），请求一个字节都没发出去。
+  现在：`apply_dsh` / `apply_pi` 对虾盘云路由**整组登记**三种历史写法（目录那条在前：
+  `deepseek-flash` / `deepseek-v4-flash` / `deepseek-v4.1-flash`）；新增 `canonical()` 在写配置与
+  发请求前把任意写法归一到**目录里实际那一条**（目录驱动，不是写死方向 —— 以后再改名也不会半边世界）。
+- **模型目录 `xiapan-models.json` 一个字没改**（仍是 v4 / `deepseek-flash`）。事故不是「名字选错」，
+  而是客户端把名字当身份；改名字只会制造第二处不一致，还会把「钉着新名的存量会话」反向炸掉。
+  这是三方会审（Sol / GLM-5.4 / 六家面板）的一致结论。
+- 别家供应商的模型名一个字节不改写（同名 id 不一定是同一个模型），有单测钉住。
 
 ## 1.4.14（2026-11-21）
 

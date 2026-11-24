@@ -321,8 +321,8 @@ pub fn delegation_env(api_key: &str) -> Vec<(String, String)> {
     let xp = builtin_providers().into_iter().find(|p| p.id == "xiapan");
     let anthropic = xp.as_ref().and_then(|p| p.anthropic_base.clone()).unwrap_or_else(|| "https://api.u-claw.org.cn".into());
     let openai = xp.as_ref().map(|p| p.openai_base.clone()).unwrap_or_else(|| "https://api.u-claw.org.cn/v1".into());
-    let model = xp.as_ref().map(|p| p.model.clone()).unwrap_or_else(|| "deepseek-v4-flash".into());
-    let small = xp.as_ref().map(|p| p.small_model.clone()).unwrap_or_else(|| "deepseek-v4-flash".into());
+    let model = xp.as_ref().map(|p| p.model.clone()).unwrap_or_else(|| "deepseek-flash".into());
+    let small = xp.as_ref().map(|p| p.small_model.clone()).unwrap_or_else(|| "deepseek-flash".into());
     let mut v: Vec<(String, String)> = Vec::new();
     if !claude_owns_config() {
         v.push(("ANTHROPIC_BASE_URL".into(), anthropic));
@@ -411,8 +411,8 @@ fn builtin_providers() -> Vec<ProviderPreset> {
             // 正文返回空 → openclaw 判 incomplete turn（stopReason=length）→ 客户看到「无法生成回复，
             // 请重试」（2026-07-10 Mac 客户机实测 + curl 复现：pro 档正文空，flash 15s 完整）。
             // flash 又快(约pro一半)又省钱(约1/3)，微信助手/办公足够；要满血 pro 在「换模型」下拉里切。
-            model: "deepseek-v4-flash".into(),
-            small_model: "deepseek-v4-flash".into(),
+            model: "deepseek-flash".into(),
+            small_model: "deepseek-flash".into(),
             // Codex 走 /v1/responses（CLI 和桌面 App 都只认这个协议）。
             //
             // 默认模型 = `deepseek-v4-flash-codex`，**不是** gpt-5.3-codex：后者贵得多
@@ -4093,15 +4093,15 @@ mod managed_provider_identity_tests {
                 );
                 assert_eq!(
                     oc["agents"]["defaults"]["imageModel"]["primary"],
-                    format!("{prov}/deepseek-v4-flash"),
-                    "收不了图的主模型必须有 imageModel 兜底到目录默认模型（2026-11-24 起是 deepseek-v4-flash）"
+                    format!("{prov}/deepseek-flash"),
+                    "收不了图的主模型必须有 imageModel 兜底到目录默认模型（目录当前是 deepseek-flash）"
                 );
 
                 let models = oc["models"]["providers"][prov]["models"].as_array().unwrap();
                 let flash = models
                     .iter()
-                    .find(|m| m["id"] == "deepseek-v4-flash")
-                    .expect("兜底模型（目录 default = deepseek-v4-flash）必须在 provider models 数组里声明，否则 imageModel 引用解析不到");
+                    .find(|m| m["id"] == "deepseek-flash")
+                    .expect("兜底模型（目录 default）必须在 provider models 数组里声明，否则 imageModel 引用解析不到");
                 assert_eq!(flash["input"], json!(["text", "image"]), "必须声明能收图");
                 let pro = models
                     .iter()
@@ -4189,10 +4189,10 @@ mod managed_provider_identity_tests {
                     assert!(primary.get("input").is_none(), "{id} 收不了图/不在目录里，不许声明 input：{primary}");
                     assert_eq!(
                         oc["agents"]["defaults"]["imageModel"]["primary"],
-                        "custom-ukingxia/deepseek-v4-flash",
-                        "{id}：imageModel 必须兜底到目录默认模型（2026-11-24 起是 deepseek-v4-flash）"
+                        "custom-ukingxia/deepseek-flash",
+                        "{id}：imageModel 必须兜底到目录默认模型（目录当前是 deepseek-flash）"
                     );
-                    let flash = models.iter().find(|m| m["id"] == "deepseek-v4-flash").expect("兜底模型（目录 default）必须声明");
+                    let flash = models.iter().find(|m| m["id"] == "deepseek-flash").expect("兜底模型（目录 default）必须声明");
                     assert_eq!(flash["input"], json!(["text", "image"]));
                 },
             );
@@ -4993,8 +4993,8 @@ mod dsh_provider_tests {
             let ids: Vec<Option<&str>> = models.iter().map(|m| at(m, &["id"]).and_then(YamlValue::as_str)).collect();
             assert_eq!(
                 ids,
-                vec![Some("deepseek-v4-flash"), Some("deepseek-v4.1-flash"), Some("deepseek-flash")],
-                "正式 id 在前，两个曾对外发过的写法都必须在册（DSH 会话可能钉着任一个）：{models:?}"
+                vec![Some("deepseek-flash"), Some("deepseek-v4-flash"), Some("deepseek-v4.1-flash")],
+                "目录那条在前，三种对外发过的写法都必须在册（DSH 会话可能钉着任一个）：{models:?}"
             );
             for m in &models {
                 assert_eq!(
@@ -11109,8 +11109,8 @@ mod auto_compact_window_tests {
             assert_eq!(get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"), Some(DEEPSEEK_AUTO_COMPACT_WINDOW.to_string()));
             assert_eq!(
                 get("ANTHROPIC_MODEL"),
-                Some("deepseek-v4-flash".to_string()),
-                "委派注入的默认模型必须跟目录 default 一致（2026-11-24 改回 deepseek-v4-flash）"
+                Some("deepseek-flash".to_string()),
+                "委派注入的默认模型必须跟目录 default 一致"
             );
         });
     }
