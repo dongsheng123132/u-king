@@ -321,8 +321,8 @@ pub fn delegation_env(api_key: &str) -> Vec<(String, String)> {
     let xp = builtin_providers().into_iter().find(|p| p.id == "xiapan");
     let anthropic = xp.as_ref().and_then(|p| p.anthropic_base.clone()).unwrap_or_else(|| "https://api.u-claw.org.cn".into());
     let openai = xp.as_ref().map(|p| p.openai_base.clone()).unwrap_or_else(|| "https://api.u-claw.org.cn/v1".into());
-    let model = xp.as_ref().map(|p| p.model.clone()).unwrap_or_else(|| "deepseek-flash".into());
-    let small = xp.as_ref().map(|p| p.small_model.clone()).unwrap_or_else(|| "deepseek-flash".into());
+    let model = xp.as_ref().map(|p| p.model.clone()).unwrap_or_else(|| "deepseek-v4-flash".into());
+    let small = xp.as_ref().map(|p| p.small_model.clone()).unwrap_or_else(|| "deepseek-v4-flash".into());
     let mut v: Vec<(String, String)> = Vec::new();
     if !claude_owns_config() {
         v.push(("ANTHROPIC_BASE_URL".into(), anthropic));
@@ -411,8 +411,8 @@ fn builtin_providers() -> Vec<ProviderPreset> {
             // 正文返回空 → openclaw 判 incomplete turn（stopReason=length）→ 客户看到「无法生成回复，
             // 请重试」（2026-07-10 Mac 客户机实测 + curl 复现：pro 档正文空，flash 15s 完整）。
             // flash 又快(约pro一半)又省钱(约1/3)，微信助手/办公足够；要满血 pro 在「换模型」下拉里切。
-            model: "deepseek-flash".into(),
-            small_model: "deepseek-flash".into(),
+            model: "deepseek-v4-flash".into(),
+            small_model: "deepseek-v4-flash".into(),
             // Codex 走 /v1/responses（CLI 和桌面 App 都只认这个协议）。
             //
             // 默认模型 = `deepseek-v4-flash-codex`，**不是** gpt-5.3-codex：后者贵得多
@@ -1646,6 +1646,11 @@ pub fn apply_xiapan_everywhere(
     if only.map(|o| o.is_empty()).unwrap_or(false) {
         return Err("没有选中任何工具".into());
     }
+    // 出口归一：会话里钉着的可能是同一个模型的另一种写法（`deepseek-flash` / `deepseek-v4.1-flash`）。
+    // 不归一就会出现「配置只写一条 + 会话钉着另一个写法」→ 引擎本地抛 UNKNOWN_MODEL，
+    // 请求一个字节都发不出去（2026-11-24 盘前咨询事故）。网关两种写法都认，所以在写配置前统一。
+    let normalized = model_override.map(model_catalog::canonical);
+    let model_override = normalized.as_deref();
     let want = |tool: &str| only.map(|o| o.iter().any(|x| x == tool)).unwrap_or(true);
     let mut r = ApplyAllResult::default();
 
@@ -3676,16 +3681,29 @@ fn apply_dsh(p: &ProviderPreset, key: &str, model: &str) -> Result<(), String> {
     // 不一定是同一个模型，硬声明就是伪能力。
     // 主模型收不了图（目录里写 text，或目录里根本没有）时什么都不加：DSH 没有 imageModel 兜底，
     // 产品要求 DSH 只做最低限度配置，不额外塞模型。
-    let mut model_entry = json!({ "id": model, "name": model });
-    if route_id == XIAPAN_MANAGED_ACCOUNT && model_catalog::accepts_image(model) {
-        model_entry["input"] = json!(["text", "image"]);
+    // 登记「正式 id + 兼容名」整组：DSH 会把每个会话的模型选择存在自己那儿，
+    // 存量会话可能钉着旧写法；只登记一条时，引擎在本地就抛 UNKNOWN_MODEL，请求发不出去
+    // （2026-11-24 盘前咨询事故）。网关这几个写法都 serving 成同一个模型，多个条目零风险。
+    let mut model_entries: Vec<Value> = Vec::new();
+    let group = if route_id == XIAPAN_MANAGED_ACCOUNT {
+        model_catalog::alias_group(model)
+    } else {
+        // 别家供应商的同名 id 不一定是同一个模型：既不替它登记别名，也不改写它给的名字。
+        vec![model.to_string()]
+    };
+    for id in group {
+        let mut entry = json!({ "id": id, "name": id });
+        if route_id == XIAPAN_MANAGED_ACCOUNT && model_catalog::accepts_image(&id) {
+            entry["input"] = json!(["text", "image"]);
+        }
+        model_entries.push(entry);
     }
     let profile = serde_yaml::to_value(json!({
         "displayName": p.name,
         "apiKeyEnv": DSH_UKING_CREDENTIAL,
         "api": "openai-completions",
         "baseURL": base,
-        "models": [model_entry]
+        "models": model_entries
     }))
     .map_err(|e| format!("生成 DSH provider 配置失败: {e}"))?;
     providers.insert(yaml_key(&route_id), profile);
@@ -4075,15 +4093,15 @@ mod managed_provider_identity_tests {
                 );
                 assert_eq!(
                     oc["agents"]["defaults"]["imageModel"]["primary"],
-                    format!("{prov}/deepseek-flash"),
-                    "收不了图的主模型必须有 imageModel 兜底到 deepseek-v4-flash"
+                    format!("{prov}/deepseek-v4-flash"),
+                    "收不了图的主模型必须有 imageModel 兜底到目录默认模型（2026-11-24 起是 deepseek-v4-flash）"
                 );
 
                 let models = oc["models"]["providers"][prov]["models"].as_array().unwrap();
                 let flash = models
                     .iter()
-                    .find(|m| m["id"] == "deepseek-flash")
-                    .expect("deepseek-v4-flash 必须在 provider models 数组里声明，否则 imageModel 引用解析不到");
+                    .find(|m| m["id"] == "deepseek-v4-flash")
+                    .expect("兜底模型（目录 default = deepseek-v4-flash）必须在 provider models 数组里声明，否则 imageModel 引用解析不到");
                 assert_eq!(flash["input"], json!(["text", "image"]), "必须声明能收图");
                 let pro = models
                     .iter()
@@ -4171,10 +4189,10 @@ mod managed_provider_identity_tests {
                     assert!(primary.get("input").is_none(), "{id} 收不了图/不在目录里，不许声明 input：{primary}");
                     assert_eq!(
                         oc["agents"]["defaults"]["imageModel"]["primary"],
-                        "custom-ukingxia/deepseek-flash",
-                        "{id}：imageModel 必须兜底到目录默认模型"
+                        "custom-ukingxia/deepseek-v4-flash",
+                        "{id}：imageModel 必须兜底到目录默认模型（2026-11-24 起是 deepseek-v4-flash）"
                     );
-                    let flash = models.iter().find(|m| m["id"] == "deepseek-flash").expect("兜底模型必须声明");
+                    let flash = models.iter().find(|m| m["id"] == "deepseek-v4-flash").expect("兜底模型（目录 default）必须声明");
                     assert_eq!(flash["input"], json!(["text", "image"]));
                 },
             );
@@ -4970,16 +4988,21 @@ mod dsh_provider_tests {
             apply_dsh(&p, "sk-device-secret", "deepseek-flash").unwrap();
 
             let models = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
-            assert_eq!(models.len(), 1, "只该写主模型这一条，不额外塞模型：{models:?}");
+            // 主模型 + 同一个模型的兼容写法各一条：客户机的会话可能钉着其中任一写法，
+            // 只写一条时引擎会在本地抛 UNKNOWN_MODEL（2026-11-24 事故）。
+            let ids: Vec<Option<&str>> = models.iter().map(|m| at(m, &["id"]).and_then(YamlValue::as_str)).collect();
             assert_eq!(
-                at(&models[0], &["id"]).and_then(YamlValue::as_str),
-                Some("deepseek-flash")
+                ids,
+                vec![Some("deepseek-v4-flash"), Some("deepseek-v4.1-flash"), Some("deepseek-flash")],
+                "正式 id 在前，两个曾对外发过的写法都必须在册（DSH 会话可能钉着任一个）：{models:?}"
             );
-            assert_eq!(
-                model_input(&models[0]),
-                Some(vec!["text".to_string(), "image".to_string()]),
-                "虾盘云 flash 必须声明能收图：{models:?}",
-            );
+            for m in &models {
+                assert_eq!(
+                    model_input(m),
+                    Some(vec!["text".to_string(), "image".to_string()]),
+                    "虾盘云 flash 必须声明能收图：{models:?}",
+                );
+            }
         });
     }
 
@@ -5014,8 +5037,12 @@ mod dsh_provider_tests {
             for id in ["kimi-k3", "deepseek-flash"] {
                 apply_dsh(&p, "sk-device-secret", id).unwrap();
                 let models = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
-                assert_eq!(models.len(), 1, "{id}: {models:?}");
-                assert_eq!(model_input(&models[0]), image_input, "{id} 目录里收图，必须声明：{models:?}");
+                // 只有 flash 家族有第二种写法（主模型 + 兼容名），其它模型严格一条。
+                let expect = model_catalog::alias_group(id).len();
+                assert_eq!(models.len(), expect, "{id}: {models:?}");
+                for m in &models {
+                    assert_eq!(model_input(m), image_input, "{id} 目录里收图，必须声明：{models:?}");
+                }
             }
             for id in ["deepseek-v4-pro", "qwen3.7-max", "glm-5.3", "glm-5.3-flash", "some-user-typed-model"] {
                 apply_dsh(&p, "sk-device-secret", id).unwrap();
@@ -5075,8 +5102,10 @@ mod dsh_provider_tests {
             apply_dsh(&p, "sk-b", "deepseek-flash").unwrap();
             let again = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
             assert_eq!(again, first, "重复 apply 不许改变 models 内容");
-            assert_eq!(again.len(), 1);
-            assert_eq!(model_input(&again[0]), image_input, "input 不许重复或变形：{again:?}");
+            assert_eq!(again.len(), 3, "正式 id + 两个曾发过的写法：{again:?}");
+            for m in &again {
+                assert_eq!(model_input(m), image_input, "input 不许重复或变形：{again:?}");
+            }
 
             apply_dsh(&p, "sk-b", "deepseek-v4-pro").unwrap();
             let pro = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
@@ -5544,13 +5573,15 @@ fn apply_pi(p: &ProviderPreset, key: &str, model: &str) -> Result<(), String> {
             // 这个开关在不触发时**零副作用**（pi 照常发 system 角色），所以无条件写死。
             // 2026-08-04 本机实测：加 reasoning 不加 compat → 400；加了 compat → 正常回话。
             "compat": { "supportsDeveloperRole": false },
-            "models": [{
-                "id": model,
-                "name": model,
+            // 同样登记整组写法：pi 的 settings.json 里 defaultModel 可能是另一个写法，
+            // 只登记一条 → pi 侧报「provider 里没有这个模型」，一句请求都发不出。
+            "models": (if managed_provider_id(p) == XIAPAN_MANAGED_ACCOUNT { model_catalog::alias_group(model) } else { vec![model.to_string()] }).into_iter().map(|id| serde_json::json!({
+                "id": id,
+                "name": id,
                 "input": ["text"],
                 "contextWindow": 131072,
                 "maxTokens": 8192,
-            }],
+            })).collect::<Vec<_>>(),
         }),
     );
     let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
@@ -11076,7 +11107,11 @@ mod auto_compact_window_tests {
             let get = |k: &str| v.iter().find(|(key, _)| key == k).map(|(_, val)| val.clone());
             assert_eq!(get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), Some(DEEPSEEK_AUTO_COMPACT_WINDOW.to_string()));
             assert_eq!(get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"), Some(DEEPSEEK_AUTO_COMPACT_WINDOW.to_string()));
-            assert_eq!(get("ANTHROPIC_MODEL"), Some("deepseek-flash".to_string()));
+            assert_eq!(
+                get("ANTHROPIC_MODEL"),
+                Some("deepseek-v4-flash".to_string()),
+                "委派注入的默认模型必须跟目录 default 一致（2026-11-24 改回 deepseek-v4-flash）"
+            );
         });
     }
 

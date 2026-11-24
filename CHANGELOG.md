@@ -5,6 +5,17 @@
 > 版本号四处同步：`src/version.ts` / `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml`，
 > 外加官网下发的更新说明（自升级判据）。
 
+## 未发布
+
+- **默认对话模型改回 `deepseek-v4-flash`（2026-11-24）**。11-21 换成官方主线名 `deepseek-flash`
+  时只换了「新装默认」，没搬存量：客户机会话里钉着旧名、provider 只登记新名，引擎在本地就抛
+  `pi-ai provider "uking-xiapan" has no configured model "deepseek-v4-flash"`（DSH 的
+  `UNKNOWN_MODEL`），请求一个字节都没发出去 —— macOS 客户机 09:20「定制盘前咨询」事故。
+  现在：目录 `default` 与条目 id 回到 `deepseek-v4-flash`（version 4→5，走热下发）；
+  `apply_dsh` / `apply_pi` 在虾盘云路由上登记「正式 id + 兼容写法」两条，并在出口把任意写法
+  归一成正式 id；`accepts_image` 同时认 `deepseek-flash` / `deepseek-v4.1-flash`。
+  **别家供应商的模型名一个字节都不改写**（同名 id 不一定是同一个模型）。
+
 ## 1.4.14（2026-11-21）
 
 按「面向小白，一次装好就能用」做减法，并把默认模型换成当前性价比最好的两个。
