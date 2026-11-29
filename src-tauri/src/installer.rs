@@ -1258,8 +1258,8 @@ pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_count: Option<usize
     crate::ulog::section("update", &format!("一键升级 {} → {}", info.current, info.latest));
     // 每一步失败都记进账本：连续失败到 1 次，界面就不再劝「再点一次」，改推覆盖安装。
     let fail = |e: &String| record_update_failure(&info.latest, e);
-    let (exe, dir) = exe_dir().inspect_err(&fail)?;
-    download_new_exe(&info.latest, progress).inspect_err(&fail)?;
+    let (exe, dir) = exe_dir().inspect_err(fail)?;
+    download_new_exe(&info.latest, progress).inspect_err(fail)?;
     reject_new_terminal_sessions(ack_terminal_count)?;
     crate::ulog::write("update", "新版包已就位并校验通过，开始替换");
     progress("swap", 0);
@@ -1273,7 +1273,7 @@ pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_count: Option<usize
         // 只消费本次刚写出的快照；旧恢复卡不能因本次失败而被删掉。
         let _ = crate::term::term_snapshot_consume();
     }
-    applied.inspect_err(&fail)
+    applied.inspect_err(fail)
 }
 
 #[cfg(target_os = "macos")]
@@ -1407,7 +1407,7 @@ fn verify_mac_manifest_signature(
 
     if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
         || target.contains(['\r', '\n'])
-        || signature.is_empty() || signature.len() > 4096 || signature.len() % 4 != 0
+        || signature.is_empty() || signature.len() > 4096 || !signature.len().is_multiple_of(4)
         || !signature.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
     {
         return Err(MAC_PUBLISHER_UNVERIFIED.into());
@@ -1704,7 +1704,7 @@ fn remove_mac_update_state_marker(app: &Path, suffix: &str) -> bool {
     let flag = mac_update_state(app, suffix);
     let Some(name) = flag.file_name() else { return false };
     match parent.open_file(name) {
-        Ok(file) => file.metadata().map_or(false, |m| mac_update_marker_owned(&m)) && parent.remove(name).is_ok(),
+        Ok(file) => file.metadata().is_ok_and(|m| mac_update_marker_owned(&m)) && parent.remove(name).is_ok(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(_) => false,
     }
@@ -1724,7 +1724,7 @@ fn check_mac_update_confirmed_marker(app: &Path, target: &str, token: &str) -> b
         return false;
     }
     let Ok(stage) = parent.child(std::ffi::OsStr::new(token), false) else { return false };
-    if !stage.metadata().map_or(false, |m| mac_update_owned(&m)) {
+    if !stage.metadata().is_ok_and(|m| mac_update_owned(&m)) {
         return false;
     }
     let Some(confirmed_text) = read_mac_update_marker(&stage, std::ffi::OsStr::new("confirmed")) else {
@@ -2333,8 +2333,8 @@ pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_count: Option<usize
         return Err(if info.checked_ok { "当前没有可用的 Mac 更新" } else { "无法确认 Mac 更新的目标版本" }.into());
     }
     let fail = |e: &String| record_update_failure(&info.latest, e);
-    let (app, parent) = mac_app_bundle().inspect_err(&fail)?;
-    let root = mac_stage_root(&parent).inspect_err(&fail)?;
+    let (app, parent) = mac_app_bundle().inspect_err(fail)?;
+    let root = mac_stage_root(&parent).inspect_err(fail)?;
     let result = (|| {
         let trusted_team = trusted_mac_signing_team(&app, deadline)?;
         let staged_app = download_new_mac_app(&root, &info, trusted_team.as_deref(), deadline, progress)?;
@@ -2354,7 +2354,7 @@ pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_count: Option<usize
         // 已启动脚本时，脚本收到新版的首启确认后才清理。
         std::thread::spawn(move || { let _ = std::fs::remove_dir_all(root); });
     }
-    result.inspect_err(&fail)
+    result.inspect_err(fail)
 }
 
 /// 其它非 Windows/macOS 平台暂不支持软件内自升级，引导去下载页。
@@ -4117,7 +4117,7 @@ pub fn ensure_codex_binary(
     // verify 立刻看到），三管齐下保证兜底装的好二进制真的能被 `codex --version` 命中。
     remove_shadowing_codex(&dest_dir);
     let _ = add_user_path(&dest_dir);
-    prepend_process_path(&[dest_dir.clone()]);
+    prepend_process_path(std::slice::from_ref(&dest_dir));
 
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_dir_all(&work);
@@ -4207,7 +4207,7 @@ fn write_openclaw_xiapan() -> Result<String, String> {
     Ok(path.display().to_string())
 }
 
-pub(crate) fn write_openclaw_config(path: &PathBuf, data: &[u8]) -> Result<(), String> {
+pub(crate) fn write_openclaw_config(path: &Path, data: &[u8]) -> Result<(), String> {
     crate::providers::backup_once(path);
     crate::providers::atomic_write(path, data).map_err(|e| format!("写 openclaw.json 失败: {e}"))
 }

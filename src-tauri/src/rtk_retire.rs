@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// 原子写由组合根注入（lib.rs 传 `providers::atomic_write`），本模块不直接依赖 providers（模块耦合闸门）。
-type WriteFn<'a> = &'a dyn Fn(&PathBuf, &[u8]) -> Result<(), String>;
+type WriteFn<'a> = &'a dyn Fn(&Path, &[u8]) -> Result<(), String>;
 
 /// 读完 stdin 丢弃；`_out` 永远不写。拆出来是为了能脱离真 stdin 测「输出为空」。
 fn passthrough<R: Read, W: Write>(mut input: R, _out: W) -> i32 {
@@ -116,7 +116,7 @@ mod tests {
     const USER_RTK: &str = "rtk hook claude";
     const USER_RTK_PATH: &str = "/usr/local/bin/rtk hook claude";
 
-    fn w(p: &PathBuf, d: &[u8]) -> Result<(), String> { std::fs::write(p, d).map_err(|e| e.to_string()) }
+    fn w(p: &Path, d: &[u8]) -> Result<(), String> { std::fs::write(p, d).map_err(|e| e.to_string()) }
     fn write(root: &Path, json: &str) -> PathBuf {
         let p = root.join(".claude").join("settings.json");
         std::fs::write(&p, json).unwrap();

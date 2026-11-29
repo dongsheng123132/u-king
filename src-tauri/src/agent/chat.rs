@@ -510,7 +510,21 @@ pub async fn chat_send(
         let emit = |v: Value| {
             let _ = on_event.send(v);
         };
-        run_chat_with_run(run, task_id, messages, model, api_key, base_url, workspace, approval_mode, true, false, &emit)
+        run_chat_with_run(
+            run,
+            ChatCall {
+                task_id,
+                messages,
+                model,
+                api_key,
+                base_url,
+                workspace,
+                approval_mode,
+                allow_actions: true,
+                headless: false,
+                emit: &emit,
+            },
+        )
     })
     .await
     .map_err(|e| format!("对话调度失败: {e}"))?
@@ -532,15 +546,34 @@ fn run_chat(
     let run = match ChatRun::begin(&task_id, None)? {
         BeginRun::Started(run) => run,
         BeginRun::PreCancelled => {
-            let _ = emit(json!({"kind": "done", "status": "cancelled"}));
+            emit(json!({"kind": "done", "status": "cancelled"}));
             return Ok(());
         }
     };
-    run_chat_with_run(run, task_id, messages, model, api_key, base_url, workspace, approval_mode, allow_actions, headless, emit)
+    run_chat_with_run(
+        run,
+        ChatCall {
+            task_id,
+            messages,
+            model,
+            api_key,
+            base_url,
+            workspace,
+            approval_mode,
+            allow_actions,
+            headless,
+            emit,
+        },
+    )
 }
 
-fn run_chat_with_run(
-    run: ChatRun,
+/// `run_chat_with_run` 的入参。
+///
+/// 这十个值原先是一个个平铺的位置参数，调用点上长这样：
+/// `…, base_url, workspace, approval_mode, true, false, &emit` ——
+/// `true`/`false` 分别是 `allow_actions`/`headless`，读代码的人得回头数签名。
+/// 打包成结构体后字段名就写在调用点上，也不再有 11 个参数的签名。
+struct ChatCall<'a> {
     task_id: String,
     messages: Value,
     model: String,
@@ -550,8 +583,22 @@ fn run_chat_with_run(
     approval_mode: Option<String>,
     allow_actions: bool,
     headless: bool,
-    emit: &dyn Fn(Value),
-) -> Result<(), String> {
+    emit: &'a dyn Fn(Value),
+}
+
+fn run_chat_with_run(run: ChatRun, call: ChatCall<'_>) -> Result<(), String> {
+    let ChatCall {
+        task_id,
+        messages,
+        model,
+        api_key,
+        base_url,
+        workspace,
+        approval_mode,
+        allow_actions,
+        headless,
+        emit,
+    } = call;
     let endpoint = chat_endpoint(base_url.as_deref());
     let mut msgs: Vec<Value> = messages.as_array().cloned().unwrap_or_default();
     // ★ **北桥：把任务本象编译进系统消息**（2Origin「状态 → Context」总线在轻助手这一侧的落点）。
@@ -617,10 +664,10 @@ fn run_chat_with_run(
         if is_cancelled(&task_id) { break; }
         let (tool_calls, api_err) = match result {
             Ok(x) => x,
-            Err(e) => { tlog.finish("error", None); let _ = emit(json!({ "kind": "done", "status": "error", "message": e })); return Ok(()); }
+            Err(e) => { tlog.finish("error", None); emit(json!({ "kind": "done", "status": "error", "message": e })); return Ok(()); }
         };
-        if let Some(e) = api_err { tlog.finish("error", None); let _ = emit(json!({ "kind": "done", "status": "error", "message": e })); return Ok(()); }
-        if tool_calls.is_empty() { tlog.finish("ok", None); let _ = emit(json!({ "kind": "done", "status": "ok" })); return Ok(()); }
+        if let Some(e) = api_err { tlog.finish("error", None); emit(json!({ "kind": "done", "status": "error", "message": e })); return Ok(()); }
+        if tool_calls.is_empty() { tlog.finish("ok", None); emit(json!({ "kind": "done", "status": "ok" })); return Ok(()); }
         let tc_json: Vec<Value> = tool_calls.iter().map(|t| json!({ "id": t.id, "type": "function", "function": { "name": t.name, "arguments": t.args } })).collect();
         msgs.push(json!({ "role": "assistant", "content": Value::Null, "tool_calls": tc_json }));
         for t in &tool_calls {
@@ -687,7 +734,7 @@ fn stream_once(msgs: &Value, tools: &Value, model: &str, api_key: &str, endpoint
             let Ok(v) = serde_json::from_str::<Value>(data) else { continue; };
             if let Some(m) = v.pointer("/error/message").and_then(|m| m.as_str()) { api_err = Some(redact_secret(m, api_key)); continue; }
             let delta = v.pointer("/choices/0/delta");
-            if let Some(txt) = delta.and_then(|d| d.pointer("/content")).and_then(|c| c.as_str()) { if !txt.is_empty() { let _ = emit(json!({ "kind": "delta", "text": txt })); } }
+            if let Some(txt) = delta.and_then(|d| d.pointer("/content")).and_then(|c| c.as_str()) { if !txt.is_empty() { emit(json!({ "kind": "delta", "text": txt })); } }
             if let Some(tcs) = delta.and_then(|d| d.get("tool_calls")).and_then(|t| t.as_array()) {
                 for tc in tcs {
                     let idx = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
@@ -882,7 +929,7 @@ fn ask_approval(task_id: &str, detail: Value, emit: &dyn Fn(Value)) ->bool {
     let mut ev = detail;
     ev["kind"] = json!("approval");
     ev["id"] = json!(approval_id);
-    let _ = emit(ev);
+    emit(ev);
     let ok = !is_cancelled(task_id) && rx.recv_timeout(Duration::from_secs(180)).unwrap_or(false) && !is_cancelled(task_id);
     if let Ok(mut m) = approvals().lock() { m.remove(&approval_id); }
     ok
@@ -1083,7 +1130,7 @@ fn run_shell(command: &str, cwd: &str, task_id: &str, api_key: &str, emit: &dyn 
             if g.len() > streamed {
                 let chunk: String = g[streamed..].to_string();
                 streamed = g.len();
-                let _ = emit(json!({ "kind": "tool", "name": "run_command", "phase": "output", "command": command, "chunk": chunk }));
+                emit(json!({ "kind": "tool", "name": "run_command", "phase": "output", "command": command, "chunk": chunk }));
             }
         }
         if start.elapsed() > Duration::from_secs(timeout_secs) { kill_tree_by_pid(pid); let _ = child.kill(); timed_out = true; break; }
@@ -1097,7 +1144,7 @@ fn run_shell(command: &str, cwd: &str, task_id: &str, api_key: &str, emit: &dyn 
     // 收尾：进程退出后 reader 线程可能又写了最后一段，补推
     if let Ok(g) = buf.lock() {
         if g.len() > streamed {
-            let _ = emit(json!({ "kind": "tool", "name": "run_command", "phase": "output", "command": command, "chunk": g[streamed..].to_string() }));
+            emit(json!({ "kind": "tool", "name": "run_command", "phase": "output", "command": command, "chunk": g[streamed..].to_string() }));
         }
     }
     // 首+尾截断：只留头会把结尾报错吞掉，模型看不到错在哪
@@ -1133,7 +1180,7 @@ fn exec_tool(name: &str, args_json: &str, task_id: &str, workspace: Option<&str>
                 "list_dir" => {
                     let rel = args.get("path").and_then(|p| p.as_str()).unwrap_or("");
                     let entries = Workspace::open(ws).and_then(|workspace| workspace.list(rel));
-                    let _ = emit(json!({ "kind": "tool", "name": "list_dir", "phase": "result", "path": rel }));
+                    emit(json!({ "kind": "tool", "name": "list_dir", "phase": "result", "path": rel }));
                     match entries {
                         Ok(mut n) => { n.sort(); if n.is_empty() { "（空目录）".into() } else { n.join("\n") } }
                         Err(e) => format!("列目录失败：{e}"),
@@ -1144,7 +1191,7 @@ fn exec_tool(name: &str, args_json: &str, task_id: &str, workspace: Option<&str>
                     let mut contents = Vec::new();
                     let result = Workspace::open(ws).and_then(|workspace| workspace.open_file(rel))
                         .and_then(|file| file.take(MAX_READ_BYTES as u64 + 1).read_to_end(&mut contents).map_err(|e| e.to_string()));
-                    let _ = emit(json!({ "kind": "tool", "name": "read_file", "phase": "result", "path": rel }));
+                    emit(json!({ "kind": "tool", "name": "read_file", "phase": "result", "path": rel }));
                     match result { Ok(_) => { let b = contents; let t = b.len() > MAX_READ_BYTES; let mut s = String::from_utf8_lossy(&b[..b.len().min(MAX_READ_BYTES)]).to_string(); if t { s.push_str("\n…（文件过大，已截断）"); } s } Err(e) => format!("读文件失败：{e}") }
                 }
                 "write_file" => {
@@ -1159,12 +1206,12 @@ fn exec_tool(name: &str, args_json: &str, task_id: &str, workspace: Option<&str>
                     let old = String::from_utf8_lossy(&old[..old.len().min(MAX_READ_BYTES)]);
                     // 写：ask 模式要审批（带 diff 预览：old/new 让前端出 Codex 式 +/- 视图）；auto/full 自动
                     if mode == "ask" && !ask_approval(task_id, json!({ "tool": "write_file", "path": rel, "is_new": is_new, "old": diff_cap(&old), "new": diff_cap(&content) }), emit) {
-                        let _ = emit(json!({ "kind": "tool", "name": "write_file", "phase": "error", "path": rel, "message": "用户拒绝或超时" }));
+                        emit(json!({ "kind": "tool", "name": "write_file", "phase": "error", "path": rel, "message": "用户拒绝或超时" }));
                         return "用户拒绝了这次写入。".into();
                     }
                     match prepared.write(content.as_bytes()) {
-                        Ok(_) => { let _ = emit(json!({ "kind": "tool", "name": "write_file", "phase": "result", "path": rel, "bytes": content.len(), "is_new": is_new, "old": diff_cap(&old), "new": diff_cap(&content) })); format!("已写入 {rel}（{} 字节）", content.len()) }
-                        Err(e) => { let _ = emit(json!({ "kind": "tool", "name": "write_file", "phase": "error", "path": rel, "message": e.to_string() })); format!("写文件失败：{e}") }
+                        Ok(_) => { emit(json!({ "kind": "tool", "name": "write_file", "phase": "result", "path": rel, "bytes": content.len(), "is_new": is_new, "old": diff_cap(&old), "new": diff_cap(&content) })); format!("已写入 {rel}（{} 字节）", content.len()) }
+                        Err(e) => { emit(json!({ "kind": "tool", "name": "write_file", "phase": "error", "path": rel, "message": e.to_string() })); format!("写文件失败：{e}") }
                     }
                 }
                 "edit_file" => {
@@ -1189,31 +1236,31 @@ fn exec_tool(name: &str, args_json: &str, task_id: &str, workspace: Option<&str>
                     let replaced = if replace_all { count } else { 1 };
                     // 改：ask 模式要审批（带 diff 预览：发 old_string/new_string 这个改动片段，diff 精准=只显示改的那段，像 Codex）；auto/full 自动
                     if mode == "ask" && !ask_approval(task_id, json!({ "tool": "edit_file", "path": rel, "old": diff_cap(old_string), "new": diff_cap(new_string) }), emit) {
-                        let _ = emit(json!({ "kind": "tool", "name": "edit_file", "phase": "error", "path": rel, "message": "用户拒绝或超时" }));
+                        emit(json!({ "kind": "tool", "name": "edit_file", "phase": "error", "path": rel, "message": "用户拒绝或超时" }));
                         return "用户拒绝了这次改动。".into();
                     }
                     match prepared.write(new_content.as_bytes()) {
-                        Ok(_) => { let _ = emit(json!({ "kind": "tool", "name": "edit_file", "phase": "result", "path": rel, "replaced": replaced, "old": diff_cap(old_string), "new": diff_cap(new_string) })); format!("已改 {rel}（替换 {replaced} 处）") }
-                        Err(e) => { let _ = emit(json!({ "kind": "tool", "name": "edit_file", "phase": "error", "path": rel, "message": e.to_string() })); format!("写文件失败：{e}") }
+                        Ok(_) => { emit(json!({ "kind": "tool", "name": "edit_file", "phase": "result", "path": rel, "replaced": replaced, "old": diff_cap(old_string), "new": diff_cap(new_string) })); format!("已改 {rel}（替换 {replaced} 处）") }
+                        Err(e) => { emit(json!({ "kind": "tool", "name": "edit_file", "phase": "error", "path": rel, "message": e.to_string() })); format!("写文件失败：{e}") }
                     }
                 }
                 "run_command" => {
                     let command = args.get("command").and_then(|c| c.as_str()).unwrap_or("").trim().to_string();
                     if command.is_empty() { return "没有拿到命令".into(); }
                     if is_dangerous(&command) {
-                        let _ = emit(json!({ "kind": "tool", "name": "run_command", "phase": "error", "command": command, "message": "危险命令已被安全策略拦截" }));
+                        emit(json!({ "kind": "tool", "name": "run_command", "phase": "error", "command": command, "message": "危险命令已被安全策略拦截" }));
                         return "该命令涉及格盘/关机/删系统等危险操作，已被 U-King 安全策略拦截，拒绝执行。".into();
                     }
                     // 审批：full 全自动；auto 只对「明显只读安全」的命令自动跑（像 Codex Auto），其余问；ask 一律问
                     let auto_ok = mode == "full" || (mode == "auto" && is_safe_readonly_command(&command));
                     if !auto_ok && !ask_approval(task_id, json!({ "tool": "run_command", "command": command }), emit) {
-                        let _ = emit(json!({ "kind": "tool", "name": "run_command", "phase": "error", "command": command, "message": "用户拒绝或超时" }));
+                        emit(json!({ "kind": "tool", "name": "run_command", "phase": "error", "command": command, "message": "用户拒绝或超时" }));
                         return "用户拒绝了这条命令。".into();
                     }
-                    let _ = emit(json!({ "kind": "tool", "name": "run_command", "phase": "start", "command": command }));
+                    emit(json!({ "kind": "tool", "name": "run_command", "phase": "start", "command": command }));
                     let out = run_shell(&command, ws, task_id, api_key, emit);
                     // 输出已在 run_shell 里边跑边流（phase:"output"），result 只收尾标记完成，不再重复整段
-                    let _ = emit(json!({ "kind": "tool", "name": "run_command", "phase": "result", "command": command }));
+                    emit(json!({ "kind": "tool", "name": "run_command", "phase": "result", "command": command }));
                     format!("命令输出：\n{out}")
                 }
                 _ => unreachable!(),
@@ -1247,7 +1294,7 @@ fn exec_uking_action(task_id: &str, args: &Value, mode: &str, headless: bool, em
         Some(v @ Value::Object(_)) => v.clone(),
         Some(other) => return format!("uking_action 的 input 必须是 JSON 对象（收到 {other}）"),
     };
-    let _ = emit(json!({ "kind": "tool", "name": "uking_action", "phase": "start", "action": action_id }));
+    emit(json!({ "kind": "tool", "name": "uking_action", "phase": "start", "action": action_id }));
     // 带 AI 上下文：动作的归属由上面的 tap 记，不让 actions.rs 把 AI 干的事写成「人干的」。
     let first = crate::actions::with_ai_context(|| crate::actions::run_checked(&action_id, input.clone()));
     match first {
@@ -1255,7 +1302,7 @@ fn exec_uking_action(task_id: &str, args: &Value, mode: &str, headless: bool, em
         Err(e) if e.code == "confirmation_required" => {
             // 无人值守（无头测试/自动化）：写动作绝不自动执行 —— 没有前端弹窗可点，放行就是替用户做决定。
             if headless {
-                let _ = emit(json!({ "kind": "tool", "name": "uking_action", "phase": "error", "action": action_id, "message": "无人值守下写操作不自动执行" }));
+                emit(json!({ "kind": "tool", "name": "uking_action", "phase": "error", "action": action_id, "message": "无人值守下写操作不自动执行" }));
                 return format!("`{action_id}` 是写操作（会改这台机器），无人值守的对话不允许自动执行。请只调只读动作（清单里标【读】的，如 runtime.stack.inspect / runtime.usage_local.inspect / runtime.rtk.inspect）。");
             }
             let ok = if mode == "full" {
@@ -1275,20 +1322,20 @@ fn exec_uking_action(task_id: &str, args: &Value, mode: &str, headless: bool, em
                 )
             };
             if !ok {
-                let _ = emit(json!({ "kind": "tool", "name": "uking_action", "phase": "error", "action": action_id, "message": "用户拒绝或超时" }));
+                emit(json!({ "kind": "tool", "name": "uking_action", "phase": "error", "action": action_id, "message": "用户拒绝或超时" }));
                 return format!("用户拒绝了 {action_id}。");
             }
             input["confirm"] = json!(true);
             match crate::actions::with_ai_context(|| crate::actions::run_checked(&action_id, input)) {
                 Ok(v) => uking_action_result(&action_id, v, emit),
                 Err(e) => {
-                    let _ = emit(json!({ "kind": "tool", "name": "uking_action", "phase": "error", "action": action_id, "message": e.message }));
+                    emit(json!({ "kind": "tool", "name": "uking_action", "phase": "error", "action": action_id, "message": e.message }));
                     format!("{action_id} 失败：{}", e.message)
                 }
             }
         }
         Err(e) => {
-            let _ = emit(json!({ "kind": "tool", "name": "uking_action", "phase": "error", "action": action_id, "message": e.message }));
+            emit(json!({ "kind": "tool", "name": "uking_action", "phase": "error", "action": action_id, "message": e.message }));
             format!("{action_id} 失败：{}", e.message)
         }
     }
@@ -1308,7 +1355,7 @@ fn uking_action_manifest() -> String {
 
 /// 动作成功结果转成给模型看的文本：字符串直用，JSON 美化，封顶防塞爆模型上下文。
 fn uking_action_result(action_id: &str, v: Value, emit: &dyn Fn(Value)) -> String {
-    let _ = emit(json!({ "kind": "tool", "name": "uking_action", "phase": "result", "action": action_id }));
+    emit(json!({ "kind": "tool", "name": "uking_action", "phase": "result", "action": action_id }));
     let text = match v {
         Value::String(s) => s,
         other => serde_json::to_string_pretty(&other).unwrap_or_else(|_| "（动作成功，但结果无法序列化）".into()),

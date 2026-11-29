@@ -1045,7 +1045,7 @@ fn dsh_dir() -> PathBuf {
 /// 这期间进程崩溃，或 rename 因为杀软/同步盘占用目标句柄而失败（sharing violation），
 /// 目标文件已经被删掉且没有回滚，客户机上会看到配置文件凭空消失。直接 rename，失败就是
 /// 失败（原文件还在原地，只是没被换成新内容），不会有「文件被删但换不上新的」这个中间态。
-pub(crate) fn atomic_write(path: &PathBuf, data: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     atomic_write_with_mode(path, data, credential_config(path))
 }
 
@@ -1104,7 +1104,7 @@ fn copy_config(src: &Path, dest: &Path, credential: bool) -> Result<(), String> 
     }
 }
 
-pub(crate) fn backup_once(path: &PathBuf) {
+pub(crate) fn backup_once(path: &Path) {
     if !path.exists() {
         return;
     }
@@ -1137,7 +1137,7 @@ pub(crate) fn backup_once(path: &PathBuf) {
 /// 永远匹配不上，于是 `.env` 的轮换备份从不清理（BACKUP_RETAIN=5 形同虚设，实测某客户机上
 /// 已堆积 359 份）。改成从 `path.with_extension(format!("{ext}.uking-bak"))`（跟锚点
 /// 完全一样的构造）反推文件名再加一个点，两处规则不可能再分叉。
-fn prune_rolling_backups(path: &PathBuf, ext: &str) {
+fn prune_rolling_backups(path: &Path, ext: &str) {
     let Some(dir) = path.parent() else { return };
     let Some(anchor_name) = path
         .with_extension(format!("{ext}.uking-bak"))
@@ -3540,7 +3540,7 @@ pub(crate) fn restrict_existing_driver_credentials() {
     }
 }
 
-pub(crate) fn atomic_write_owner_only(path: &PathBuf, data: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write_owner_only(path: &Path, data: &[u8]) -> Result<(), String> {
     atomic_write_with_mode(path, data, true)
 }
 
@@ -12371,7 +12371,7 @@ mod claude_window_probe_tests {
             assert!(eff.base_url.is_none());
             assert_eq!(live_readback_driver(eff, Some("xiapan".into())), None);
             assert!(
-                driver_status().active.get("opencode").is_none(),
+                !driver_status().active.contains_key("opencode"),
                 "opencode must not fall back to stale xiapan when both config files are absent",
             );
         });

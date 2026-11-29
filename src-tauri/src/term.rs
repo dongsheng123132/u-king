@@ -1187,7 +1187,7 @@ pub fn term_open_external(cmd: Option<String>, cwd: Option<String>) -> Result<()
             .arg(&script_file)
             .spawn()
             .map_err(|e| format!("启动独立终端失败: {e}"))?;
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
