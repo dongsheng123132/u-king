@@ -479,6 +479,16 @@ mod tests {
     }
 
     #[test]
+    fn embedded_revision_ignores_a_same_version_cached_catalog() {
+        crate::testsandbox::with_sandbox("model-catalog-revision", &[], |root| {
+            let path = root.join("demo.json");
+            assert!(embedded().version >= 5);
+            write_cache_at(&path, &with_version(5)).unwrap();
+            assert!(read_cache_at(&path, embedded().version).is_none());
+        });
+    }
+
+    #[test]
     fn embedded_json_is_valid() {
         let c = parse_validated(EMBEDDED).expect("内嵌 xiapan-models.json 必须通过校验");
         assert_eq!(c.catalog, CATALOG_NAME);

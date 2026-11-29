@@ -1,6 +1,6 @@
 {
   "catalog": "xiapan-models",
-  "version": 4,
+  "version": 5,
   "updated": "2026-11-21",
   "default": "deepseek-flash",
   "strong": "deepseek-v4-pro",

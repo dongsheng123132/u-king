@@ -162,8 +162,12 @@ export function App() {
   const [launchFolder, setLaunchFolder] = useState<{ tool: ToolInfo; resolve: (path: string | null) => void } | null>(null);
   const launchFolderPending = useRef<((path: string | null) => void) | null>(null);
   const launchingTools = useRef(new Set<string>());
-  // ClawX 下载/安装进度（210MB 大包，常驻进度条让小白安心，不以为卡死）。
+  // ClawX 下载/安装进度（约 390MB 大包，常驻进度条让小白安心，不以为卡死）。
   const [clawxProgress, setClawxProgress] = useState<string | null>(null);
+  // 「ClawX 装了但打不开」——只有**启动真的失败过**才露出「重装 / 修复」。
+  // 常驻一条修复条，对所有 ClawX 正常工作的客户就是噪音（本仓做减法）；按需出现才对得上场景：
+  // 客户点「打开」没反应的那一刻，才是他需要这条路的时候。
+  const [clawxLaunchFailed, setClawxLaunchFailed] = useState(false);
   const [driver, setDriver] = useState<DriverStatus | null>(null);
   /** 「一键配好全部 AI」的勾选框开着没（动手前让用户看清改谁、能不改）。 */
   const [applyScope, setApplyScope] = useState(false);
@@ -638,18 +642,28 @@ export function App() {
   // 杜绝「检测说装了、但 find_clawx_exe 找不到」时 launch⇄install 来回弹的死循环。
   const launchClawxSoft = (t: ToolInfo) => {
     invoke("launch_app", { app: t.launch_app })
-      .then(() => flash(tr("正在打开 {name}…", { name: t.name })))
-      .catch(() => flash(tr("ClawX 已安装，请从开始菜单 / 桌面图标打开")));
+      .then(() => {
+        setClawxLaunchFailed(false);
+        flash(tr("正在打开 {name}…", { name: t.name }));
+      })
+      .catch(() => {
+        // 打不开是这台机器上 ClawX 真坏了的唯一可靠信号 —— 此刻把「重装 / 修复」摆出来，
+        // 而不是只丢一句「请从开始菜单打开」把客户晾在原地（客户实锤：升级后一直打不开）。
+        setClawxLaunchFailed(true);
+        flash(tr("ClawX 没能打开 —— 点「重装 / 修复」重装一次通常就能修好"));
+      });
   };
 
-  const openTool = async (t: ToolInfo) => {
+  const openTool = async (t: ToolInfo, force = false) => {
     if (t.id === "clawx") {
+      if (clawxProgress) return;
+      if (force && !await askConfirm(tr("确定重装 / 修复 ClawX 吗？会关闭正在运行的 ClawX，并重新下载约 400MB 安装包，期间请勿关闭。"))) return;
       // ① 先「检测一次」：点击时拿一份最新探测结果，已装就直接打开 app —— 绝不因 state 旧了
-      //    就盲目重下 210MB 重装（客户实测：明明装了 ClawX，却又被装一遍）。
+      //    就盲目重下 390MB 重装（客户实测：明明装了 ClawX，却又被装一遍）。
       setClawxProgress("正在检测 ClawX…");
       const fresh = await refresh().catch(() => null);
       const cur = fresh?.find((x) => x.id === "clawx");
-      if (cur?.installed) {
+      if (!force && cur?.installed) {
         setClawxProgress(null);
         flash(tr("已检测到 ClawX，正在打开…"));
         launchClawxSoft(cur);
@@ -659,14 +673,16 @@ export function App() {
       // 不等于同意切驱动；装完 refresh 后 setupState.clawx_needs_xiapan 会触发顶部提示条，
       // 引导用户「自己点」接入（cc-switch 哲学，绝不静默改用户配置）。
       // 监听后端进度事件，实时显示「正在下载 12 MB / 安装中…」，不让人以为卡死。
-      setClawxProgress("开始下载 ClawX（约 210 MB）…");
-      const un = await listen<string>("uking:clawx_progress", (e) => setClawxProgress(e.payload));
+      setClawxProgress("开始下载 ClawX（约 400 MB）…");
+      let un: (() => void) | undefined;
       try {
-        const msg = await invoke<string>("install_clawx");
-        un();
+        un = await listen<string>("uking:clawx_progress", (e) => setClawxProgress(e.payload));
+        const msg = await invoke<string>("install_clawx", { force });
+        un?.();
         setClawxProgress(null);
         flash(msg + tr("（装好后可在顶部「接入虾盘云」一键配置）"));
         setClawxDismissed(false); // 重新装了 ClawX，允许提示条再次出现
+        setClawxLaunchFailed(false); // 刚重装过：把「重装 / 修复」收回去，别留着吓人
         // ③ 装完再检测一次：确认已识别就直接打开 app（用户预期「装完就用」），
         //    没识别到（多半是后台还在装/非静默回退）就只刷新，不强行 launch 触发死循环。
         const after = await refresh().catch(() => null);
@@ -674,7 +690,7 @@ export function App() {
           launchClawxSoft(t);
         }
       } catch (e) {
-        un();
+        un?.();
         setClawxProgress(null);
         // 静默装失败：回退打开图文教程（教程内含 Windows/Mac 直链和手动步骤）
         flash(tr("自动安装未成：") + String(e));
@@ -775,6 +791,8 @@ export function App() {
     try {
       const env = await callAction(ACTION.RUNTIME_TOOL_LAUNCH, { tool_id: t.id }, { confirmed: true });
       if (!env.ok) {
+        // ClawX 起不来（升级后打不开是客户实锤）：把「重装 / 修复」露出来，别只报一句失败。
+        if (t.id === "clawx") setClawxLaunchFailed(true);
         flash(tr("{name} 启动失败：{msg}", { name: t.name, msg: env.error.message }));
         return;
       }
@@ -1097,18 +1115,18 @@ export function App() {
         >
           <PanelBoundary name="U-Workspace">
             <div className="flex h-full min-h-0 flex-col gap-2">
-              {/* 2026-10-22 用户口径：余额 0 时在对话里直接给「去充值」按钮，不只闪一句提示。
+              {/* 2026-10-22 用户口径：余额 0 时在对话里直接给「一键充值」按钮，不只闪一句提示。
                   只在用内置钱包且没充值时出现；用自己的 Key 的用户不打扰。 */}
               {deviceKey && !deviceKey.charged && !usingOwnKey && (
-                <div className="flex shrink-0 flex-wrap items-center gap-2.5 rounded-card border border-warning-500/40 bg-warning-500/[0.12] px-3 py-2 text-[12.5px] text-warning-700 dark:text-warning-400">
-                  <span className="min-w-0 flex-1">
-                    {tr("内置额度还是 0：AI 现在不会回话。充值后立刻能用（¥20 起，¥1 = 50 万 tokens）。")}
+                <div className="flex shrink-0 flex-wrap items-center gap-2.5 rounded-xl border border-warning-500/40 bg-warning-500/[0.10] px-3.5 py-2.5 text-[12.5px] text-warning-700 dark:text-warning-400">
+                  <span className="min-w-0 flex-1 font-medium">
+                    {tr("内置额度还是 0：充个值马上就能开始聊（¥20 起，¥1 = 50 万 tokens）。")}
                   </span>
                   <button
                     onClick={() => openRechargeAndWatch(deviceKey.recharge_url)}
-                    className="inline-flex h-7 shrink-0 items-center rounded-lg bg-accent px-3 text-[12px] font-medium text-white hover:bg-accent-600"
+                    className="inline-flex h-8 shrink-0 items-center rounded-lg bg-accent px-3.5 text-[12px] font-semibold text-white hover:bg-accent-600 shadow-sm transition-colors"
                   >
-                    {tr("去充值")}
+                    {tr("一键充值")}
                   </button>
                 </div>
               )}
@@ -1349,48 +1367,68 @@ export function App() {
               // 「之前的我的 AI 布局就不错，没看到你现在的好在哪里」）。新版那一页已删除；
               // 只保留三样有实际价值的后台改动：省 token 三刀（默认技能包 0 / 摘旧指针 /
               // 历史 2.4 万）、magpie 可装、技能包清理安全修复。本页新增的只有一行底座账单。
-              <ToolHub
-                tools={tools}
-                driver={driver}
-                deviceKey={deviceKey}
-                onLaunch={launchTool}
-                onOpen={openTool}
-                onInstallSelection={(ids) => {
-                  setWizard((w) => ({ runId: (w?.runId ?? 0) + 1, preselect: ids }));
-                  setTab("setup");
-                }}
-                onUninstall={uninstallTool}
-                onGoManage={() => setTab("manage")}
-                onManageProviders={(editId, tool) => setProviderMgr({ editId, tool })}
-                onRefreshTools={refresh}
-                onToast={flash}
-                onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)}
-                onAskAiToFix={(prompt) => {
-                  setPendingChatPrompt({ prompt, engine: "uking", passportId: "toolhub-repair" });
-                  setTab("maintenance");
-                }}
-                onGoSetup={startInstallAll}
-                onGoDoctor={() => setTab("myai")}
-                onGoChat={() => setTab("maintenance")}
-                onGoTermWb={() => setTab("maintenance")}
-                termSnapshot={termSnapshot}
-                recoveringTermSnapshot={recoveringTermSnapshot}
-                failedTermRestoreCount={failedTermRestores?.length ?? 0}
-                onRestoreTermSnapshot={() => {
-                  if (!termSnapshot) return;
-                  setRecoveringTermSnapshot(true);
-                  setPendingTermRestores(() => failedTermRestores?.length
-                    ? failedTermRestores.map((session) => ({ ...session }))
-                    : termSnapshot.sessions.map((session, restoreKey) => ({ ...session, restoreKey })));
-                  setTab("terminal");
-                }}
-                onDismissTermSnapshot={() => {
-                  void invoke("term_snapshot_consume").catch(() => {});
-                  setPendingTermRestores(null);
-                  setFailedTermRestores(null);
-                  setTermSnapshot(null);
-                }}
-              />
+              <>
+                {env?.platform === "windows" && clawxLaunchFailed && tools.find((t) => t.id === "clawx" && t.installed) && (
+                  <section className="mb-4 flex items-center justify-between gap-3 rounded-card border border-warning-500/40 bg-warning-500/[0.10] px-4 py-3">
+                    <div className="flex items-center gap-2 text-[13px] text-warning-700 dark:text-warning-400">
+                      <ToolIcon tool="clawx" size={22} active />
+                      <span>{tr("ClawX 没能打开。重装一次通常就能修好（会话和模型配置都还在）")}</span>
+                    </div>
+                    <button
+                      data-testid="clawx-repair"
+                      disabled={!!clawxProgress}
+                      onClick={() => { const t = tools.find((t) => t.id === "clawx"); if (t) void openTool(t, true); }}
+                      className="inline-flex items-center gap-1 px-3 h-8 rounded-lg border border-warning-500/40 text-[12px] text-warning-700 dark:text-warning-400 hover:text-accent disabled:opacity-50"
+                    >
+                      <RefreshCw size={12} /> {tr("重装 / 修复")}
+                    </button>
+                  </section>
+                )}
+                <ToolHub
+                  tools={tools}
+                  driver={driver}
+                  deviceKey={deviceKey}
+                  onLaunch={launchTool}
+                  onOpen={openTool}
+                  onInstallSelection={(ids) => {
+                    setWizard((w) => ({ runId: (w?.runId ?? 0) + 1, preselect: ids }));
+                    setTab("setup");
+                  }}
+                  onUninstall={uninstallTool}
+                  onGoManage={() => setTab("manage")}
+                  onManageProviders={(editId, tool) => setProviderMgr({ editId, tool })}
+                  onRefreshTools={refresh}
+                  onToast={flash}
+                  onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)}
+                  onAskAiToFix={(prompt) => {
+                    setPendingChatPrompt({ prompt, engine: "uking", passportId: "toolhub-repair" });
+                    setTab("maintenance");
+                  }}
+                  onGoSetup={startInstallAll}
+                  onGoDoctor={() => setTab("myai")}
+                  onGoChat={() => setTab("maintenance")}
+                  onGoWorkbench={() => setTab("workbench")}
+                  usingOwnKey={usingOwnKey}
+                  onGoTermWb={() => setTab("maintenance")}
+                  termSnapshot={termSnapshot}
+                  recoveringTermSnapshot={recoveringTermSnapshot}
+                  failedTermRestoreCount={failedTermRestores?.length ?? 0}
+                  onRestoreTermSnapshot={() => {
+                    if (!termSnapshot) return;
+                    setRecoveringTermSnapshot(true);
+                    setPendingTermRestores(() => failedTermRestores?.length
+                      ? failedTermRestores.map((session) => ({ ...session }))
+                      : termSnapshot.sessions.map((session, restoreKey) => ({ ...session, restoreKey })));
+                    setTab("terminal");
+                  }}
+                  onDismissTermSnapshot={() => {
+                    void invoke("term_snapshot_consume").catch(() => {});
+                    setPendingTermRestores(null);
+                    setFailedTermRestores(null);
+                    setTermSnapshot(null);
+                  }}
+                />
+              </>
             ) : tab === "myai" ? (
               <MyAI
                 driver={driver}
@@ -1400,6 +1438,8 @@ export function App() {
                 usingOwnKey={usingOwnKey}
                 onLaunch={launchTool}
                 onOpen={openTool}
+                onRepairClawx={(t) => void openTool(t, true)}
+                clawxBusy={!!clawxProgress}
                 onUninstall={uninstallTool}
                 onGoInstall={() => setTab("setup")}
                 onInstallAll={startInstallAll}
@@ -1428,7 +1468,7 @@ export function App() {
                     onGoWorkbench={() => setTab("workbench")}
                   />
                 )}
-                <ToolMarket tools={tools} onOpen={openTool} onLaunch={launchTool} />
+                <ToolMarket tools={tools} onOpen={openTool} onLaunch={launchTool} onRepairClawx={(t) => void openTool(t, true)} clawxBusy={!!clawxProgress} />
               </>
             )}
             </Suspense>
@@ -1501,7 +1541,7 @@ export function App() {
         </div>
       )}
 
-      {/* ClawX 下载/安装进度条（常驻，比 toast 显眼，210MB 大包不让人以为卡死） */}
+      {/* ClawX 下载/安装进度条（常驻，比 toast 显眼，390MB 大包不让人以为卡死） */}
       {clawxProgress && (
         <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[55] w-[360px] max-w-[92vw] animate-fade-in">
           <div className="rounded-xl border border-accent/30 bg-bg-3/95 backdrop-blur px-4 py-3 shadow-card">
@@ -2000,13 +2040,18 @@ export const LAB_TOOLS = new Set<string>();
  * 每工具的安装尝试数 / 成功率 / 活跃会话数。证据表（方案 §5 第 3 步）出来后按真实数据重排，
  * 到时只改这一个数组，ToolHub 不用动。别因为「我喜欢它」往里加。
  *
+ * 2026-11-29 客户反馈「龙虾（ClawX）安装没了」：它原来只躺在默认折叠的「更多 AI 工具」里，
+ * 小白根本翻不到，体感就是被下架。这里把 `clawx` 放进推荐组，让「OpenClaw 桌面版（ClawX）」
+ * 在「我的 AI → 可安装」默认展开区直接露出；**只是露出，不是默认装**——`Wizard.tsx` 的
+ * 「一键全装」队列仍然不含 ClawX，用户点这张卡片才走 `openTool`（已装直开、没装再装）。
+ *
  * 准入规矩（方案 §3.2 末）：**没有用量证据的新工具一律先进「更多 AI 工具」折叠区，不进推荐。**
  * 已装的工具自动从推荐组里消失（组内只列未装的），推荐全装完则整组不出现。
  *
  * 纯展示分组，后端 `tools.rs::TOOL_SPECS` 一个没动；只在「分类 = 全部」且非多选时生效，
  * 用户主动筛选 / 多选时一律平铺，什么都不藏。导出给 `toolhub/ToolHub.tsx`。
  */
-export const RECOMMENDED_TOOLS: readonly string[] = ["claude-code", "codex", "hermes", "dsh", "pi"];
+export const RECOMMENDED_TOOLS: readonly string[] = ["claude-code", "codex", "hermes", "dsh", "pi", "clawx"];
 
 /**
  * 「日常软件」——不是 AI 编程工具，在「可安装」区单独折叠成一组（方案 §3.2 ③）。
@@ -2185,6 +2230,8 @@ function MyAI({
   usingOwnKey,
   onLaunch,
   onOpen,
+  onRepairClawx,
+  clawxBusy,
   onUninstall,
   onGoInstall,
   onInstallAll,
@@ -2203,6 +2250,8 @@ function MyAI({
   usingOwnKey?: boolean;
   onLaunch: (t: ToolInfo) => void;
   onOpen: (t: ToolInfo) => void;
+  onRepairClawx: (t: ToolInfo) => void;
+  clawxBusy: boolean;
   /** 彻底卸载某个 AI 工具（含残留清理，修「删了还检测到」）。 */
   onUninstall: (t: ToolInfo) => void;
   onGoInstall: () => void;
@@ -2535,6 +2584,16 @@ function MyAI({
                           且必须始终可见，不藏进「更多」菜单。
                           2026-09-06 方案「⑨工具卡压缩」：从卡底整宽横条挪到右列按钮下方的
                           h-8 紧凑入口，调用同一个 onOpen(t)，第一列 w-full 与打开按钮同宽对齐。 */}
+                      {t.id === "clawx" && t.installed && navigator.platform.toLowerCase().startsWith("win") && (
+                        <button
+                          onClick={() => onRepairClawx(t)}
+                          disabled={clawxBusy}
+                          data-testid="clawx-repair"
+                          className="inline-flex items-center justify-center gap-1 px-2 h-8 rounded-lg border border-white/[0.10] text-[12px] text-ink-2 hover:text-accent disabled:opacity-50"
+                        >
+                          <RefreshCw size={12} /> {tr("重装 / 修复")}
+                        </button>
+                      )}
                       {t.action === "install" && (
                         <button
                           onClick={() => onOpen(t)}
@@ -2591,10 +2650,14 @@ function MyAI({
 function ToolMarket({
   tools,
   onOpen,
+  onRepairClawx,
+  clawxBusy,
   onLaunch,
 }: {
   tools: ToolInfo[];
   onOpen: (t: ToolInfo) => void;
+  onRepairClawx: (t: ToolInfo) => void;
+  clawxBusy: boolean;
   onLaunch: (t: ToolInfo) => void;
 }) {
   const { t: tr } = useI18n();
@@ -2661,6 +2724,16 @@ function ToolMarket({
                   className="flex-1 inline-flex items-center justify-center gap-1.5 h-8 rounded-md border border-white/[0.10] text-ink-1 text-[12px] font-medium hover:bg-white/[0.04]"
                 >
                   {t.installed ? tr("已安装（从应用列表打开）") : t.action === "install" ? tr("一键安装") : tr("了解 / 安装")}
+                </button>
+              )}
+              {t.id === "clawx" && t.installed && navigator.platform.toLowerCase().startsWith("win") && (
+                <button
+                  onClick={() => onRepairClawx(t)}
+                  disabled={clawxBusy}
+                  data-testid="clawx-repair"
+                  className="inline-flex items-center justify-center gap-1 px-2 h-8 rounded-lg border border-white/[0.10] text-[12px] text-ink-2 hover:text-accent disabled:opacity-50"
+                >
+                  <RefreshCw size={12} /> {tr("重装 / 修复")}
                 </button>
               )}
             </div>

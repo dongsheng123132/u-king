@@ -194,16 +194,16 @@ async fn list_tools() -> Vec<tools::ToolInfo> {
 async fn get_clawx_download_url() -> String {
     tauri::async_runtime::spawn_blocking(tools::clawx_download_url)
         .await
-        .unwrap_or_else(|_| "https://oss.intelli-spectrum.com/latest/ClawX-0.4.11-win-x64.exe".into())
+        .unwrap_or_else(|_| tools::clawx_fallback_url().into())
 }
 
 /// 帮下载 + 静默安装 ClawX（NSIS /S）。小白主路径：点一下全自动。
 /// 进度走事件 `uking:clawx_progress`（下载 MB / 安装阶段），前端实时显示不让人以为卡死。
 #[tauri::command]
-async fn install_clawx(app: AppHandle) -> Result<String, String> {
+async fn install_clawx(app: AppHandle, force: Option<bool>) -> Result<String, String> {
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        tools::install_clawx(&move |msg: &str| {
+        tools::install_clawx(force.unwrap_or(false), &move |msg: &str| {
             let _ = app2.emit("uking:clawx_progress", msg.to_string());
         })
     })
@@ -1037,120 +1037,57 @@ fn apply_provider_with_cheap_route(
     Ok(r)
 }
 
-/// 当前真正由设备钱包供 Key 的工具；不触碰官方登录、自备 Key 或其它中转。
-fn device_wallet_consumer_targets() -> Vec<String> {
-    let status = providers::driver_status();
-    // 2026-10-21：「我的 AI」工具目录收敛，qwen / crush 已从 TOOL_SPECS / APPLY_ALL_TARGETS
-    // 删除（不再有「AI 设置」Tab、不再进「一键配好全部」）。但存量客户机上这两条仍可能装着、
-    // 仍由设备钱包供 Key —— 目录收窄不该让老配置在换 Key 时被饿死，所以
-    // `providers::LEGACY_RETIRED_TARGETS` 作为**运行时兼容**继续同步它们；新装用户不会再有
-    // 这两个工具，也就不会进这个名单。
-    providers::APPLY_ALL_TARGETS
-        .iter()
-        .chain(providers::LEGACY_RETIRED_TARGETS.iter())
-        .filter(|target| status.active.get(**target).is_some_and(|id| id == "xiapan"))
-        .map(|target| (*target).to_string())
-        .collect()
-}
-
-/// 设备钱包 Key 变化的唯一消费者同步入口。Some 更新，None 先还原再允许清本机钱包。
-///
-/// 🔴 **逐目标带「它当前的模型」，不传 None。** `apply_*` 对 `model=None` 的语义是
-/// 「写 preset 默认模型」（apply_claude 无条件写 `ANTHROPIC_MODEL=p.model`），不是
-/// 「沿用现有配置」—— 换 Key 若整体传 None，客户挑的 glm-5 会被静默重置回
-/// deepseek-v4-flash（正是 08-22 删掉的旧实现 `refresh_key_where_routed_to_us`
-/// 用 driver_status 逐工具防的那个病；那次合并两份实现时只对齐了目标选择，
-/// 漏了对齐模型保持）。所以这里按工具各取 `driver_status` 里它现在的模型：
-/// 取得到就原样写回，取不到（该工具没有专属模型字段）才落回 preset 默认。
+/// 设备钱包 Key 变化的唯一消费者同步入口。Some 更新，None 清理本机钱包引用。
 fn sync_device_wallet_consumers(key: Option<&str>) -> Result<(), String> {
-    let targets = device_wallet_consumer_targets();
-    if targets.is_empty() {
-        return Ok(());
-    }
-    match key {
-        Some(key) => {
-            let st = providers::driver_status();
-            // 逐目标决定「写什么模型 / 要不要碰」：
-            // · DriverStatus 有专属字段 → 用它（claude/codex/clawx/hermes/dsh）；
-            // · 其余四工具回读各自配置文件的当前模型（effective_config）。
-            // 🔴 回读发现该工具当前端点**不指虾盘云** = 客户自己把它切去了别家中转，
-            //   本轮整体跳过 —— 换我们的 Key 不该砸掉客户自建的路由
-            //   （与 OpenClaw 引擎「尊重 effectivePrimary 路由」同一哲学）。
-            // 读不到模型（配置不存在/解析不动）→ None = 写 preset 默认：该工具多半还没
-            // 被我们接管过，本来就该按默认配好。
-            let mut skips: Vec<String> = Vec::new();
-            let model_of = |tool: &str, skips: &mut Vec<String>| -> Option<String> {
-                if let Some(m) = match tool {
-                    "claude" => st.claude_model.clone(),
-                    "codex" => st.codex_model.clone(),
-                    "clawx" => st.clawx_model.clone(),
-                    "hermes" => st.hermes_model.clone(),
-                    "dsh" => st.dsh_model.clone(),
-                    "pi" | "opencode" | "qwen" | "crush" => {
-                        let ec = providers::effective_config(tool);
-                        // 端点读得到且不是虾盘云 → 别家的路由，跳过。
-                        // 端点读不到（文件不在/没配全）→ 当未接管，照常写默认。
-                        if let Some(base) = &ec.base_url {
-                            if !providers::is_xiapan_endpoint(base) {
-                                skips.push(format!(
-                                    "{tool}（当前走 {}，非虾盘云路由，不动）",
-                                    base
-                                ));
-                                return None;
-                            }
-                        }
-                        ec.model
-                    }
-                    // 其余工具没有专属 model 字段 —— None = 写 preset 默认。
-                    _ => None,
-                } {
-                    Some(m).filter(|m| !m.trim().is_empty())
-                } else {
-                    None
-                }
-            };
-            // 一目标一调：apply_provider 只收一个全局 model_override，
-            // 逐个带各自的模型才能做到「换 Key 不动模型」。目标数 ≤ 全表，开销可忽略。
-            // 🔴 单目标失败**不中断**其余目标（对齐被收编的旧实现）：Claude 写失败
-            // 不该挡住 Codex / ClawX 拿到新 Key —— 全部跑完再把错误合并上抛。
-            let mut errs: Vec<String> = Vec::new();
-            for t in &targets {
-                let model = model_of(t, &mut skips);
-                if model.is_none() && skips.iter().any(|s| s.starts_with(t.as_str())) {
-                    continue; // 别家路由，本轮不碰这个目标
-                }
-                let res = apply_provider_with_cheap_route("xiapan", key, model.as_deref(), std::slice::from_ref(t));
-                if let Err(e) = res {
-                    errs.push(format!("{t}: {e}"));
-                }
-            }
-            for s in &skips {
-                ulog::write("device-wallet", &format!("换 Key 跳过 {s}"));
-            }
-            if !errs.is_empty() {
-                return Err(errs.join("；"));
-            }
+    let status = providers::driver_status();
+    let verb = if key.is_some() { "写回" } else { "清理" };
+    let mut written = Vec::new();
+    let mut errors = Vec::new();
+    // 保留已从工具目录下架的存量消费者。
+    for &tool in providers::APPLY_ALL_TARGETS.iter().chain(providers::LEGACY_RETIRED_TARGETS) {
+        if !status.active.get(tool).is_some_and(|id| id == "xiapan") {
+            continue;
         }
-        None => {
-            // 🔴 与 Some 分支对称：逐目标收集错误，单目标还原失败不中断其余目标
-            // （pi 终审 2026-08-26 指出的对称性缺口）。
-            let mut errs: Vec<String> = Vec::new();
-            for t in &targets {
-                if let Err(e) = apply_provider_with_cheap_route(
-                    "official",
-                    "",
-                    None,
-                    std::slice::from_ref(t),
-                ) {
-                    errs.push(format!("{t}: {e}"));
+        let model = match tool {
+            "claude" => status.claude_model.clone(),
+            "codex" => status.codex_model.clone(),
+            "clawx" => status.clawx_model.clone(),
+            "hermes" => status.hermes_model.clone(),
+            "dsh" => status.dsh_model.clone(),
+            "pi" | "opencode" | "qwen" | "crush" => {
+                let config = providers::effective_config(tool);
+                if !config.uses_wallet_route() {
+                    ulog::write("device-wallet", &format!("跳过 {tool} 的{verb}，当前配置无法确认是钱包路由"));
+                    continue;
                 }
+                config.model
             }
-            if !errs.is_empty() {
-                return Err(errs.join("；"));
-            }
+            _ => None,
+        };
+        // 每个消费者保留自己的模型。单目标失败后仍尝试其余消费者。
+        let target = [tool.to_string()];
+        let result = match key {
+            Some(key) => apply_provider_with_cheap_route("xiapan", key, model.as_deref(), &target),
+            None => apply_provider_with_cheap_route("official", "", None, &target),
+        };
+        match result {
+            Ok(result) if result.wrote_config() => written.push(tool),
+            Ok(_) => ulog::write("device-wallet", &format!("跳过 {tool} 的{verb}")),
+            Err(e) => errors.push(format!("{tool}: {e}")),
         }
     }
-    Ok(())
+    if written.is_empty() && errors.is_empty() {
+        ulog::write("device", &format!("已跳过设备钱包消费者{verb}，没有配置变更"));
+    } else if !written.is_empty() {
+        ulog::write("device", &format!("设备钱包消费者已{verb}：[{}]", written.join(",")));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        let errors = errors.join("；");
+        ulog::write("device", &format!("设备钱包消费者{verb}失败：{errors}"));
+        Err(errors)
+    }
 }
 
 /// 全部动作在这里登记。**只有本文件认识业务模块**，`actions.rs` 只有协议 ——
@@ -3481,15 +3418,21 @@ mod device_wallet_sync_tests {
                 // 🔴 造假的 qwen / crush 可执行文件：tool_installed 先看 search_paths
                 // 里文件在不在。不造的话这两个目标被「未安装」短路，用例测的是空转 ——
                 // 变异验证已实锤（废掉跳过逻辑测试照绿）。
-                let fake_bin = root.join("fakebin");
-                std::fs::create_dir_all(&fake_bin).unwrap();
-                for name in ["qwen", "crush"] {
-                    std::fs::write(fake_bin.join(format!("{name}.cmd")), "@echo fake").unwrap();
-                }
-                std::env::set_var("APPDATA", root); // search_paths 会扫 %APPDATA%\npm
-                std::fs::create_dir_all(root.join("npm")).unwrap();
-                for name in ["qwen", "crush"] {
-                    std::fs::write(root.join("npm").join(format!("{name}.cmd")), "@echo fake").unwrap();
+                let bin = if cfg!(windows) {
+                    std::env::set_var("APPDATA", root);
+                    root.join("npm")
+                } else {
+                    root.join(".local/bin")
+                };
+                std::fs::create_dir_all(&bin).unwrap();
+                for tool in ["qwen", "crush"] {
+                    let executable = if cfg!(windows) { bin.join(format!("{tool}.cmd")) } else { bin.join(tool) };
+                    std::fs::write(&executable, b"demo").unwrap();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+                    }
                 }
 
                 // ── qwen：已由我们接管、客户挑了 glm-5 ──
@@ -3498,7 +3441,7 @@ mod device_wallet_sync_tests {
                 providers::wallet_sync_test_bridge::record_active("qwen", "xiapan");
 
                 // ── crush：客户自己配了别家中转（非托管 provider + 非虾盘云端点）──
-                let crush_dir = root.join(".config").join("crush");
+                let crush_dir = if cfg!(windows) { root.join("LocalAppData") } else { root.join(".config") }.join("crush");
                 std::fs::create_dir_all(&crush_dir).unwrap();
                 std::fs::write(
                     crush_dir.join("crush.json"),
@@ -3540,6 +3483,66 @@ mod device_wallet_sync_tests {
                 assert!(c.get("UKING_MANAGED_API_KEY").is_none());
             },
         );
+    }
+
+    #[test]
+    fn wallet_clear_preserves_live_foreign_routes_and_logs_skips() {
+        crate::testsandbox::with_sandbox("wallet-clear-foreign", &[".uking"], |root| {
+            let crush = if cfg!(windows) { "LocalAppData/crush/crush.json" } else { ".config/crush/crush.json" };
+            let fixtures = [
+                (".pi/agent/settings.json", r#"{"defaultProvider":"demo","defaultModel":"demo"}"#),
+                (".pi/agent/models.json", r#"{"providers":{"demo":{"baseUrl":"http://localhost:1234/v1"}}}"#),
+                (".config/opencode/opencode.json", r#"{"model":"demo/demo","provider":{"demo":{"options":{"baseURL":"https://proxy.example.com/v1"}}}}"#),
+                (".config/opencode/opencode.jsonc", r#"{"provider":{"demo":{"options":{"baseURL":"http://localhost:1234/v1"}}}}"#),
+                (".qwen/settings.json", r#"{"model":{"name":"demo"},"modelProviders":{"openai":[{"id":"demo","baseUrl":"http://localhost:1234/v1"}]}}"#),
+                (crush, r#"{"models":{"large":{"model":"demo","provider":"demo"}},"providers":{"demo":{"base_url":"http://localhost:1234/v1"}}}"#),
+            ];
+            for (relative, contents) in fixtures {
+                let path = root.join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, contents).unwrap();
+            }
+            for tool in ["pi", "opencode", "qwen", "crush"] {
+                providers::wallet_sync_test_bridge::record_active(tool, "xiapan");
+                assert_eq!(providers::effective_config(tool).base_url.as_deref(), Some("http://localhost:1234/v1"));
+            }
+            let status = providers::driver_status();
+            for tool in ["pi", "opencode"] {
+                assert_ne!(status.active.get(tool).map(String::as_str), Some("xiapan"));
+            }
+            sync_device_wallet_consumers(None).unwrap();
+            for (relative, contents) in fixtures {
+                assert_eq!(std::fs::read_to_string(root.join(relative)).unwrap(), contents, "{relative}");
+            }
+            let log = std::fs::read_to_string(ulog::path("device")).unwrap();
+            assert!(log.contains("已跳过"));
+            assert!(!log.contains("已清理"));
+        });
+    }
+
+    #[test]
+    fn wallet_sync_preserves_builtin_providers_without_custom_endpoints() {
+        crate::testsandbox::with_sandbox("wallet-builtin-provider", &[".uking", ".pi/agent", ".config/opencode"], |root| {
+            let fixtures = [
+                (".pi/agent/settings.json", r#"{"defaultProvider":"anthropic","defaultModel":"demo"}"#),
+                (".pi/agent/models.json", r#"{"providers":{"uking-xiapan":{"baseUrl":"https://api.u-claw.org.cn/v1"}}}"#),
+                (".config/opencode/opencode.json", r#"{"model":"google/demo"}"#),
+            ];
+            for (path, data) in fixtures {
+                std::fs::write(root.join(path), data).unwrap();
+            }
+            for (tool, expected) in [("pi", "anthropic"), ("opencode", "google")] {
+                providers::wallet_sync_test_bridge::record_active(tool, "xiapan");
+                assert_eq!(providers::effective_config(tool).base_url, None);
+                assert_eq!(providers::driver_status().active.get(tool).map(String::as_str), Some(expected));
+            }
+            for key in [Some("demo-new-key"), None] {
+                sync_device_wallet_consumers(key).unwrap();
+                for (path, data) in fixtures {
+                    assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), data);
+                }
+            }
+        });
     }
 
     #[test]
@@ -5339,6 +5342,10 @@ async fn check_update() -> installer::UpdateInfo {
             failed_attempts: 0,
             fail_reason: String::new(),
             installer_url: "https://u-claw.org.cn/uking/".into(),
+            #[cfg(target_os = "macos")]
+            mac_zip_sha256: None,
+            #[cfg(target_os = "macos")]
+            mac_manifest_sig: None,
         };
     }
     tauri::async_runtime::spawn_blocking(installer::check_update)
@@ -5440,10 +5447,11 @@ async fn reinstall_latest(app: AppHandle, ack_terminal_count: Option<usize>) -> 
 }
 
 /// 取出并清除「自升级成功」标记。新版替换后首次启动返回 true，前端据此弹「已升级到 vX」。
-/// 非升级启动 / Mac 返回 false。
 #[tauri::command]
-fn take_update_flag() -> bool {
-    installer::take_update_flag()
+async fn take_update_flag() -> bool {
+    tauri::async_runtime::spawn_blocking(installer::take_update_flag)
+        .await
+        .unwrap_or(false)
 }
 
 /// 安装/配置完成度（启动时检测，引导用户走完半途退出的流程）。
@@ -6824,16 +6832,7 @@ pub fn run() {
     // 注册排在所有分支之前：轮换既可能由 GUI 触发，也可能在 CLI / 动作路径上收尾 pending。
     // 走驱动动作核心而不是自己写文件；只更新当前实际使用设备钱包的消费者，
     // 绝不顺手覆盖用户的官方登录、自备 Key 或其它中转。
-    device::set_wallet_consumer_hook(Box::new(|new_key: Option<&str>| {
-        let targets = device_wallet_consumer_targets();
-        let verb = if new_key.is_some() { "写回" } else { "清理" };
-        let result = sync_device_wallet_consumers(new_key);
-        match &result {
-            Ok(()) => ulog::write("device", &format!("设备钱包消费者已{verb}：[{}]", targets.join(","))),
-            Err(e) => ulog::write("device", &format!("设备钱包消费者{verb}失败：{e}")),
-        }
-        result
-    }));
+    device::set_wallet_consumer_hook(Box::new(sync_device_wallet_consumers));
     // ★ 自我介绍：U-King --version / --help
     //
     // 🔴 以前这六种写法（--version / -V / version / --help / -h / help）**全是零字节输出
@@ -6857,6 +6856,10 @@ pub fn run() {
             println!("u-king-mini {}", env!("CARGO_PKG_VERSION"));
         }
         std::process::exit(0);
+    }
+    #[cfg(target_os = "macos")]
+    if args.get(1).map(String::as_str) == Some("mac-update-marker") {
+        std::process::exit(installer::run_mac_update_marker_cli(&args[2..]));
     }
     if args.iter().skip(1).any(|a| matches!(a.as_str(), "--help" | "-h" | "help")) {
         // 明确要了帮助就不是错误：正文走 stdout、退出码 0（Unix 惯例）。
@@ -8048,6 +8051,8 @@ pub fn run() {
             });
         })
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            installer::inspect_mac_update_startup();
             // ★ 浏览器导航无头取证（需求榜 P0 #5 的硬那半边）：证明 `w.eval("history.back()")`
             // 真的让**外部页面**导航了。整个过程窗口 `visible(false)`，屏幕上什么都不出现，
             // 不抢前台、不动鼠标、不截屏。跑完直接退出进程 —— 不起托盘、不起调度线程。
@@ -8212,12 +8217,9 @@ pub fn run() {
                     Err(e) => ulog::write("rtk", &format!("退役清理没做成：{e}")),
                 }
             });
-            // 首启激活内置指纹 Key：服务端 mint 真实 token + 送体验额度，「插上就能用」靠它。
-            // 走 get_device_key（而非裸 ensure_activated）—— 它带「charged=false 时强制再激活」
-            // 自愈：救回「本地标了已激活但服务端 token 缺失」的老机器（2026-06-13 加 mint 前装的
-            // 机器，否则 401 卡死）。幂等 + 已激活且有余额时零额外开销；后台线程绝不阻塞启动；
-            // 沙箱内部自动跳过。
             std::thread::spawn(|| {
+                #[cfg(unix)]
+                providers::restrict_existing_driver_credentials();
                 let _ = device::get_device_key();
             });
             // 视频按次扣费，不能把恢复责任绑在“客户有没有点进视频页”上。启动即接管所有

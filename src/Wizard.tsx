@@ -1313,7 +1313,13 @@ export function Wizard({
       return retryDriver();
     }
 
-    push({ role: "uking", text: t("配置已写入。现在实测连通 —— 让模型真实回一句话…") });
+    // 只有真会跑实测时才能说「现在实测连通」：这套工具里只有 Claude Code / Codex 有
+    // 后端实测通道，Hermes / ClawX / DSH 只写配置。否则这句和下面「暂不支持自动实测」
+    // 自相矛盾 —— 说了会测，结果一条都没测。
+    const canAutoTest = (targets.includes("claude") && claudeOk) || targets.includes("codex");
+    if (canAutoTest) {
+      push({ role: "uking", text: t("配置已写入。现在实测连通 —— 让模型真实回一句话…") });
+    }
     const tests: { label: string; r: TestResult }[] = [];
     if (targets.includes("claude") && claudeOk) {
       const r = await invoke<TestResult>("test_provider", { providerId: p.id, apiKey: key, model: null, api: "anthropic" });
@@ -1329,7 +1335,20 @@ export function Wizard({
       balance = await invoke<Balance>("query_balance", { apiKey: key }).catch(() => null);
     }
     setBusy(false);
-    push({ role: "uking", tests, balance });
+    // 空数组也别递进去：`m.tests &&` 对 `[]` 是真，TestCard 会渲染成一个空边框卡片。
+    push({ role: "uking", tests: tests.length ? tests : undefined, balance });
+
+    // 🔴 tests 为空 = **一个能自动实测的目标都没有**（只装了 Hermes / ClawX / DSH 这类
+    // 只有配置写入、没有后端实测通道的工具）。`[].every(...)` 恒为 true，曾经因此在这里
+    // 打出「🎉 全部链路打通」—— 一次实测都没跑过却说验过了，这是假成功（P1）。
+    // 没验就说没验：配置确实写好了，连通性交给用户打开工具发一句话来确认。
+    if (tests.length === 0) {
+      push({
+        role: "uking",
+        text: t("驱动配置已写入。当前所选工具暂不支持自动连通实测 —— 请打开工具发一句话确认（能正常回话就说明配好了）。"),
+      });
+      return finish();
+    }
 
     const allOk = tests.every((x) => x.r.ok);
     if (allOk) {

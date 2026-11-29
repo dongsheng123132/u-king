@@ -111,4 +111,24 @@ export const toolhub: Record<string, string> = {
   // （tools.ts / onboarding.ts），这里只补两个带数量的折叠组标题。
   "更多 AI 工具（{n}）": "More AI tools ({n})",
   "日常软件（{n}）": "Everyday software ({n})",
+
+  // 2026-11-27 小白三步快速上手（一键安装 · 一键充值 · 一键使用）
+  "全部就绪": "All set",
+  "当前使用自有账号 / API Key": "Using your own account / API key",
+  "内置余额：{bal}": "Balance: {bal}",
+  "已开通内置额度": "Built-in credit active",
+  "一键开始对话": "Start chatting",
+  "一键充值": "Top up now",
+  "三步快速上手 AI": "Start using AI in 3 easy steps",
+  "不用懂配置，按下面三步点一下就能直接开始用": "No setup needed — follow these 3 one-click steps to get started",
+  "一键安装": "One-click install",
+  "已装好 {n} 个 AI 工具": "{n} AI tool(s) installed",
+  "自动补齐环境并装好推荐 AI": "Auto-setup runtime & install recommended AI",
+  "一键安装推荐 AI": "Install recommended AI",
+  "已检测到自有账号 / Key，免充值": "Own account / API key detected — no top-up needed",
+  "余额充足 · {bal}": "Ready · {bal}",
+  "免填密钥，¥20 起按量即用": "No API key needed · pay-as-you-go from ¥20",
+  "一键使用": "One-click use",
+  "打开 U-Chat 对话工作台，说人话让 AI 干活": "Open U-Chat workbench and ask AI in plain language",
+  "直接启动 {name}": "Launch {name} directly",
 };
