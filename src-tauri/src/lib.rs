@@ -1565,6 +1565,27 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
             &["running"],
             |_, _, _| Ok(serde_json::json!({ "running": clawx::is_running() })),
         ),
+        // 装/修的那一半。**动作核心只有 `tools::install_clawx` 一份**，这里和工具中心卡片、
+        // 装机向导走的是同一条流水线（下载完整性校验：断点续传 + 精确字节数 / SHA-512 / PE MZ 头）。
+        // 幂等由它自己兑现：已装直接返回「已安装（跳过重复安装）」，`force` 才真重跑。
+        actions::with_progress(actions::write(
+            actions::CLAWX_INSTALL,
+            "Install or repair the ClawX desktop app",
+            "Download the ClawX installer, verify it (exact byte count plus SHA-512 when the release manifest carries one; a package that cannot be verified is never executed), then install it. Same pipeline as the tool-centre card and the wizard. Idempotent — an existing install short-circuits unless force is true.",
+            1_800_000,
+            "required",
+            serde_json::json!({
+                "force": { "type": "boolean", "description": "Repair / reinstall even when ClawX is already installed." }
+            }),
+            &[],
+            &["message"],
+            |_, input, progress| {
+                let force = input["force"].as_bool().unwrap_or(false);
+                let message = tools::install_clawx(force, progress)?;
+                Ok(serde_json::json!({ "message": message }))
+            },
+            None,
+        )),
         actions::readonly(
             actions::LOCALLLM_INSPECT,
             "Inspect local LLM engines",

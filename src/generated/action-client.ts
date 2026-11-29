@@ -21,6 +21,8 @@ export const ACTION = {
   RUNTIME_CLAWX_APPLY_MANAGED: "runtime.clawx.apply_managed",
   /** Read whether the ClawX desktop app currently holds its config in memory. Reads only. */
   RUNTIME_CLAWX_INSPECT: "runtime.clawx.inspect",
+  /** Download the ClawX installer, verify it (exact byte count plus SHA-512 when the release manifest carries one; a package that cannot be verified is never executed), then install it. Same pipeline as the tool-centre card and the wizard. Idempotent — an existing install short-circuits unless force is true. */
+  RUNTIME_CLAWX_INSTALL: "runtime.clawx.install",
   /** Read whether the Codex desktop app is installed and whether U-King manages its driver config. Reads only. */
   RUNTIME_CODEX_INSPECT: "runtime.codex.inspect",
   /** Read the resolved and preferred launchers for Claude, Codex, OpenClaw and Hermes without changing the machine. */
@@ -142,6 +144,7 @@ export type ActionInputMap = {
   "runtime.chat.inspect": Record<string, never>;
   "runtime.clawx.apply_managed": { api_key?: string; expected_state_version?: string; model?: string; provider_id: string; };
   "runtime.clawx.inspect": Record<string, never>;
+  "runtime.clawx.install": { expected_state_version?: string; force?: boolean; };
   "runtime.codex.inspect": Record<string, never>;
   "runtime.command_guard.inspect": Record<string, never>;
   "runtime.context_menu.set": { enabled: boolean; expected_state_version?: string; };
@@ -207,6 +210,7 @@ export type ActionOutputMap = {
   "runtime.chat.inspect": Record<string, unknown>;
   "runtime.clawx.apply_managed": Record<string, unknown>;
   "runtime.clawx.inspect": Record<string, unknown>;
+  "runtime.clawx.install": Record<string, unknown>;
   "runtime.codex.inspect": Record<string, unknown>;
   "runtime.command_guard.inspect": Record<string, unknown>;
   "runtime.context_menu.set": Record<string, unknown>;
