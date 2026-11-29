@@ -9,7 +9,7 @@ import { useState } from "react";
 // 2026-10-03 同理：Hammer（装机向导）/ Wrench（厨具工具箱，页面 2026-10-04 已删）/ SquareTerminal（终端工作台）/
 // Sparkles（装机 · 体检）/ Wallet（虾盘云 · 充值）/ Gauge（Token 水电表）随入口撤下一并去掉，
 // 恢复入口时连同对应图标加回 import（见 CORE / MORE / LAB 里被注释的行）。
-import { ArrowUpCircle, ChevronDown, CodeXml, Cpu, FlaskConical, Globe, History, LayoutGrid, MessageSquare, Moon, MoreHorizontal, Palette, PanelLeftClose, PanelLeftOpen, PanelTopClose, RefreshCw, Settings, Sun, Terminal as TerminalIcon, Wand2 } from "lucide-react";
+import { ArrowUpCircle, ChevronDown, CodeXml, FlaskConical, Globe, History, LayoutGrid, MessageSquare, Moon, MoreHorizontal, Palette, PanelLeftClose, PanelLeftOpen, PanelTopClose, RefreshCw, Settings, SlidersHorizontal, Sun, Terminal as TerminalIcon, Wand2 } from "lucide-react";
 import { Logo } from "./Logo";
 import { cn } from "../lib/cn";
 import { useViewport } from "../lib/useViewport";
@@ -63,6 +63,8 @@ const NAV_ALIAS: Partial<Record<TabId, TabId>> = {
   // 新 id，这里再兜一层（Sidebar 可能被传入未归一的 active）。
   termwb: "workbench",
   chat: "workbench",
+  maintenance: "workbench",
+  localllm: "manage",
   draw: "create",
   qrmerge: "create",
   video: "create",
@@ -107,92 +109,16 @@ const NAV_ALIAS: Partial<Record<TabId, TabId>> = {
  * 从 `setup`/`chat` 改成了统一落 toolhub（见 App.tsx `refresh()` 里的落点逻辑）。
  */
 const CORE: NavItem[] = [
-  // 「工作台」（2026-10-21 用户拍板）：对话工作台 + 终端工作台同页，底座回到 Claude Code。
-  // 上一个批次（10-19/10-20）曾把这里换成「维护助手」，用户口径是**很多老用户还是用原来的样子**，
-  // 维护助手退回维护场景（装机失败 / 体检异常 / 「更多」里），不占核心位。
   { id: "workbench", label: "工作台", sub: "对话 · 终端 · 会话", icon: MessageSquare },
-  // 「AI 创作」独立页：作图 / 视频 / 海报二维码。工作台里不再嵌创作面板。
   { id: "create", label: "AI 创作", sub: "作图 · 视频 · 海报二维码", icon: Palette },
-  // 「我的 AI」（2026-09-29 改名；2026-10-22 换成 B 极简首页，按用户拍板**不单开软件库栏目**）：
-  // 一句话状态 + 四个动作块（体检 / 装软件 / 省额度 / 换模型·余额）+ 已装图标墙（点一下启动，
-  // 右上角 ⋯ 展开管理）+ 「已装 / 可安装」切换（装与管同一页）+ 每轮底座账单。
-  // 旧 ToolHub 瓷砖墙已删除（回退见 git）。
-  //
-  // 🔴 2026-10-03 收敛方案 §5 第 2b 步：「装机 · 体检」(myai) / 「装机向导」(setup) 的侧栏入口都撤了，
-  // 由这一项兜住（§3.4）：myai 页保留，改名「体检 · 升级」，从本页动作块进、页内有「← 返回我的 AI」；
-  // 装机向导是点安装后进的流程页。两者激活时侧栏照样高亮本项（见 NAV_ALIAS）。
-  // 页面渲染分支一个没删，两页数据源仍是同一份 tools/driver，互不重实现。
   { id: "toolhub", label: "我的 AI", sub: "装好的 · 点一下用 · 省额度", icon: LayoutGrid },
-  // 「AI 设置」2026-08-31 升回核心第 4 位（用户拍板，见上方 CORE 组注释）。
-  // 体检/升级 2026-09-04 按动词分家搬去「我的 AI」，这里的牌子 09-06 才跟上——
-  // 副标题只写这页真有的东西：配模型、看余额（用户反馈「体检在有些地方冒出来」）。
-  { id: "manage", label: "AI 设置", sub: "换模型 · 充值 · 用量", icon: Cpu },
+  { id: "airuntime", label: "AI 优化大师", sub: "体检防翻车 · 省 Token", icon: Wand2 },
+  { id: "manage", label: "AI 设置", sub: "换模型 · 充值 · 用量", icon: SlidersHorizontal },
 ];
 
-/** 「更多」—— 进阶/工具页，默认折叠，不让小白眼花。
- *  排序：使用向（虾盘云/教程/专家/Codex）在前，维护向（优化/备份/进阶）在后。 */
-const MORE: NavItem[] = [
-  // 「装机向导」（2026-09-06 生手引导审计定案）：装机向导页（setup）此前在侧栏没有任何入口，
-  // 生手离开这页想回来，只能靠「我的 AI」页按钮或 StatusLine 横幅——补一条常驻可达的入口。
-  // 放本组靠前（生手要用的东西别垫底），但仍归「更多」不进核心——它是「装一次」的漏斗页，
-  // 真正天天用的落脚点是「我的 AI」（核心②），这条只负责「回得去」。
-  //
-  // 🔴 2026-10-03 收敛方案 §5 第 1 步（docs/收敛方案-2026-10-03.md §3.1）：**撤入口，保页面**。
-  // 理由：它本身就是补丁——上面写的「回得去」正确解法是让「我的 AI」兜住，不是再开一条常驻入口。
-  // App.tsx 的 `tab === "setup"` 渲染分支一个没删，「我的 AI」空态的「一键装好推荐组合」、
-  // 其它页的「去装机向导」跳转全都照常能打开它，只是它激活时侧栏没有高亮项。
-  // 恢复：解除下面这行注释，并把 `Hammer` 加回顶部 lucide import。
-  // { id: "setup", label: "装机向导", sub: "装 AI 工具 · 配驱动 · 修安装", icon: Hammer },
-  // 「U盘工具盘」(usbgenie) 2026-10-19 轻量维护助手批次删除：页面 UsbToolDisk.tsx 已删，
-  // 旧 tab id 由 LEGACY_TAB_FALLBACK 落「我的 AI」。后端 usb_genie 模块迁移是后续 Rust 任务。
-  // 创作内的左侧功能栏已收纳「一键成片/任务中心」：同一能力不再在全局 More 重复入口。
-  // 「AI 设置」2026-08-31 升回核心第 4 位（用户拍板）—— 从 MORE 摘除，见 CORE 里那条。
-  // 「说明书」（identity 页：身份 + 密钥设置 + 指针开关）2026-10-04 整页删除，只保留启动时生成
-  // `~/.uking/llms.txt` 与终端里「让 AI 说中文」按钮（见 docs/收敛方案-2026-10-03.md §8）。
-  // 虾盘云专页保留可达（充值中心 + 接入指南）—— 首页状态卡已覆盖主流程，这里是深度入口
-  // 🔴 2026-10-03 收敛方案 §5 第 2c 步：**撤入口，保页面**。充值中心 + 接入指南（`Guide`）并进
-  // 「AI 设置 → 账号 · 充值」子 tab（钱包从此只住那一处，§3.6），App.tsx 的 `tab === "xiapan"` 渲染分支原样保留。
-  // 恢复：解除下面这行注释，把 `Wallet` 加回顶部 lucide import，并把 NAV_ALIAS 里 xiapan 一行去掉。
-  // { id: "xiapan", label: "虾盘云 · 充值", sub: "内置 Key · 充值 · 一键配好", icon: Wallet },
-  // 🔴 「AI 专家」和「AI 技能 / 上手」两条 1.0.3 从侧栏**撤掉**（用户 2026-08-18：
-  // 「左侧的专家和 uchat 里的专家合并，左侧无专家和 ai 技能了」）。
-  //
-  // 撤的理由不是它们没用，是**同一件事在两处各有一个入口**。
-  // （2026-10-04：专家墙与招人整体删除，零用量证据；`ExpertGallery.tsx` / skillhub.cn 入口一并没了，
-  // 技能包逐包装/删清单 `SkillPackList` 先搬进了下面说的技能包页。）
-  //
-  // **没有东西变得不可达**：技能页（SkillPack + SkillPackList + 教程）跟 `skillpack` tab
-  // 是同一个渲染分支，而后者被作图 / 视频 / AI 创作的 `onGoSkillPack` 深链着。
-  // 「Codex 工作站」2026-08-03 从这里下沉到「实验室」——**不是因为它不好用**，
-  // 而是它服务的对象（Codex 桌面版 GUI）已经不在主线上了。见 LAB 里的条目。
-  // 「AI 加速」0.9.34 起放出：ukrt.exe 已内嵌进本体（airuntime.rs include_bytes，
-  // 首次使用自动释放到 ~/.uking/ukrt/），客户机不再依赖外部分发，报错卡问题不存在了。
-  // 注：AI 优化大师规划做成「独立开源工具箱」，故暂不与厨具工具箱合并（保持互不污染，2026-07-23）。
-  // 「Token 水电表」2026-10-04 删除（零用量证据，收敛方案第 4 步）：页面、挂载、后端读表与偏好全删；
-  // 「AI 设置 → 用量账单」的每日柱图与「钱花在哪了」明细（usage_local::breakdown）保留。
-  // 2026-10-03 收敛方案初稿判「冻」，同日产品负责人裁决**保留**（「AI 优化大师我感觉还可以留下」）。
-  // 维护助手（2026-10-21 用户拍板）：退回**维护场景**，不占核心位 —— 装机失败、体检异常、
-  // 「让 AI 来安装」这三处会把提示词递进来；每次进来都是全新对话框（见 App.tsx 的 key 重挂载）。
-  { id: "maintenance", label: "维护助手", sub: "装机 / 故障排查 · 写操作每步确认", icon: MessageSquare },
-  { id: "airuntime", label: "AI 优化大师", sub: "让 AI 工具跑得更稳、更省 token", icon: Wand2 },
-  // 「Token 压缩机」2026-10-04 退役（零用量证据，收敛方案第 4 步）：页面、后端、动作全删；
-  // 只留 `rtk_retire.rs`（`rtk-hook` 空壳入口 + 自动摘除客户机 hook，至少保留到 2026-12-31）。
-  // 历史：2026-08-10 它的 hook 把每条命令改写成裸 `rtk …`，Mac 上每条 Bash 命令退出码 127
-  // （Issue #376）—— 所以退役时**不能**直接删入口，见 rtk_retire.rs 头注释。
-  // GEO 体检 2026-10-04 删除，见收敛方案证据表。
-  // 备份/同步 2026-10-04 删除，见收敛方案证据表。
-  // 「本地大模型」2026-08-25 从「AI 设置 → 高级」的入口卡**升回侧栏**（用户拍板：
-  // 「本地大模型还是要调出来到左侧」）。页面/路由/动作原样 —— 它当初进 AI 设置的理由
-  // （「配一次就不再进」）依然成立，但用户判断它是卖点级功能，藏一层等于没有。
-  // 放「更多」末尾：不挤核心三件，但一展开就看得见。
-  { id: "localllm", label: "本地大模型", sub: "Ollama · llama.cpp · 离线免费跑 AI", icon: Cpu },
-  // 「进阶 / App 版」(advanced) 2026-10-19 轻量维护助手批次删除：页面 Advanced.tsx 已删
-  // （SafeUninstall 已拆到独立模块给 DemoUninstaller 用）。旧 tab id 由 LEGACY_TAB_FALLBACK
-  // 落「我的 AI」。ClawX/Hermes 桌面版配置仍在「AI 设置」子 tab。
-  // 「AI 作图 / 海报二维码 / AI 视频」2026-07-19 合并进核心项「AI 创作」（Create.tsx 壳页），
-  // 原独立路由（draw/qrmerge/video）保留可达（AI 专家页深链仍用），只是不再单独占导航位。
-  // 2026-10-19：创作产品入口整体摘除，这些路由只剩 LEGACY_TAB_FALLBACK 兜底。
-];
+/** 「更多」—— 维护助手已合并进工作台，本地大模型已从侧栏撤下，AI 优化大师升为扁平一级入口。
+ *  为空时整组不渲染（不再为 0/1 项强行多做一层折叠）。 */
+const MORE: NavItem[] = [];
 
 /**
  * 「U-King 实验室」（2026-07-27 做减法）—— 没毕业的功能收在这里，默认折叠。
@@ -312,6 +238,10 @@ export function Sidebar({
   const { short } = useViewport();
   // 「AI 优化大师」：Windows 走 ukrt.exe 薄壳，macOS 走原生 macopt（lib.rs 路由，同一份 UI）。
   // 两个平台都放出；其它平台（linux 等）暂无实现 → 仍隐藏，免得点开报错。
+  const coreItems =
+    platform && platform !== "windows" && platform !== "macos"
+      ? CORE.filter((m) => m.id !== "airuntime")
+      : CORE;
   const moreItems =
     platform && platform !== "windows" && platform !== "macos"
       ? MORE.filter((m) => m.id !== "airuntime")
@@ -374,21 +304,19 @@ export function Sidebar({
       <button
         key={n.id}
         onClick={() => onSelect(n.id)}
-        // 副标题被藏起来时才挂 title：本来就看得见的东西再悬停一遍是噪声
         title={compact ? `${t(n.label)} · ${t(n.sub)}` : undefined}
         className={cn(
-          "w-full flex items-center gap-3 px-3 rounded-card text-left transition-all border-l-2",
-          compact ? "min-h-[36px]" : "min-h-[48px]",
-          compact ? (short ? "py-1.5" : "py-2") : "py-2.5",
+          "w-full flex items-center gap-2.5 px-2.5 rounded-lg text-left transition-colors",
+          compact ? "h-9" : "py-2",
           on
-            ? "bg-accent/[0.12] border-accent text-ink-0"
-            : "border-transparent text-ink-2 hover:bg-bg-2 hover:text-ink-1",
+            ? "bg-accent/[0.10] text-ink-0"
+            : "text-ink-2 hover:bg-bg-3/70 hover:text-ink-0",
         )}
       >
-        <Icon size={16} className={on ? "text-accent" : "text-ink-4"} />
-        <div className="min-w-0">
-          <div className={cn("text-[13px]", on ? "font-semibold" : "font-medium")}>{t(n.label)}</div>
-          {!compact && <div className="text-[12px] text-ink-3 truncate">{t(n.sub)}</div>}
+        <Icon size={15} className={cn("shrink-0", on ? "text-accent" : "text-ink-3")} />
+        <div className="min-w-0 flex-1">
+          <div className={cn("text-[13px] leading-snug truncate", on ? "font-semibold text-ink-0" : "font-medium")}>{t(n.label)}</div>
+          {!compact && <div className="text-[11px] text-ink-4 truncate mt-0.5">{t(n.sub)}</div>}
         </div>
       </button>
     );
@@ -428,14 +356,16 @@ export function Sidebar({
           <PanelLeftOpen size={18} className="hidden group-hover:block text-ink-2" />
         </button>
         <nav className="flex-1 overflow-y-auto py-3 flex flex-col items-center gap-1 w-full">
-          {CORE.map(RailButton)}
-          <button
-            onClick={toggleCollapsed}
-            title={t("展开侧栏，查看「更多」")}
-            className="w-10 h-10 grid place-items-center rounded-card text-ink-4 hover:bg-white/[0.04] hover:text-ink-1"
-          >
-            <MoreHorizontal size={18} />
-          </button>
+          {coreItems.map(RailButton)}
+          {moreItems.length > 0 && (
+            <button
+              onClick={toggleCollapsed}
+              title={t("展开侧栏，查看「更多」")}
+              className="w-10 h-10 grid place-items-center rounded-card text-ink-4 hover:bg-white/[0.04] hover:text-ink-1"
+            >
+              <MoreHorizontal size={18} />
+            </button>
+          )}
         </nav>
         <div className="pb-3 flex flex-col items-center gap-1 w-full">
           {(hasUpdate || checkedOk === false) && (
@@ -521,52 +451,49 @@ export function Sidebar({
   }
 
   return (
-    <aside className="w-[208px] shrink-0 flex flex-col border-r border-white/[0.06] bg-bg-1">
-      {/* 品牌头（标题栏已有「U-King AI 管家」，这里 Logo + 名 + 一句 slogan，跟下方 NAV 双行排版统一）。
-          矮屏收成单行：slogan 在原生标题栏「U-King AI 管家」旁边已经是第三次说同一件事，
-          而那 12px 在 696px 的预算里是真的要用的。 */}
-      <div className={cn("flex items-center gap-2.5 px-4 border-b border-white/[0.06]", short ? "h-11" : "h-14")}>
-        <Logo size={short ? 22 : 28} />
+    <aside className="w-[196px] shrink-0 flex flex-col border-r border-white/[0.08] bg-bg-0">
+      {/* 品牌头 */}
+      <div className={cn("flex items-center gap-2.5 px-3.5 border-b border-white/[0.08]", short ? "h-11" : "h-12")}>
+        <Logo size={short ? 22 : 24} />
         <div className="min-w-0 leading-tight flex-1">
-          <div className="text-[14px] font-semibold text-ink-0">U-King</div>
-          {!short && <div className="text-[10px] text-ink-4 truncate">{t("一键装好你的全部 AI")}</div>}
+          <div className="text-[13.5px] font-semibold tracking-tight text-ink-0">U-King</div>
         </div>
         <button
           onClick={toggleCollapsed}
           title={t("收起侧栏（腾出空间给右侧终端/工作区）")}
-          className="shrink-0 inline-flex items-center justify-center w-7 h-7 rounded-md text-ink-4 hover:text-ink-1 hover:bg-white/[0.06] transition-colors"
+          className="shrink-0 inline-flex items-center justify-center w-7 h-7 rounded-md text-ink-4 hover:text-ink-1 hover:bg-bg-3/70 transition-colors"
         >
           <PanelLeftClose size={15} />
         </button>
       </div>
 
-      {/* 导航 —— 核心三步置顶醒目，其余收进「更多」折叠组。
-          外面这层 relative 只为托住底部那条渐隐：19 个导航项在 1366×768 / 1280×640 上装不下
-          （既有行为，两个折叠组都展开时 1920 也滚），而**滚动条不出现在最后一行被切的地方** ——
-          客户看到的是「实验室」被拦腰截断，像渲染坏了，而不是「下面还有」。 */}
       <div className="relative flex-1 min-h-0 flex flex-col">
-      <nav className={cn("flex-1 overflow-y-auto px-2.5", short ? "py-1.5 space-y-0.5" : "py-3 space-y-1")}>
-        {/* 矮屏下核心项也走 compact（不显副标题）—— 说明进了 tooltip，见 NavButton 注释 */}
-        {CORE.map((n) => NavButton(n, short))}
+      <nav className={cn("flex-1 overflow-y-auto px-2.5", short ? "py-2 space-y-0.5" : "py-2.5 space-y-0.5")}>
+        {/* 简洁单行导航（副标题放 tooltip），对齐 Linear / Claude Desktop 留白节奏 */}
+        {coreItems.map((n) => NavButton(n, true))}
 
-        {/* 「更多」折叠组：进阶/工具页，默认收起，避免小白眼花 */}
-        <div className={cn("border-t border-white/[0.06]", short ? "pt-1 mt-0.5" : "pt-2 mt-1")} />
-        <button
-          onClick={() => setMoreOpen((v) => !v)}
-          className={cn(
-            "w-full flex items-center gap-3 px-3 rounded-card text-left transition-colors",
-            short ? "py-1.5" : "py-2",
-            showMore ? "bg-bg-2 text-ink-1" : "text-ink-3 hover:bg-bg-2 hover:text-ink-1",
-          )}
-        >
-          <MoreHorizontal size={16} className={showMore ? "text-accent" : "text-ink-4"} />
-          <span className="text-[12px] font-medium flex-1">{t("更多")}</span>
-          <ChevronDown
-            size={14}
-            className={cn("text-ink-4 transition-transform", showMore && "rotate-180")}
-          />
-        </button>
-        {showMore && moreItems.map((m) => NavButton(m, true))}
+        {/* 「更多」折叠组：为空时不渲染，不再为 0 项摆空抽屉 */}
+        {moreItems.length > 0 && (
+          <>
+            <div className={cn("border-t border-white/[0.06]", short ? "pt-1 mt-0.5" : "pt-2 mt-1")} />
+            <button
+              onClick={() => setMoreOpen((v) => !v)}
+              className={cn(
+                "w-full flex items-center gap-2.5 px-2.5 rounded-lg text-left transition-colors",
+                short ? "py-1.5" : "py-2",
+                showMore ? "bg-bg-2 text-ink-1" : "text-ink-3 hover:bg-bg-3/70 hover:text-ink-1",
+              )}
+            >
+              <MoreHorizontal size={15} className={showMore ? "text-accent" : "text-ink-4"} />
+              <span className="text-[12px] font-medium flex-1">{t("更多")}</span>
+              <ChevronDown
+                size={14}
+                className={cn("text-ink-4 transition-transform", showMore && "rotate-180")}
+              />
+            </button>
+            {showMore && moreItems.map((m) => NavButton(m, true))}
+          </>
+        )}
 
         {/* 实验室折叠组：没毕业的功能。和「更多」分开，是因为「更多」里的是**成熟但低频**，
             这里的是**还不稳**——两者混在一起，用户就没法判断该不该信任一个功能。
@@ -692,68 +619,65 @@ export function Sidebar({
       )}
 
 
-      {/* 语言 / 主题 / 检查更新 2026-10-21 搬进「AI 设置」页脚（用户口径：侧栏页脚太挤）。 */}
+      {/* 仅 Windows 矮屏显示，带明确文案，不再摆孤立无字框 */}
       {onHideToTray && (
-        <div className="px-2.5 pb-1">
+        <div className="px-2.5 pb-1.5">
           <button
             onClick={onHideToTray}
             title={t("隐藏到右下角托盘")}
-            className="flex items-center justify-center w-full min-h-[30px] rounded-card bg-white/[0.02] text-ink-3 hover:bg-accent/[0.08] hover:text-ink-0 transition-colors"
+            className="flex items-center justify-center gap-1.5 w-full h-8 rounded-lg border border-white/[0.08] bg-bg-2/70 text-[11.5px] text-ink-3 hover:bg-bg-2 hover:text-ink-0 transition-colors"
           >
-            <PanelTopClose size={15} />
+            <PanelTopClose size={13} />
+            <span>{t("收到托盘")}</span>
           </button>
         </div>
       )}
 
-      {/* 2026-10-21 用户口径：充值按钮不要放侧栏页脚（「就剩一个充值按钮」太挤）——充值走「AI 设置 → 账号 · 充值」。 */}
-
-      {/* 版本与官网一行，开源贡献入口一行；各页常驻，窄侧栏保留图标。 */}
-      <div className={cn("px-4 border-t border-white/[0.06] bg-white/[0.01]", short ? "py-1.5" : "py-3")}>
+      {/* 版本与设置/官网：干净单行 */}
+      <div className={cn("px-3.5 border-t border-white/[0.08]", short ? "py-2" : "py-2.5")}>
         <div className="flex items-center justify-between gap-2">
-          {/* 不挂 data-action-id：打开更新日志面板是**界面动作**，按宪法不进动作核心
-              （切标签/弹面板那一类）。挂了反而会让绑定核对指向一个不存在的动作。 */}
-          {/* 加个图标 —— 光一串 10px 的灰色版本号，没人看得出它是可点的。 */}
           <button
             onClick={() => onShowChangelog?.()}
-            className="flex items-center gap-1 text-[10px] text-ink-3 hover:text-accent transition-colors"
+            className="flex items-center gap-1 text-[11px] text-ink-3 hover:text-accent transition-colors"
             title={t("查看更新日志")}
           >
             <History size={11} />
             <span className="font-mono">v{version}</span>
           </button>
-          {/* 设置入口（2026-10-21）：语言/主题/检查更新都搬进「AI 设置」，这里留一个齿轮当路标。 */}
           <div className="flex items-center gap-2.5">
             <button
               onClick={() => (onOpenSettings ? onOpenSettings() : onSelect("manage"))}
-              className="flex items-center gap-1 text-[10px] text-ink-3 hover:text-accent transition-colors"
+              className="flex items-center gap-1 text-[11px] text-ink-3 hover:text-accent transition-colors"
               title={t("设置：语言 / 主题 / 检查更新 / 技术支持")}
             >
               <Settings size={11} /> {t("设置")}
             </button>
             <button
               onClick={() => onOpenSite?.()}
-              className="flex items-center gap-1 text-[10px] text-ink-4 hover:text-accent transition-colors"
+              className="flex items-center gap-1 text-[11px] text-ink-4 hover:text-accent transition-colors"
               title={t("打开官网")}
             >
               <Globe size={11} /> {t("官网")}
             </button>
           </div>
         </div>
-        <div className="mt-1.5 flex items-center gap-2">
-          {contributionLinks.map(({ id, label, title, icon: Icon, onOpen }) => (
-            <button
-              key={id}
-              data-ui-id={`sidebar-${id}`}
-              onClick={onOpen}
-              title={title}
-              aria-label={label}
-              className="min-h-[28px] min-w-0 flex-1 flex items-center justify-center gap-1 rounded-card text-[11px] text-ink-3 hover:bg-white/[0.04] hover:text-accent transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 focus:outline-none"
-            >
-              <Icon size={12} className="shrink-0" />
-              <span className="whitespace-nowrap">{label}</span>
-            </button>
-          ))}
-        </div>
+        {contributionLinks.length > 0 && (
+          <div className="mt-1.5 flex items-center gap-2">
+            {contributionLinks.map(({ id, label, title, icon: Icon, onOpen }) => (
+              <button
+                key={id}
+                data-ui-id={`sidebar-${id}`}
+                onClick={onOpen}
+                title={title}
+                aria-label={label}
+                className="min-h-[28px] min-w-0 flex-1 flex items-center justify-center gap-1 rounded-card text-[11px] text-ink-3 hover:bg-white/[0.04] hover:text-accent transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 focus:outline-none"
+              >
+                <Icon size={12} className="shrink-0" />
+                <span className="whitespace-nowrap">{label}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     </aside>
   );

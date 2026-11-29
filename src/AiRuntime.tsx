@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import { useI18n } from "./i18n";
 // 「AI 工具专项修复」：Codex 工作站下架后，「这个 agent 装好没 / 跑得起来没 / 配对没」
 // 这半边能力接到这儿。独立组件，删它只动本文件 + lib.rs（去 agent_launch_probe）。
@@ -58,6 +58,31 @@ type HwGlance = {
   cpu_cores: number;
   recommend: { model_label: string; can_run_decent: boolean };
 };
+
+/** 每轮底座账单（src-tauri/src/context_bill.rs::context_bill 只读返回）。 */
+type ContextBill = {
+  claude_base_tokens: number;
+  claude_skills: { dir: string; count: number; chars: number };
+  claude_skills_off: { dir: string; count: number; chars: number };
+  uking_skills: { dir: string; count: number; chars: number };
+  memory_files: { key: string; path: string; bytes: number }[];
+};
+
+const MEMORY_LABEL: Record<string, string> = {
+  claude_md: "全局 CLAUDE.md",
+  agents_md: "全局 AGENTS.md",
+  llms_txt: "U-King 说明书 llms.txt",
+};
+
+function fmtKb(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function fmtApproxTok(n: number): string {
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
+}
 
 /** 影核协议动作 runtime.command_guard.inspect 的共享状态；GUI 只投影，不自行判断 PATH。 */
 type CommandGuard = {
@@ -157,7 +182,7 @@ function fmtGb(mb: number): string {
   return mb ? `${(mb / 1024).toFixed(0)} GB` : "—";
 }
 
-export function AiRuntime({ onToast, onGoSetup, onAskAI }: { onToast?: (msg: string) => void; onGoSetup?: () => void; onAskAI?: (prompt: string) => void }) {
+export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onToast?: (msg: string) => void; onGoSetup?: () => void; onGoSkillPack?: () => void; onAskAI?: (prompt: string) => void }) {
   const { t } = useI18n();
   const [report, setReport] = useState<Doctor | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -167,6 +192,7 @@ export function AiRuntime({ onToast, onGoSetup, onAskAI }: { onToast?: (msg: str
   const [percentile, setPercentile] = useState<number | null>(null);
   const [advice, setAdvice] = useState<Advice[]>([]);
   const [hw, setHw] = useState<HwGlance | null>(null);
+  const [contextBill, setContextBill] = useState<ContextBill | null>(null);
   const [commandGuard, setCommandGuard] = useState<CommandGuard | null>(null);
   const [runtimeNetwork, setRuntimeNetwork] = useState<RuntimeNetwork | null>(null);
 
@@ -213,11 +239,14 @@ export function AiRuntime({ onToast, onGoSetup, onAskAI }: { onToast?: (msg: str
       .catch(() => {});
   }, []);
 
-  // 整机一览：一次性硬件快照（复用 detect_hardware）——给「打开就看到整机家底」的 Kudu 式一览。
-  // 只读、失败静默，不影响体检主流程。
+  // 整机一览 + 每轮 Token 底座账单：只读扫描，失败静默，不影响体检主流程。
+  const refreshBill = useCallback(() => {
+    invoke<ContextBill>("context_bill").then(setContextBill).catch(() => {});
+  }, []);
   useEffect(() => {
     invoke<HwGlance>("detect_hardware").then(setHw).catch(() => {});
-  }, []);
+    refreshBill();
+  }, [refreshBill]);
 
   // 影核协议：桌面 GUI 与无头 CLI 只调用同一个 Action Core，不在前端复制 PATH 判定规则。
   useEffect(() => {
@@ -404,12 +433,18 @@ export function AiRuntime({ onToast, onGoSetup, onAskAI }: { onToast?: (msg: str
   return (
     <div className="p-6 max-w-3xl space-y-4 overflow-y-auto h-full text-ink-0">
       {/* ===== 主仪表盘 ===== */}
-      <div className="rounded-card border border-white/[0.06] bg-bg-2 shadow-card p-5 flex items-center gap-6">
+      <div className="rounded-xl border border-white/[0.08] bg-bg-2 shadow-card p-5 flex items-center gap-6">
         <ScoreRing score={report.score} busy={busy !== null} />
         <div className="flex-1 min-w-0">
-          <div className="text-[16px] font-semibold">{t("AI 优化大师")}</div>
-          <div className="text-[11px] text-ink-4 mt-0.5">{t("AI 时代的电脑优化大师 · 让 Claude / Codex 跑得更稳、更省")}</div>
-          <div className="text-[12px] text-ink-2 mt-2.5">
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="text-[16px] font-semibold text-ink-0">{t("AI 优化大师")}</div>
+            {percentile != null && (
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent/[0.08] text-accent font-medium">
+                {t("超过 {n}% 的电脑", { n: percentile })}
+              </span>
+            )}
+          </div>
+          <div className="text-[12px] text-ink-3 mt-1">
             {t("已达标 ")}<b className="text-ink-0">{passes.length}</b>{t(" 项 · 可优化 ")}<b className="text-ink-0">{misses.length}</b>{t(" 项")}
             {fixableBonus > 0 && (
               <span>
@@ -418,34 +453,43 @@ export function AiRuntime({ onToast, onGoSetup, onAskAI }: { onToast?: (msg: str
               </span>
             )}
           </div>
-          {percentile != null && (
-            <div className="text-[11px] text-ink-4 mt-1">
-              {t("🏆 你的 AI 战斗力超过了全国 ")}<b className="text-accent">{percentile}%</b>{t(" 的电脑")}
-              <span className="text-ink-5">{t("（基于已收集样本）")}</span>
+          {(nToken > 0 || nCrash > 0) && (
+            <div className="flex items-center gap-1.5 mt-2 flex-wrap">
+              {nToken > 0 && (
+                <span className="text-[10.5px] px-2 py-0.5 rounded-md bg-success-500/12 text-success-600 dark:text-success-400">
+                  {t("省 Token 空间：{n} 处", { n: nToken })}
+                </span>
+              )}
+              {nCrash > 0 && (
+                <span className="text-[10.5px] px-2 py-0.5 rounded-md bg-danger-500/12 text-danger-700 dark:text-danger-400">
+                  {t("翻车隐患：{n} 项", { n: nCrash })}
+                </span>
+              )}
+              <span className="text-[10.5px] px-2 py-0.5 rounded-md bg-bg-3 text-ink-3">
+                {t("全部可回滚")}
+              </span>
             </div>
           )}
-          <div className="flex items-center gap-2.5 mt-3.5 flex-wrap">
+          <div className="flex items-center gap-2 mt-3.5 flex-wrap">
             <button
-              className="px-4 py-2 rounded-card bg-accent hover:bg-accent-600 text-white text-[13px] font-medium shadow-pop disabled:opacity-40 transition-colors"
+              className="px-4 py-2 rounded-lg bg-accent hover:bg-accent-600 text-white text-[13px] font-medium shadow-sm disabled:opacity-40 transition-colors"
               disabled={busy !== null || misses.length === 0}
               onClick={() => void optimizeAll()}
             >
               {busy === "optimize" ? t("正在优化…") : misses.length === 0 ? t("已是最佳状态") : t("一键优化")}
             </button>
             <button
-              className="px-3.5 py-2 rounded-card border border-accent/40 bg-accent/[0.08] text-[12px] font-medium text-accent hover:bg-accent/[0.16] disabled:opacity-40"
+              className="px-3.5 py-2 rounded-lg border border-accent/35 bg-accent/[0.07] text-[12px] font-medium text-accent hover:bg-accent/[0.14] disabled:opacity-40 transition-colors"
               disabled={busy !== null || !onAskAI}
               title={t("复制体检结果和提示词，并打开 AI 工作台自动发送")}
               onClick={() => void askAI()}
             >
               {t("让 AI 给优化建议")}
             </button>
-            {/* 到 100 分绕不开的一步：longpaths / devmode 是系统级 HKLM 注册表项，非管理员改不了。
-                仅当这两项还红时才露出（免提权能修的都归「一键优化」，别无谓弹 UAC）。macOS 无 HKLM，隐藏。 */}
             {report.tool !== "macopt" &&
               report.checks.some((c) => (c.id === "longpaths" || c.id === "devmode") && (c.status === "warn" || c.status === "fail")) && (
                 <button
-                  className="px-3.5 py-2 rounded-card border border-accent/40 bg-accent/[0.08] text-[12px] font-medium text-accent hover:bg-accent/[0.16] disabled:opacity-40"
+                  className="px-3.5 py-2 rounded-lg border border-accent/35 bg-accent/[0.07] text-[12px] font-medium text-accent hover:bg-accent/[0.14] disabled:opacity-40 transition-colors"
                   disabled={busy !== null}
                   title={t("长路径 / 开发者模式是系统级注册表项，需管理员才能开——这是到 100 分绕不开的一步。弹一次 UAC，改动记入 journal 可回滚。")}
                   onClick={() => void fixElevated()}
@@ -454,25 +498,124 @@ export function AiRuntime({ onToast, onGoSetup, onAskAI }: { onToast?: (msg: str
                 </button>
               )}
             <button
-              className="px-3 py-2 rounded-card border border-white/10 text-[12px] text-ink-2 hover:bg-white/[0.04] disabled:opacity-40"
+              className="px-3 py-2 rounded-lg border border-white/[0.10] text-[12px] text-ink-2 hover:bg-bg-3/70 disabled:opacity-40 transition-colors"
               disabled={busy !== null}
               onClick={() => void undo()}
             >
               {t("一键复原")}
             </button>
-            {/* 2026-10-21 精简：撤掉「加杀软白名单·提速」和「晒体检分」两个按钮（用户口径：按钮太多、
-                很多功能用不到）。白名单能力仍在 `addDefender`（使用数据里的建议卡还会用到），
-                分享卡组件也不再在这里出现。 */}
             <button
-              className="px-3 py-2 rounded-card text-[12px] text-ink-4 hover:text-ink-2 disabled:opacity-40"
+              className="px-3 py-2 rounded-lg text-[12px] text-ink-4 hover:text-ink-1 disabled:opacity-40 transition-colors"
               disabled={busy !== null}
-              onClick={() => void doctor()}
+              onClick={() => { void doctor(); refreshBill(); }}
             >
               {t("重新体检")}
             </button>
           </div>
         </div>
       </div>
+
+      {/* ===== 每轮 Token 底座体检（直观解释「为什么说一句你好也要 2~3 万 tokens」） ===== */}
+      {contextBill && (() => {
+        const skillsEstTok = Math.round(contextBill.claude_skills.chars * 0.7);
+        const memBytes = contextBill.memory_files.reduce((s, f) => s + f.bytes, 0);
+        const memEstTok = Math.round(memBytes / 3);
+        const extraEstTok = skillsEstTok + memEstTok;
+        const totalEstTok = contextBill.claude_base_tokens + extraEstTok;
+        const heavy = contextBill.claude_skills.count > 0 || memBytes > 8192;
+        return (
+          <div className="rounded-xl border border-white/[0.08] bg-bg-2 shadow-card p-4">
+            <div className="flex items-center justify-between gap-2 flex-wrap mb-3">
+              <div>
+                <div className="text-[13px] font-semibold text-ink-0 flex items-center gap-2">
+                  {t("每轮 Token 底座体检")}
+                  <span className={
+                    "text-[10.5px] font-medium px-2 py-0.5 rounded-full " +
+                    (heavy
+                      ? "bg-warning-500/12 text-warning-700 dark:text-warning-400"
+                      : "bg-success-500/12 text-success-600 dark:text-success-400")
+                  }>
+                    {heavy ? t("有瘦身空间") : t("已很精简")}
+                  </span>
+                </div>
+                <div className="text-[11px] text-ink-4 mt-0.5">
+                  {t("每发一句话前，AI 都会把系统说明 + 已装技能包 + 全局记忆文件一起带进上下文")}
+                </div>
+              </div>
+              <div className="text-right">
+                <div className="text-[15px] font-semibold font-mono tabular-nums text-ink-0">
+                  ~{fmtApproxTok(totalEstTok)} tokens
+                </div>
+                <div className="text-[10px] text-ink-4">{t("每轮固定底座估算")}</div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="rounded-lg border border-white/[0.06] bg-bg-1/70 px-3 py-2.5">
+                <div className="text-[10.5px] text-ink-4">{t("Claude Code 系统底座")}</div>
+                <div className="text-[14px] font-semibold font-mono tabular-nums text-ink-0 mt-0.5">
+                  ~{fmtApproxTok(contextBill.claude_base_tokens)}
+                </div>
+                <div className="text-[10px] text-ink-4 mt-0.5">{t("官方内置工具定义（固定）")}</div>
+              </div>
+              <div className="rounded-lg border border-white/[0.06] bg-bg-1/70 px-3 py-2.5">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10.5px] text-ink-4">{t("已启用技能包")}</span>
+                  {onGoSkillPack && contextBill.claude_skills.count > 0 && (
+                    <button
+                      onClick={onGoSkillPack}
+                      className="text-[10.5px] text-accent hover:underline"
+                    >
+                      {t("去精简")}
+                    </button>
+                  )}
+                </div>
+                <div className={"text-[14px] font-semibold font-mono tabular-nums mt-0.5 " + (contextBill.claude_skills.count > 0 ? "text-warning-700 dark:text-warning-400" : "text-success-600 dark:text-success-400")}>
+                  {t("{n} 个", { n: contextBill.claude_skills.count })}
+                  {skillsEstTok > 0 && <span className="text-[11px] font-normal ml-1">(~{fmtApproxTok(skillsEstTok)})</span>}
+                </div>
+                <div className="text-[10px] text-ink-4 mt-0.5">
+                  {contextBill.claude_skills.count > 0
+                    ? t("停用不常用技能包可立省每轮开销")
+                    : t("0 个外挂技能 · 零额外负担")}
+                </div>
+              </div>
+              <div className="rounded-lg border border-white/[0.06] bg-bg-1/70 px-3 py-2.5">
+                <div className="text-[10.5px] text-ink-4">{t("全局记忆文件")}</div>
+                <div className={"text-[14px] font-semibold font-mono tabular-nums mt-0.5 " + (memBytes > 8192 ? "text-warning-700 dark:text-warning-400" : "text-ink-0")}>
+                  {contextBill.memory_files.length > 0 ? fmtKb(memBytes) : t("未发现")}
+                  {memEstTok > 0 && <span className="text-[11px] font-normal ml-1">(~{fmtApproxTok(memEstTok)})</span>}
+                </div>
+                <div className="text-[10px] text-ink-4 mt-0.5">
+                  {memBytes > 8192 ? t("偏大，建议精简无关规则") : t("体量健康")}
+                </div>
+              </div>
+            </div>
+
+            {contextBill.memory_files.length > 0 && (
+              <div className="mt-2.5 pt-2.5 border-t border-white/[0.06] space-y-1">
+                {contextBill.memory_files.map((f) => (
+                  <div key={f.key} className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-ink-2 truncate" title={f.path}>
+                      {t(MEMORY_LABEL[f.key] ?? f.key)}
+                      <span className="text-ink-4 font-mono ml-1.5">{fmtKb(f.bytes)}</span>
+                      {f.bytes > 8192 && (
+                        <span className="ml-1.5 text-[10px] text-warning-700 dark:text-warning-400">{t("偏大")}</span>
+                      )}
+                    </span>
+                    <button
+                      onClick={() => void openPath(f.path).catch(() => onToast?.(t("无法打开该文件")))}
+                      className="shrink-0 text-[11px] text-accent hover:underline"
+                    >
+                      {t("打开检查")}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* ===== 使用数据（metrics.rs 的 GUI 投影）=====
           放在体检卡下面、整机一览上面：先看「该修什么」，再看「实际用得怎么样」。
@@ -486,39 +629,31 @@ export function AiRuntime({ onToast, onGoSetup, onAskAI }: { onToast?: (msg: str
         }}
       />
 
-      {/* ===== 整机一览（借鉴 Kudu「打开就看到整机」；复用 detect_hardware 快照，AI 视角）=====
-          现为静态家底（内存/显卡/CPU）+ 本地能跑多大的一句话。实时占用条（CPU%/磁盘）需后端
-          sysinfo 采样，留作下一步（见记忆 uking-airuntime-kudu-machine-dashboard）。 */}
+      {/* ===== 硬件概览（去掉过时的本地大模型推荐语，保持简洁） ===== */}
       {hw && (
-        <div className="rounded-card border border-white/[0.06] bg-bg-2 shadow-card p-4">
+        <div className="rounded-xl border border-white/[0.08] bg-bg-2 shadow-card p-4">
           <div className="text-[12px] font-medium text-ink-2 mb-2.5 flex items-center gap-2">
             {t("整机一览")}
-            <span className="text-[10px] text-ink-5">{t("· 这台机器跑 AI 的家底")}</span>
+            <span className="text-[10px] text-ink-4">{t("· 本机硬件快照")}</span>
           </div>
           <div className="grid grid-cols-3 gap-2.5">
-            <div className="rounded-lg border border-white/[0.06] bg-bg-1/40 px-3 py-2.5">
-              <div className="text-[10px] text-ink-4">💾 {t("内存")}</div>
-              <div className="text-[15px] font-semibold text-ink-0 mt-0.5">{fmtGb(hw.ram_total_mb)}</div>
+            <div className="rounded-lg border border-white/[0.06] bg-bg-1/70 px-3 py-2">
+              <div className="text-[10px] text-ink-4">{t("内存")}</div>
+              <div className="text-[14px] font-semibold text-ink-0 mt-0.5 tabular-nums">{fmtGb(hw.ram_total_mb)}</div>
             </div>
-            <div className="rounded-lg border border-white/[0.06] bg-bg-1/40 px-3 py-2.5">
-              <div className="text-[10px] text-ink-4">🎮 {t("显卡")}</div>
-              <div className={"text-[15px] font-semibold mt-0.5 " + (hw.gpu_accelerated ? "text-success-400" : "text-ink-0")}>
+            <div className="rounded-lg border border-white/[0.06] bg-bg-1/70 px-3 py-2">
+              <div className="text-[10px] text-ink-4">{t("显卡")}</div>
+              <div className={"text-[14px] font-semibold mt-0.5 " + (hw.gpu_accelerated ? "text-success-600 dark:text-success-400" : "text-ink-0")}>
                 {hw.gpu_accelerated ? (hw.gpu_vram_mb ? fmtGb(hw.gpu_vram_mb) : t("可加速")) : t("无独显")}
               </div>
               {hw.gpu_name && (
-                <div className="text-[9.5px] text-ink-5 mt-0.5 truncate" title={hw.gpu_name}>{hw.gpu_name}</div>
+                <div className="text-[9.5px] text-ink-4 mt-0.5 truncate" title={hw.gpu_name}>{hw.gpu_name}</div>
               )}
             </div>
-            <div className="rounded-lg border border-white/[0.06] bg-bg-1/40 px-3 py-2.5">
-              <div className="text-[10px] text-ink-4">⚙️ CPU</div>
-              <div className="text-[15px] font-semibold text-ink-0 mt-0.5">{t("{n} 核", { n: hw.cpu_cores })}</div>
+            <div className="rounded-lg border border-white/[0.06] bg-bg-1/70 px-3 py-2">
+              <div className="text-[10px] text-ink-4">CPU</div>
+              <div className="text-[14px] font-semibold text-ink-0 mt-0.5 tabular-nums">{t("{n} 核", { n: hw.cpu_cores })}</div>
             </div>
-          </div>
-          {/* AI 视角一句话：本地能跑多大 + 何时该用云端（承接「本地大模型」板块口径） */}
-          <div className="text-[11px] text-ink-3 mt-2.5 leading-relaxed">
-            {hw.recommend.can_run_decent
-              ? t("本机本地可跑：{m}（想要满血效果仍建议用虾盘云）", { m: hw.recommend.model_label })
-              : t("本机建议直接用「虾盘云」云端满血模型；本地大模型会偏慢")}
           </div>
         </div>
       )}
@@ -622,27 +757,6 @@ export function AiRuntime({ onToast, onGoSetup, onAskAI }: { onToast?: (msg: str
             {isMac
               ? t("配置改动已留底可「一键复原」；缺的 Node 已自动补齐，缺 Git 会弹 Apple「命令行开发者工具」安装窗。还缺 Claude Code / Codex 的，用装机向导一键装。")
               : t("配置改动已留底可「一键复原」；缺的 Git / Node 已自动补齐。还缺 Claude Code / Codex 的，用装机向导一键装。")}
-          </div>
-        </div>
-      )}
-
-      {/* ===== 收益预估（诚实标注） ===== */}
-      {(nToken > 0 || nCrash > 0) && !delta && (
-        <div className="grid grid-cols-3 gap-2.5">
-          <div className="rounded-card border border-white/[0.06] bg-bg-2 p-3">
-            <div className="text-[11px] text-ink-4">{t("省 Token 空间")}</div>
-            <div className="text-[15px] font-semibold text-success-400 mt-0.5">{t("{n} 处浪费点", { n: nToken })}</div>
-            <div className="text-[10px] text-ink-5 mt-0.5">{t("权限往返 / 噪音输出 / 重复摸索")}</div>
-          </div>
-          <div className="rounded-card border border-white/[0.06] bg-bg-2 p-3">
-            <div className="text-[11px] text-ink-4">{t("翻车风险")}</div>
-            <div className="text-[15px] font-semibold text-danger-400 mt-0.5">{t("{n} 个隐患", { n: nCrash })}</div>
-            <div className="text-[10px] text-ink-5 mt-0.5">{t("单次翻车 ≈ 上万 token + 几分钟等待")}</div>
-          </div>
-          <div className="rounded-card border border-white/[0.06] bg-bg-2 p-3">
-            <div className="text-[11px] text-ink-4">{t("修复方式")}</div>
-            <div className="text-[15px] font-semibold text-ink-0 mt-0.5">{t("全部可回滚")}</div>
-            <div className="text-[10px] text-ink-5 mt-0.5">{t("改前留底 · journal 记录 · 体检只读")}</div>
           </div>
         </div>
       )}

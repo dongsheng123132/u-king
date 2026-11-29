@@ -26,8 +26,8 @@ import { ArrowUp, Check, ChevronDown, ChevronRight, Cpu, FilePlus2, FolderOpen, 
 import { cn } from "../lib/cn";
 import { useI18n } from "../i18n";
 
-/** 起手高度 ≈ 3 行（WorkBuddy 那张卡的手感），再长自增高到 MAX_H 后内部滚动。 */
-const MIN_H = 68;
+/** 起手高度 ≈ 2 行（对齐 Claude Desktop / Cursor），再长自增高到 MAX_H 后内部滚动。 */
+const MIN_H = 50;
 const MAX_H = 200;
 
 /* ---- 卡片本体 ------------------------------------------------------------ */
@@ -113,17 +113,17 @@ export function Composer({
               if (canSend) onSend();
             }
           }}
-          rows={3}
+          rows={2}
           style={{ height: MIN_H }}
           placeholder={placeholder}
           disabled={disabled}
-          className="block w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[13.5px] leading-relaxed text-ink-0 placeholder:text-ink-4 outline-none disabled:opacity-60"
+          className="block w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[13.5px] leading-relaxed text-ink-0 placeholder:text-ink-4 outline-none disabled:opacity-60"
         />
-        <div className="flex items-center gap-1.5 flex-wrap px-2.5 pb-2.5 pt-1">
+        <div className="flex items-center gap-1.5 flex-wrap px-2.5 pb-2 pt-1">
           {left}
           <div className="ml-auto flex items-center gap-1.5">
-            {!busy && !disabled && (
-              <span className="hidden sm:inline text-[10.5px] text-ink-4 mr-1 select-none">
+            {!busy && !disabled && !value.trim() && (
+              <span className="hidden sm:inline text-[10.5px] text-ink-5 mr-1 select-none">
                 {t("Enter 发送 · Shift+Enter 换行")}
               </span>
             )}

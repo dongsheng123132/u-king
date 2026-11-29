@@ -13,7 +13,7 @@
  * 顺带发现：后端从没有 `git_create_worktree` / `git_is_repo` 这两个命令，那颗按钮本来就是死链。
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArchiveRestore, ChevronsLeft, ChevronsRight, ChevronDown, ChevronUp, ClipboardList, FolderPlus, GripVertical, MessageSquarePlus, Plus, Search, Trash2, X, Zap } from "lucide-react";
+import { Archive, ArchiveRestore, ChevronsLeft, ChevronsRight, ChevronDown, ChevronRight, ChevronUp, ClipboardList, Folder, FolderPlus, GripVertical, MessageSquarePlus, Plus, Search, Trash2, X } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { Task, WorkView } from "./types";
@@ -54,18 +54,37 @@ function isLive(t: Task): boolean {
  *   离线   dot-off     全新会话，一句话都没说过
  *   出错   dot-error   上一轮失败
  */
-function statusDot(t: Task, hasHistory: boolean): string {
+/** 仅在有明确实时状态（运行中/出错/终端在线）时展示状态点；普通空闲会话保持安静无噪点。 */
+function activeStatusDot(t: Task): string | null {
   if (isLive(t)) return "dot-live";
   if (t.status === "running") return "dot-on";
   if (t.status === "error") return "dot-error";
-  return hasHistory ? "dot-standby" : "dot-off";
+  return null;
 }
 
-function statusTitle(t: Task, hasHistory: boolean): string {
+function activeStatusTitle(t: Task): string {
   if (isLive(t)) return "正在干活中";
   if (t.status === "running") return "在线 · 终端开着";
   if (t.status === "error") return "上一轮出错";
-  return hasHistory ? "Standby · 聊过，点进去接着聊" : "离线 · 还没开始";
+  return "";
+}
+
+/** 轻量相对时间，用于区分同名会话（如多个「新对话」或同目录会话）。 */
+function relativeTimeLabel(ts: number | undefined, nowMs: number, tr: (s: string, v?: Record<string, string | number>) => string): string {
+  if (!ts || !Number.isFinite(ts)) return "";
+  // 兼容秒级与毫秒级时间戳
+  const ms = ts < 1e12 ? ts * 1000 : ts;
+  const diff = Math.max(0, nowMs - ms);
+  const mins = Math.floor(diff / 60_000);
+  if (mins < 2) return tr("刚刚");
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  if (days === 1) return tr("昨天");
+  if (days < 7) return `${days}d`;
+  const d = new Date(ms);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
 /**
@@ -79,70 +98,6 @@ function elapsedLabel(ms: number): string {
   const m = Math.floor(s / 60);
   if (m < 60) return `${m}:${String(s % 60).padStart(2, "0")}`;
   return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}`;
-}
-
-/**
- * 哪些会话有对话历史 —— 直接看 Chat/ChatPanel 落在 localStorage 的那份存档，
- * 不另存一份「有没有聊过」的标志位（同一事实存两份就会漂移，宪法第 8 条）。
- *
- * 前缀匹配是故意的：`uking.chat.<id>`（U-King 轻助手）和 `uking.chat.<id>-claude`
- * （切到 Claude/Codex 大脑）是两份存档，任一份非空都算聊过。
- */
-/**
- * 对话存档一共有**两份前缀**，少扫一个就会把「聊过」判成「没聊过」：
- *  - `uking.chat.<id>`            —— U-King 轻助手（Chat.tsx）
- *  - `uking.chatpanel.<id>-<引擎>` —— Claude / Codex（panels/ChatPanel.tsx）
- *
- * 🔴 这里以前只扫第一个。而**默认大脑是 Claude** —— 纯 Claude 的会话在列表上一直是
- * 「离线·还没开始」，关它时也会被当成空会话。判据漏了一半，比没有判据更危险。
- */
-const CHAT_STORE_PREFIXES = ["uking.chat.", "uking.chatpanel."] as const;
-
-/** 这个 localStorage key 是不是属于某个会话（两种前缀 + `<id>` 或 `<id>-引擎`）。 */
-function archiveOwner(key: string, taskIds: string[]): string | null {
-  for (const pre of CHAT_STORE_PREFIXES) {
-    if (!key.startsWith(pre)) continue;
-    const suffix = key.slice(pre.length);
-    for (const id of taskIds) {
-      if (suffix === id || suffix.startsWith(id + "-")) return id;
-    }
-  }
-  return null;
-}
-
-function chattedTaskIds(taskIds: string[]): Set<string> {
-  const out = new Set<string>();
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (!k) continue;
-      const raw = localStorage.getItem(k);
-      // "[]" / null / "" 都算没聊过 —— 建了会话没说话不该亮 Standby
-      if (!raw || raw.length < 3) continue;
-      const owner = archiveOwner(k, taskIds);
-      if (owner) out.add(owner);
-    }
-  } catch {
-    /* 隐私模式/配额异常：退化成「都没聊过」，不影响使用 */
-  }
-  return out;
-}
-
-/**
- * 「聊过没」的真相源已搬到后端 `~/.uking/chats/`（2026-08-25 文件化）。
- * 这个 hook 把两边取并集：后端有档 = 聊过；localStorage 还有未迁移的旧档也算。
- * 返回 null 表示后端清单还没到（首帧），灯先按 localStorage 判断，到了再修正。
- */
-function useBackendChatted(taskIds: string[]): Set<string> | null {
-  const [ids, setIds] = useState<Set<string> | null>(null);
-  useEffect(() => {
-    let alive = true;
-    invoke<string[]>("chat_archive_list", {})
-      .then((arr) => { if (alive) setIds(new Set(Array.isArray(arr) ? arr : [])); })
-      .catch(() => { if (alive) setIds(new Set()); });
-    return () => { alive = false; };
-  }, [taskIds.join("|")]);
-  return ids;
 }
 
 /** 左栏功能入口（会话之外的三块）。一份数据驱动展开态和折叠 rail 两处渲染。 */
@@ -203,21 +158,11 @@ export function SessionList({ view = "chat", onView, onToast }: {
   const [moreOpen, setMoreOpen] = useState(false);
   // 实时搜索过滤（会话多了以后必须一秒搜到，不翻几十屏）
   const [query, setQuery] = useState("");
-
-  // Standby 灯的依据：哪些会话有对话历史。存档是边聊边写的，所以除了 tasks 变化，
-  // 还挂在 activeId 上重算 —— 从某个会话切走时它多半刚聊过，切回列表就得亮起来。
-  const legacyChatted = useMemo(
-    () => chattedTaskIds(state.tasks.map((x) => x.id)),
-    [state.tasks, state.activeId],
-  );
-  // 后端档清单（文件化后的真相源）。并集 = legacy 未迁移档 ∪ 后端现存档。
-  // 后端清单没到之前（null）先按 legacy 判，到了立即修正 —— 不闪「离线」假灯。
-  const backendChatted = useBackendChatted(state.tasks.map((x) => x.id));
-  const chatted = useMemo(() => {
-    const merged = new Set(legacyChatted);
-    if (backendChatted) for (const id of backendChatted) merged.add(id);
-    return merged;
-  }, [legacyChatted, backendChatted]);
+  // 项目分组展开/折叠覆盖（key -> true 展开 / false 折叠）；未手动点过的，默认只展开前 5 个最近活跃项目与当前选中项目。
+  const [groupOpenOverride, setGroupOpenOverride] = useState<Record<string, boolean>>({});
+  const toggleGroup = (projKey: string, currentlyOpen: boolean) => {
+    setGroupOpenOverride((prev) => ({ ...prev, [projKey]: !currentlyOpen }));
+  };
 
   /**
    * 正在干活的会话「从什么时候开始跑的」+ 每秒走一下表。
@@ -625,34 +570,34 @@ export function SessionList({ view = "chat", onView, onToast }: {
       className="relative shrink-0 flex flex-col border-r border-white/[0.06] bg-bg-1 min-h-0"
     >
       {/* 顶部品牌条 + 收起按钮 */}
-      <div className="px-3 pt-3 pb-2 shrink-0 flex items-center justify-between">
+      <div className="px-3 h-12 shrink-0 flex items-center justify-between border-b border-white/[0.06]">
         <div className="flex items-center gap-1.5 min-w-0">
-          <span className="text-[12px] font-semibold text-ink-1">{tr("会话")}</span>
-          <span className="min-w-4 h-4 px-1 grid place-items-center rounded-full bg-bg-0 text-[10px] tabular-nums text-ink-4">
+          <span className="text-[12.5px] font-semibold text-ink-0">{tr("会话")}</span>
+          <span className="min-w-4 h-4 px-1.5 grid place-items-center rounded-full bg-bg-3 text-[10px] font-medium tabular-nums text-ink-3">
             {state.tasks.length}
           </span>
         </div>
         <button
           onClick={toggleCollapsed}
           title={tr("收起会话栏（把地方让给终端）")}
-          className="inline-flex items-center justify-center w-5 h-5 rounded text-ink-4 hover:text-ink-1 hover:bg-white/[0.06]"
+          className="inline-flex items-center justify-center w-6 h-6 rounded-md text-ink-4 hover:text-ink-1 hover:bg-bg-3/80 transition-colors"
         >
           <ChevronsLeft size={14} />
         </button>
       </div>
 
-      {/* 新建对话（主）+ 新建项目（次）—— 成熟桌面端风格入口 */}
-      <div className="px-2.5 pb-2 shrink-0 flex items-center gap-1.5">
+      {/* 新建对话 + 新建项目：克制质感，不与右侧主区抢焦 */}
+      <div className="px-2.5 pt-2.5 pb-2 shrink-0 flex items-center gap-1.5">
         <button
           onClick={newChat}
-          className="flex-1 inline-flex items-center justify-center gap-2 h-8.5 py-1.5 px-3 rounded-xl bg-accent text-white shadow-sm hover:bg-accent-600 active:scale-[0.98] transition-all text-[12.5px] font-medium"
+          className="flex-1 inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-lg border border-white/[0.10] bg-bg-2 text-ink-0 shadow-sm hover:border-accent/45 hover:text-accent active:scale-[0.99] transition-all text-[12px] font-medium"
         >
-          <MessageSquarePlus size={14} />
+          <MessageSquarePlus size={13} className="text-accent" />
           {tr("新建对话")}
         </button>
         <button
           onClick={pickFolder}
-          className="inline-flex items-center justify-center w-8 h-8 rounded-xl border border-white/[0.08] bg-bg-2/70 text-ink-2 hover:text-ink-0 hover:border-accent/40 hover:bg-bg-2 transition-colors"
+          className="inline-flex items-center justify-center w-8 h-8 rounded-lg border border-white/[0.10] bg-bg-2 text-ink-3 hover:text-ink-0 hover:border-accent/45 transition-colors shadow-sm"
           title={tr("选择文件夹新建项目")}
         >
           <FolderPlus size={14} />
@@ -666,7 +611,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={tr("搜索会话或项目…")}
-              className="w-full h-7 pl-7 pr-6 rounded-lg border border-white/[0.08] bg-bg-0/70 text-[11.5px] text-ink-1 placeholder:text-ink-4 outline-none focus:border-accent/40 focus:bg-bg-2 transition-colors"
+              className="w-full h-7 pl-7 pr-6 rounded-lg border border-white/[0.08] bg-bg-0/80 text-[11.5px] text-ink-1 placeholder:text-ink-4 outline-none focus:border-accent/45 focus:bg-bg-2 transition-colors"
             />
             {query && (
               <button
@@ -740,70 +685,61 @@ export function SessionList({ view = "chat", onView, onToast }: {
             {tr("没有匹配的会话")}
           </div>
         ) : (
-          groups.map(([projKey, tasks]) => {
-            // 同组会话共享同一 project（= 规范化 dir），项目名/落点直接用组内第一条的 dir。
+          groups.map(([projKey, tasks], groupIndex) => {
             const projDisplayDir = tasks[0].dir;
             const projName = projKey ? dirBasename(projDisplayDir) : tr("未绑定文件夹");
-
-            /**
-             * 这个**文件夹**里有没有人在干活 / 有没有跑挂的。
-             *
-             * 🔴 项目组头以前一个状态都不报。而客户扫左栏是**先看文件夹再看会话**的，
-             * 文件夹一多（或某个组的会话被滚出视口）就等于没有提示 —— 「哪个项目在跑」
-             * 这个最常问的问题，得靠一个个点开看。汇总放在组头上才答得了它。
-             *
-             * 跑挂的只在**没人在跑**时才报：正在跑的是当下、跑挂的是上一轮，同时亮两个灯
-             * 会让人以为「一边跑一边在报错」。
-             */
             const liveInGroup = tasks.filter(isLive).length;
             const errInGroup = tasks.filter((t) => t.status === "error").length;
+            const hasActive = tasks.some((t) => t.id === state.activeId);
 
-            // 单会话项目并一行（学 ChatGPT/Codex，2026-08-25 客户拍板）：项目下只有一条会话、
-            // 且显示名与项目名相同时，「文件夹头 + 同名子行」两行堆叠纯属冗余 —— 组头隐藏，
-            // 会话行升级为项目行（加粗），组头的操作按钮原样挂在它 hover 区。
+            // 单会话且同名：折叠成单行展示；多会话项目：统一可折叠文件夹头，超过 5 个的旧项目默认折叠避免 346 条刷屏。
             const mergeSingle =
               !!projKey &&
               tasks.length === 1 &&
               sessionLabel(tasks[0], projName) === projName;
+            const defaultOpen = groupIndex < 5 || hasActive || liveInGroup > 0;
+            const isOpen = query.trim().length > 0 ? true : (groupOpenOverride[projKey] ?? defaultOpen);
 
             return (
               <div
                 key={projKey || "_loose"}
-                className="mb-2"
+                className="mb-1"
                 data-drop-group={projKey}
               >
-                {/* 项目组头：拖拽把手重排顺序（指针拖拽，见 beginDrag）；垃圾桶整组删除。
-                    单会话合并行时整块不渲染 —— 名字和操作都已在那条会话行上。 */}
                 {!mergeSingle && (
                 <div
+                  onClick={() => toggleGroup(projKey, isOpen)}
                   onPointerDown={(e) => beginDrag(e, "group", projKey)}
                   className={
-                    // 🔴 层级原来是**反的**（2026-08-20 客户：「区分度不够，一排在一起，不好点」）：
-                    //    项目组头 11px / text-ink-3（灰），底下的会话行却是 12px / text-ink-2（更深）——
-                    //    **父级比子级还轻**，于是整栏读起来是一排平的，眼睛找不到分组的边。
-                    //    改成：组头更大更深更粗（12.5px / ink-1 / semibold）+ 上方留白拉开组间距。
-                    //    会话行不动（它已经够醒目了）—— 修的是「父级太轻」，不是「子级太重」。
-                    "group flex items-center gap-1.5 mx-2 px-2 py-1.5 rounded-lg text-[12px] font-semibold text-ink-1 select-none cursor-grab active:cursor-grabbing border " +
-                    (overGroup === projKey ? "border-accent bg-accent/[0.08]" : "border-transparent bg-bg-0/55 hover:bg-bg-0")
+                    "group flex items-center gap-1.5 mx-2 px-2 py-1 rounded-md text-[11.5px] font-medium text-ink-3 hover:text-ink-0 select-none cursor-pointer border transition-colors " +
+                    (overGroup === projKey ? "border-accent bg-accent/[0.08]" : "border-transparent hover:bg-bg-3/70")
                   }
                 >
                   <GripVertical
-                    size={11}
-                    className="shrink-0 -ml-1 text-ink-5 opacity-0 group-hover:opacity-100 transition-opacity"
+                    size={10}
+                    className="shrink-0 -ml-1 text-ink-5 opacity-0 group-hover:opacity-100 transition-opacity cursor-grab"
                   />
-                  <span className="flex-1 min-w-0 truncate font-medium" title={projDisplayDir}>
+                  {isOpen ? (
+                    <ChevronDown size={12} className="shrink-0 text-ink-4" />
+                  ) : (
+                    <ChevronRight size={12} className="shrink-0 text-ink-4" />
+                  )}
+                  <Folder size={12} className="shrink-0 text-ink-4" />
+                  <span className="flex-1 min-w-0 truncate" title={projDisplayDir}>
                     {projName}
                   </span>
-                  {query.trim() && (projectTotalCounts.get(projKey) ?? tasks.length) > tasks.length && (
-                    <span className="shrink-0 text-[10px] text-ink-3 tabular-nums">
+                  {query.trim() && (projectTotalCounts.get(projKey) ?? tasks.length) > tasks.length ? (
+                    <span className="shrink-0 text-[10px] text-ink-4 tabular-nums">
                       {tasks.length}/{projectTotalCounts.get(projKey)}
                     </span>
-                  )}
-                  {/* 文件夹级活动指示。**常显**（不跟着 group-hover 走）—— 它是要在余光里被看到的，
-                      藏在 hover 后面就等于没有。放在名字和那排操作按钮之间，按钮出现时不挤它。 */}
+                  ) : !isOpen ? (
+                    <span className="shrink-0 text-[10px] text-ink-4 tabular-nums px-1">
+                      {tasks.length}
+                    </span>
+                  ) : null}
                   {liveInGroup > 0 ? (
                     <span
-                      className="inline-flex items-center gap-1 shrink-0 text-[10px] text-success-400 tabular-nums"
+                      className="inline-flex items-center gap-1 shrink-0 text-[10px] text-success-500 tabular-nums"
                       title={tr("这个项目下有 {n} 个会话正在干活", { n: liveInGroup })}
                     >
                       <span className="dot dot-live" />
@@ -811,7 +747,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
                     </span>
                   ) : errInGroup > 0 ? (
                     <span
-                      className="inline-flex items-center gap-1 shrink-0 text-[10px] text-danger-400/90 tabular-nums"
+                      className="inline-flex items-center gap-1 shrink-0 text-[10px] text-danger-500 tabular-nums"
                       title={tr("这个项目下有 {n} 个会话上一轮出错", { n: errInGroup })}
                     >
                       <span className="dot dot-error" />
@@ -826,34 +762,38 @@ export function SessionList({ view = "chat", onView, onToast }: {
                         tasks.map((t) => t.id),
                       );
                     }}
-                    className="inline-flex items-center justify-center w-5 h-5 rounded shrink-0 transition-all opacity-0 group-hover:opacity-100 text-ink-4 hover:text-ink-1 hover:bg-white/[0.08]"
+                    className="inline-flex items-center justify-center w-5 h-5 rounded shrink-0 transition-opacity opacity-0 group-hover:opacity-100 text-ink-4 hover:text-ink-1 hover:bg-bg-3"
                     title={
                       query.trim() && (projectTotalCounts.get(projKey) ?? tasks.length) > tasks.length
                         ? tr("归档此项目下当前匹配的 {n} 个会话（记录保留，可从底部归档区恢复）", { n: tasks.length })
                         : tr("归档整个项目下的会话（记录保留，可从底部归档区恢复）")
                     }
                   >
-                    <Trash2 size={12} />
+                    <Trash2 size={11} />
                   </button>
                   {projKey && (
                     <div className="relative">
                       <button
-                        onClick={() => setAddMenuFor(addMenuFor === projKey ? null : projKey)}
-                        className="inline-flex items-center justify-center w-5 h-5 rounded text-ink-4 hover:text-accent-400 hover:bg-white/[0.06]"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setAddMenuFor(addMenuFor === projKey ? null : projKey);
+                        }}
+                        className="inline-flex items-center justify-center w-5 h-5 rounded opacity-60 group-hover:opacity-100 text-ink-4 hover:text-accent hover:bg-bg-3 transition-all"
                         title={tr("在此项目新开一个 AI 会话")}
                       >
                         <Plus size={12} />
                       </button>
                       {addMenuFor === projKey && (
-                        <div className="absolute right-0 top-6 z-30 w-36 rounded-card border border-white/[0.10] bg-bg-2 shadow-card p-1">
+                        <div className="absolute right-0 top-6 z-30 w-36 rounded-lg border border-white/[0.10] bg-bg-2 shadow-pop p-1">
                           {ADD_TOOLS.map((a) => (
                             <button
                               key={a.tool}
-                              onClick={() => {
+                              onClick={(e) => {
+                                e.stopPropagation();
                                 addSession(projDisplayDir, a.tool, a.name, a.cmd);
                                 setAddMenuFor(null);
                               }}
-                              className="w-full text-left px-2 py-1.5 rounded text-[12px] text-ink-2 hover:bg-white/[0.05]"
+                              className="w-full text-left px-2 py-1.5 rounded-md text-[12px] text-ink-2 hover:bg-bg-3 hover:text-ink-0"
                             >
                               {a.name}
                             </button>
@@ -864,16 +804,14 @@ export function SessionList({ view = "chat", onView, onToast }: {
                   )}
                 </div>
                 )}
-                {/* 单会话项目并一行（2026-08-25，学 ChatGPT/Codex）：项目下只有一个会话、
-                    且显示名跟项目名相同时，不再渲染「文件夹头 + 同名子行」两行堆叠 ——
-                    直接把会话行当项目行用。功能一个不少：组头那排操作按钮（归档/+）
-                    挂在会话行的 hover 区；「+ 新开 AI 会话」的弹出菜单照常渲染。 */}
+
                 {(() => {
-                  if (tasks.length !== 1 || !projKey) return null;
+                  if (!mergeSingle) return null;
                   const only = tasks[0];
-                  if (sessionLabel(only, projName) !== projName) return null;
                   const on = state.activeId === only.id;
                   const live = isLive(only);
+                  const dot = activeStatusDot(only);
+                  const relTime = relativeTimeLabel(only.last_opened_at || only.created_at, now, tr);
                   return (
                     <div
                       data-drop-session={only.id}
@@ -881,12 +819,16 @@ export function SessionList({ view = "chat", onView, onToast }: {
                       onClick={() => openSession(only.id)}
                       onPointerDown={(e) => beginDrag(e, "session", only.id, projKey)}
                       className={
-                        "group flex items-center gap-1 mx-1.5 mt-2 pl-3 pr-1.5 py-1.5 rounded-card cursor-pointer select-none " +
-                        (on ? "bg-accent/[0.10]" : "hover:bg-white/[0.03]")
+                        "group flex items-center gap-2 mx-2 my-0.5 px-2.5 py-1.5 rounded-lg cursor-pointer select-none transition-colors " +
+                        (on ? "bg-accent/[0.10] text-ink-0" : "text-ink-2 hover:bg-bg-3/70 hover:text-ink-0")
                       }
                       title={only.dir}
                     >
-                      <span className={"dot shrink-0 " + statusDot(only, chatted.has(only.id))} title={tr(statusTitle(only, chatted.has(only.id)))} />
+                      {dot ? (
+                        <span className={"dot shrink-0 " + dot} title={tr(activeStatusTitle(only))} />
+                      ) : (
+                        <Folder size={12} className={"shrink-0 " + (on ? "text-accent" : "text-ink-4")} />
+                      )}
                       {renaming && renaming.id === only.id ? (
                         <input
                           autoFocus
@@ -906,7 +848,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
                               setRenaming(null);
                             }
                           }}
-                          className="flex-1 min-w-0 h-5 px-1 rounded bg-black/20 border border-accent/50 text-[12.5px] font-semibold text-ink-0 outline-none"
+                          className="flex-1 min-w-0 h-5 px-1 rounded bg-bg-2 border border-accent/50 text-[12.5px] font-medium text-ink-0 outline-none"
                         />
                       ) : (
                         <span
@@ -915,41 +857,43 @@ export function SessionList({ view = "chat", onView, onToast }: {
                             setRenaming({ id: only.id, text: only.name || dirBasename(only.dir) });
                           }}
                           title={tr("双击可重命名")}
-                          className="flex-1 min-w-0 truncate text-[12.5px] font-semibold text-ink-1"
+                          className={"flex-1 min-w-0 truncate text-[12.5px] " + (on ? "font-semibold text-ink-0" : "font-medium text-ink-1")}
                         >
                           {projName}
                         </span>
                       )}
-                      {live && (
-                        <span className="shrink-0 text-[10px] text-success-400/90 tabular-nums" title={tr("这一轮已经跑了多久")}>
+                      {live ? (
+                        <span className="shrink-0 text-[10px] text-success-500 tabular-nums" title={tr("这一轮已经跑了多久")}>
                           {elapsedLabel(now - (startedAt.current[only.id] ?? now))}
                         </span>
-                      )}
-                      {/* 组头的整组归档按钮：单会话时归这一个就是归全部，语义相同。
-                          + 菜单原样挂上（+ 弹出菜单依赖 projDisplayDir）。 */}
+                      ) : relTime ? (
+                        <span className="shrink-0 text-[10px] text-ink-4 tabular-nums group-hover:hidden">
+                          {relTime}
+                        </span>
+                      ) : null}
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
                           onDelGroupClick(projKey, [only.id]);
                         }}
-                        className="inline-flex items-center justify-center w-5 h-5 rounded shrink-0 transition-all opacity-0 group-hover:opacity-100 text-ink-4 hover:text-ink-1 hover:bg-white/[0.08]"
+                        className="hidden group-hover:inline-flex items-center justify-center w-5 h-5 rounded shrink-0 text-ink-4 hover:text-ink-1 hover:bg-bg-3"
                         title={tr("归档这个会话（聊天记录保留，可从底部归档区恢复）")}
                       >
-                        <Trash2 size={12} />
+                        <Trash2 size={11} />
                       </button>
-                      <div className="relative">
+                      <div className="relative hidden group-hover:block">
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
                             setAddMenuFor(addMenuFor === projKey ? null : projKey);
                           }}
-                          className="inline-flex items-center justify-center w-5 h-5 rounded text-ink-4 hover:text-accent-400 hover:bg-white/[0.06]"
+                          className="inline-flex items-center justify-center w-5 h-5 rounded text-ink-4 hover:text-accent hover:bg-bg-3"
                           title={tr("在此项目新开一个 AI 会话")}
                         >
                           <Plus size={12} />
                         </button>
                         {addMenuFor === projKey && (
-                          <div className="absolute right-0 top-6 z-30 w-36 rounded-card border border-white/[0.10] bg-bg-2 shadow-card p-1">
+                          <div className="absolute right-0 top-6 z-30 w-36 rounded-lg border border-white/[0.10] bg-bg-2 shadow-pop p-1">
                             {ADD_TOOLS.map((a) => (
                               <button
                                 key={a.tool}
@@ -958,7 +902,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
                                   addSession(projDisplayDir, a.tool, a.name, a.cmd);
                                   setAddMenuFor(null);
                                 }}
-                                className="w-full text-left px-2 py-1.5 rounded text-[12px] text-ink-2 hover:bg-white/[0.05]"
+                                className="w-full text-left px-2 py-1.5 rounded-md text-[12px] text-ink-2 hover:bg-bg-3 hover:text-ink-0"
                               >
                                 {a.name}
                               </button>
@@ -970,11 +914,12 @@ export function SessionList({ view = "chat", onView, onToast }: {
                   );
                 })()}
 
-                {/* 该项目的会话。单会话合并行时跳过 —— 它已经以项目行的样子渲染在上面 */}
-                {tasks.map((t) => {
-                  if (mergeSingle) return null;
+                {/* 该项目的子会话：折叠时收起 */}
+                {!mergeSingle && isOpen && tasks.map((t) => {
                   const on = state.activeId === t.id;
                   const live = isLive(t);
+                  const dot = activeStatusDot(t);
+                  const relTime = relativeTimeLabel(t.last_opened_at || t.created_at, now, tr);
                   return (
                     <div
                       key={t.id}
@@ -983,24 +928,19 @@ export function SessionList({ view = "chat", onView, onToast }: {
                       onClick={() => openSession(t.id)}
                       onPointerDown={(e) => beginDrag(e, "session", t.id, projKey)}
                       className={
-                        "group flex items-center gap-2 mx-1.5 mb-0.5 pl-3 pr-1.5 py-1.5 rounded-card cursor-pointer select-none border-l-2 border-t-2 " +
+                        "group flex items-center gap-2 mx-2 mb-0.5 pl-6 pr-2 py-1.5 rounded-lg cursor-pointer select-none border-t-2 transition-colors " +
                         (overSession === t.id ? "border-t-accent " : "border-t-transparent ") +
-                        (on ? "bg-accent/[0.10] border-l-accent" : "border-l-transparent hover:bg-white/[0.03]")
+                        (on ? "bg-accent/[0.10] text-ink-0" : "text-ink-2 hover:bg-bg-3/70 hover:text-ink-0")
                       }
                       title={t.dir}
                     >
-                      <span
-                        className={"dot shrink-0 " + statusDot(t, chatted.has(t.id))}
-                        title={tr(statusTitle(t, chatted.has(t.id)))}
-                      />
-                      {/* 🔴 必须先判 `renaming` 非空，不能只写 `renaming?.id === t.id`：
-                          没在改名时 `renaming?.id` 是 undefined，万一某个任务的 `id` 也是
-                          undefined，这句就成了 `undefined === undefined` = true，
-                          接着读 `renaming.text` 直接 TypeError —— 整个 App 掉进错误边界，
-                          左栏是首屏就渲染的，等于白屏。真实数据里 id 总在，所以这是颗
-                          不响的雷；但「不响」靠的是别处的数据规矩，不是这里的判断本身。 */}
+                      {dot && (
+                        <span
+                          className={"dot shrink-0 " + dot}
+                          title={tr(activeStatusTitle(t))}
+                        />
+                      )}
                       {renaming && renaming.id === t.id ? (
-                        // 重命名输入框：拦掉 click/pointerdown，否则会触发选中会话和拖拽
                         <input
                           autoFocus
                           value={renaming.text}
@@ -1016,10 +956,10 @@ export function SessionList({ view = "chat", onView, onToast }: {
                               void renameTask(t.id, renaming.text);
                               setRenaming(null);
                             } else if (e.key === "Escape") {
-                              setRenaming(null); // 原名不动
+                              setRenaming(null);
                             }
                           }}
-                          className="flex-1 min-w-0 h-5 px-1 rounded bg-black/20 border border-accent/50 text-[12.5px] text-ink-0 outline-none"
+                          className="flex-1 min-w-0 h-5 px-1 rounded bg-bg-2 border border-accent/50 text-[12.5px] text-ink-0 outline-none"
                         />
                       ) : (
                         <span
@@ -1028,27 +968,29 @@ export function SessionList({ view = "chat", onView, onToast }: {
                             setRenaming({ id: t.id, text: t.name || dirBasename(t.dir) });
                           }}
                           title={tr("双击可重命名")}
-                          className={"flex-1 min-w-0 truncate text-[12.5px] " + (on ? "text-ink-0" : "text-ink-1")}
+                          className={"flex-1 min-w-0 truncate text-[12.5px] " + (on ? "font-medium text-ink-0" : "text-ink-1")}
                         >
                           {sessionLabel(t, projName)}
                         </span>
                       )}
-                      {/* 跑了多久。**只在跑的时候占位**，闲下来就消失 —— 常驻一个 00s 会让
-                          静止的列表看起来也在动，那正是我们要避免的噪声。 */}
-                      {live && (
+                      {live ? (
                         <span
-                          className="shrink-0 text-[10px] text-success-400/90 tabular-nums"
+                          className="shrink-0 text-[10px] text-success-500 tabular-nums"
                           title={tr("这一轮已经跑了多久")}
                         >
                           {elapsedLabel(now - (startedAt.current[t.id] ?? now))}
                         </span>
-                      )}
+                      ) : relTime ? (
+                        <span className="shrink-0 text-[10px] text-ink-4 tabular-nums group-hover:hidden">
+                          {relTime}
+                        </span>
+                      ) : null}
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
                           onDelClick(t.id);
                         }}
-                        className="inline-flex items-center justify-center w-5 h-5 rounded shrink-0 transition-all opacity-0 group-hover:opacity-100 text-ink-4 hover:text-ink-1 hover:bg-white/[0.08]"
+                        className="hidden group-hover:inline-flex items-center justify-center w-5 h-5 rounded shrink-0 text-ink-4 hover:text-ink-1 hover:bg-bg-3"
                         title={tr("归档这个会话（聊天记录保留，可从底部归档区恢复）")}
                       >
                         <X size={12} />
@@ -1122,17 +1064,6 @@ export function SessionList({ view = "chat", onView, onToast }: {
           )}
         </div>
       )}
-
-      {/* 底部：品牌 + 版本号 */}
-      <div className="px-3 py-2 border-t border-white/[0.06] shrink-0 flex items-center justify-between">
-        <div className="flex items-center gap-2 text-[11px] text-ink-5">
-          <Zap size={12} />
-          {tr("U-Workspace")}
-        </div>
-        <span className="text-[10px] font-mono text-ink-5 px-1.5 py-0.5 rounded bg-white/[0.04]" title={tr("U-Workspace 版本")}>
-          v{__APP_VERSION__}
-        </span>
-      </div>
 
       {/* 右边缘拖拽条：拖动调宽，双击收起。骑在右边框上（往右探出一半便于抓取） */}
       <div

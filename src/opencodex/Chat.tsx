@@ -16,7 +16,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent 
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Bot, Check, ChevronRight, Copy, FileText, Film, FolderOpen, Image as ImageIcon, Loader2, Maximize2, MessageSquare, PanelLeftClose, PanelLeftOpen, Paperclip, RotateCcw, ShieldCheck, Sparkles, Terminal, X, ZoomIn, ZoomOut } from "lucide-react";
+import { Bot, Check, ChevronRight, Copy, FileText, Film, FolderOpen, Image as ImageIcon, Loader2, Maximize2, MessageSquare, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Paperclip, RotateCcw, ShieldCheck, Sparkles, Terminal, X, ZoomIn, ZoomOut } from "lucide-react";
 import { cn } from "../lib/cn";
 import { trimHistoryForPayload } from "./historyTrim";
 import { useViewport } from "../lib/useViewport";
@@ -1082,6 +1082,8 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
    * 走 `ChatPanel.onSeedSent`，不在这里提前签。
    */
   const [seed, setSeed] = useState<Handoff | null>(null);
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  const [autoFallbackLight, setAutoFallbackLight] = useState(false);
   const handoffDone = useRef(false);
   useEffect(() => {
     if (handoffDone.current) return;
@@ -1089,8 +1091,33 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     if (!h) return;
     handoffDone.current = true;
     setEngine(h.engine);
+    // 维护/装机修复交接进入内置轻助手时，默认启用「每步确认」，确保写操作和命令逐项把关。
+    if (h.engine === "uking" && /(repair|doctor|handoff)/i.test(h.passportId ?? "")) {
+      setMode("ask");
+    }
     setSeed(h);
   }, [sessionId]);
+
+  // 键盘字号缩放快捷键（Cmd/Ctrl + +/-/0），释放顶栏视觉空间
+  useEffect(() => {
+    if (!isActive || cliMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      if (e.key === "=" || e.key === "+") {
+        e.preventDefault();
+        bumpFont(1);
+      } else if (e.key === "-") {
+        e.preventDefault();
+        bumpFont(-1);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        setChatFont(14);
+        try { localStorage.setItem("uking.chat.font", "14"); } catch { /* ignore */ }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isActive, cliMode, bumpFont]);
 
   // uking 大脑：本组件自己发。Key 是异步取的，没到手就发会撞「还没拿到 Key」——
   // 等它到位再发，而不是丢一句 toast 让用户自己重来（那又回到「交接得靠人补一刀」）。
@@ -1150,61 +1177,51 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
           display: rightOpen && chatCollapsed ? "none" : "flex",
         }}
       >
-        <div className={cn("flex flex-col h-full min-h-0 px-3 sm:px-5 pt-2.5 pb-2", !rightOpen && "max-w-[880px] mx-auto w-full")}>
-          <header className={cn("flex items-center gap-2 border-b border-white/[0.06] flex-wrap", short ? "pb-2" : "pb-3 mb-1")}>
-            <span className="inline-flex items-center justify-center w-7 h-7 rounded-lg bg-accent/[0.12] text-accent shrink-0">
-              {engine === "uking" ? <Sparkles size={14} /> : <Bot size={15} />}
+        <div className="flex flex-col h-full min-h-0 w-full">
+          {/* 顶栏与左侧导航/会话栏等高（h-12），贯穿统一发丝线 */}
+          <header className="h-12 shrink-0 flex items-center gap-2 px-4 border-b border-white/[0.06] bg-bg-2">
+            <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-accent/[0.10] text-accent shrink-0">
+              {engine === "uking" ? <Sparkles size={13} /> : <Bot size={14} />}
             </span>
             <div className="min-w-0 flex items-center gap-2">
-              <span className="text-[13.5px] font-semibold text-ink-0 truncate max-w-[180px]" title={taskName || "U-Chat"}>
+              <span className="text-[13px] font-semibold text-ink-0 truncate max-w-[180px]" title={taskName || "U-Chat"}>
                 {taskName || "U-Chat"}
               </span>
               {workspace && (
                 <button
                   onClick={pickWorkspace}
                   title={wsLocked ? t("工作文件夹：{dir}（会话已开始，已锁定）", { dir: workspace }) : t("点击切换工作文件夹：{dir}", { dir: workspace })}
-                  className="hidden md:inline-flex items-center gap-1 h-6 px-2 rounded-md bg-bg-1 border border-white/[0.08] text-[11px] text-ink-3 hover:text-ink-1 hover:border-accent/40 max-w-[200px] transition-colors"
+                  className="hidden md:inline-flex items-center gap-1 h-6 px-2 rounded-md bg-bg-1 border border-white/[0.08] text-[11px] text-ink-3 hover:text-ink-0 hover:border-accent/40 max-w-[180px] transition-colors"
                 >
                   <FolderOpen size={11} className="shrink-0 text-ink-4" />
                   <span className="truncate">{workspace.split(/[\\/]/).filter(Boolean).pop() || workspace}</span>
                 </button>
               )}
               {engine === "uking" && (
-                <span className="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-accent/[0.10] border border-accent/25 text-[11px] font-medium text-accent">
-                  {t("轻助手")}
-                  <button
-                    onClick={() => setEngine("claude")}
-                    className="underline hover:opacity-80 text-[10.5px]"
-                    title={t("切回 Claude Code 模式")}
-                  >
-                    {t("切回 Claude")}
-                  </button>
+                <span className="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-accent/[0.08] border border-accent/20 text-[11px] font-medium text-accent">
+                  {t("内置轻助手")}
+                  {autoFallbackLight && onInstallClaude ? (
+                    <button
+                      onClick={onInstallClaude}
+                      className="underline hover:opacity-80 text-[10.5px]"
+                      title={t("安装 Claude Code 后可自动切换更强编程引擎")}
+                    >
+                      {t("安装 Claude")}
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => { setAutoFallbackLight(false); setEngine("claude"); }}
+                      className="underline hover:opacity-80 text-[10.5px]"
+                      title={t("切回 Claude Code 模式")}
+                    >
+                      {t("切回 Claude")}
+                    </button>
+                  )}
                 </span>
               )}
             </div>
-            {!cliMode && (
-            <div className="inline-flex items-center rounded-lg bg-bg-1 border border-white/[0.08] h-7">
-              <button
-                onClick={() => bumpFont(-1)}
-                disabled={chatFont <= 12}
-                title={t("字小一点")}
-                className="w-6 h-7 grid place-items-center text-ink-3 hover:text-ink-0 disabled:opacity-40"
-              >
-                <ZoomOut size={12} />
-              </button>
-              <span className="text-[10.5px] text-ink-4 w-6 text-center tabular-nums">{chatFont}</span>
-              <button
-                onClick={() => bumpFont(1)}
-                disabled={chatFont >= 22}
-                title={t("字大一点")}
-                className="w-6 h-7 grid place-items-center text-ink-3 hover:text-ink-0 disabled:opacity-40"
-              >
-                <ZoomIn size={12} />
-              </button>
-            </div>
-            )}
             <div className="ml-auto flex items-center gap-1.5">
-              <div className="inline-flex items-center rounded-lg border border-white/[0.08] bg-bg-3/70 p-0.5 mr-1">
+              <div className="inline-flex items-center rounded-lg border border-white/[0.08] bg-bg-3/70 p-0.5">
                 <button
                   onClick={showChatMode}
                   title={t("U-Chat（对话）")}
@@ -1221,15 +1238,6 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                   <Terminal size={12} /> {t("终端")}
                 </button>
               </div>
-              {/* 🔴 「文件」开关**不在这条**（2026-08-18 移走）。这里是**对话列**的顶栏，
-                  而收起对话列看终端全屏时这条整个消失 —— 开关跟着一起没了，文件栏却还开着，
-                  于是「打开了没地方关」（客户实拍）。当时那颗按钮旁边还留着面板头的「文件」tab，
-                  点它是把整个面板切走、终端消失，跟关旁栏完全是两回事。
-                  **开关要跟着它控制的东西走**：终端在面板里，开关就该在面板头（见下方 panelRef 那段）。 */}
-              {/* 辅助面板：预览 / 文件 / 浏览器。终端已提到上面的主切换里，这里不再重复一个入口。
-                  🔴 终端态下**连「文件」也不显示**：那时面板头那颗「文件」已经是文件入口（在终端旁开一栏），
-                  两颗同名按钮挨在一起、点了行为还不一样（一个开旁栏、一个把整个面板切走），
-                  比没有更糟。同一时刻只该有一个「文件」。 */}
               {RIGHT_META.filter((m) => m.kind !== "terminal" && !(cliMode && m.kind === "files")).map(({ kind, label, title, icon: Icon, lab }) => (
                 <button key={kind} onClick={() => togglePanel(kind)} title={lab ? t("{label}（测试中：依赖 agent-browser，国内网络下常起不来）", { label: t(title) }) : t(title)}
                   className={cn("inline-flex items-center gap-1 h-7 px-2 rounded-lg border text-[11px]",
@@ -1238,8 +1246,75 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                   {lab && <span className="hidden lg:inline text-[9px] leading-none px-1 py-0.5 rounded bg-amber-400/15 text-amber-400/90">{t("测试中")}</span>}
                 </button>
               ))}
-              {/* 模型选择器也已挪进输入框卡片的底部工具条（对齐 Codex / WorkBuddy） */}
-              {/* 收起对话列：右侧面板打开时才有意义 —— 一键把中间对话藏起，终端/预览全屏 */}
+              {!cliMode && (
+                <div className="relative">
+                  <button
+                    onClick={() => setHeaderMenuOpen((v) => !v)}
+                    title={t("更多选项（字号 / 切换引擎）")}
+                    className={cn(
+                      "inline-flex items-center justify-center h-7 w-7 rounded-lg border transition-colors",
+                      headerMenuOpen
+                        ? "bg-bg-3 border-accent/40 text-ink-0"
+                        : "border-transparent text-ink-3 hover:bg-bg-3/70 hover:text-ink-0",
+                    )}
+                  >
+                    <MoreHorizontal size={14} />
+                  </button>
+                  {headerMenuOpen && (
+                    <>
+                      <div className="fixed inset-0 z-20" onClick={() => setHeaderMenuOpen(false)} />
+                      <div className="absolute right-0 top-8 z-30 w-52 rounded-xl border border-white/[0.10] bg-bg-2 shadow-pop p-1.5 space-y-1">
+                        <div className="flex items-center justify-between px-2 py-1 text-[11.5px] text-ink-2">
+                          <span>{t("正文字号")}</span>
+                          <div className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-bg-1">
+                            <button
+                              onClick={() => bumpFont(-1)}
+                              disabled={chatFont <= 12}
+                              title={t("字小一点")}
+                              className="w-6 h-6 grid place-items-center text-ink-3 hover:text-ink-0 disabled:opacity-40"
+                            >
+                              <ZoomOut size={11} />
+                            </button>
+                            <span className="text-[11px] text-ink-2 w-6 text-center tabular-nums">{chatFont}</span>
+                            <button
+                              onClick={() => bumpFont(1)}
+                              disabled={chatFont >= 22}
+                              title={t("字大一点")}
+                              className="w-6 h-6 grid place-items-center text-ink-3 hover:text-ink-0 disabled:opacity-40"
+                            >
+                              <ZoomIn size={11} />
+                            </button>
+                          </div>
+                        </div>
+                        <div className="border-t border-white/[0.06] my-1" />
+                        <button
+                          onClick={() => {
+                            setHeaderMenuOpen(false);
+                            setAutoFallbackLight(false);
+                            setEngine(engine === "uking" ? "claude" : "uking");
+                          }}
+                          className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left text-[12px] text-ink-2 hover:bg-bg-3 hover:text-ink-0 transition-colors"
+                        >
+                          {engine === "uking" ? <Bot size={13} className="text-accent" /> : <Sparkles size={13} className="text-accent" />}
+                          <span className="truncate">{engine === "uking" ? t("切到 Claude Code") : t("切到内置轻助手")}</span>
+                        </button>
+                        {!wsLocked && (
+                          <button
+                            onClick={() => {
+                              setHeaderMenuOpen(false);
+                              void pickWorkspace();
+                            }}
+                            className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left text-[12px] text-ink-2 hover:bg-bg-3 hover:text-ink-0 transition-colors"
+                          >
+                            <FolderOpen size={13} className="text-ink-4" />
+                            <span className="truncate">{t("切换工作文件夹")}</span>
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
               {rightOpen && (
                 <button onClick={() => setChatCollapsed(true)} title={t("收起对话列，终端/预览全屏")}
                   className="inline-flex items-center justify-center h-7 w-7 rounded-lg bg-bg-1 border border-white/[0.08] text-ink-2 hover:border-accent/40 hover:text-ink-0">
@@ -1248,6 +1323,8 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
               )}
             </div>
           </header>
+
+          <div className={cn("flex-1 min-h-0 flex flex-col px-3 sm:px-6 pt-2 pb-2", !rightOpen && "max-w-[860px] mx-auto w-full")}>
 
           {engine !== "uking" ? (
             /* 最强工具当大脑：claude 走结构化卡片(agent/claude.rs)，codex/hermes 走真身 TUI 终端。都需工作文件夹 */
@@ -1267,7 +1344,8 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                 isClosing={() => isSessionClosing(sessionId)}
                 seedPrompt={seed && seed.engine === engine ? seed.prompt : null}
                 onSeedSent={() => { if (seed) { deliver(sessionId, seed.passportId); setSeed(null); } }}
-                onSwitchToLight={() => setEngine("uking")}
+                onSwitchToLight={() => { setAutoFallbackLight(false); setEngine("uking"); }}
+                onAutoFallbackToLight={() => { setAutoFallbackLight(true); setEngine("uking"); }}
                 onGoManage={() => (engine === "claude" && onInstallClaude ? onInstallClaude() : onToast?.(t("请先在「① 装 AI」装好该工具并在「② 虾盘云」一键配好驱动")))} />
             ) : (
               /* claude-cli / hermes：不代驱动，直接在中间开 U-CLI 跑它本人的 TUI（需先一键配好）。
@@ -1458,19 +1536,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
             </div>
           </div>
 
-          <div className="pt-2 mt-1 border-t border-white/[0.06]">
-            {/* 「看命令」的诚实对照面：轻助手没有 CLI 可摆。宁可说清楚，也不给它编一条假命令
-                —— 客户照着敲一条我们造的命令跑不通，比不给更伤信任。顺带把「换 Claude Code 就能看到」讲了。 */}
-            {/* 🔴 这里原来切的是 `claude`（我们代驱动的卡片壳）——可这句话许诺的是
-                「对话框底下就是终端」，而卡片壳恰恰**没有**终端。点完发现不是那回事，
-                这条提示就从「帮你」变成了「骗你」。现在切到 claude-cli，说什么就给什么。 */}
-            {items.length > 0 && (
-              <button onClick={() => setEngine("claude-cli")} title={t("切到 Claude Code 终端（原味 TUI）")}
-                className="flex items-start gap-1.5 mb-2 text-left text-[10px] text-ink-5 leading-relaxed hover:text-ink-3">
-                <Terminal size={10} className="shrink-0 mt-[2px]" />
-                <span>{t("轻助手是直连模型 API 跑的，这一轮没有命令行等价物。想要「对话框底下就是终端」——点这里切到 Claude Code 终端。")}</span>
-              </button>
-            )}
+          <div className="pt-2 mt-1">
             {/* 提示词队列：忙时排队，本轮完自动发下一条 */}
             {queue.length > 0 && (
               <div className="flex items-center gap-1.5 mb-2 flex-wrap">
@@ -1543,10 +1609,16 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                 </>
               }
               right={
-                <button onClick={() => setItems([])} disabled={items.length === 0} title={t("清空对话（这个会话从头开始）")}
-                  className="inline-flex items-center justify-center w-7 h-7 rounded-lg text-ink-4 hover:text-ink-1 hover:bg-white/[0.06] disabled:opacity-30">
-                  <RotateCcw size={14} />
-                </button>
+                items.length > 0 ? (
+                  <button
+                    onClick={() => setItems([])}
+                    title={t("清空对话（这个会话从头开始）")}
+                    className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] text-ink-4 hover:text-ink-1 hover:bg-bg-3/80 transition-colors"
+                  >
+                    <RotateCcw size={12} />
+                    <span>{t("清空")}</span>
+                  </button>
+                ) : null
               }
               hint={priceyModelHint(model) ? (
                 <div className="mt-1.5 rounded-lg border border-danger-500/40 bg-danger-500/[0.10] px-2.5 py-1.5 text-[11px] leading-snug font-medium text-danger-700 dark:text-danger-400">{t(priceyModelHint(model)!)}</div>
@@ -1573,6 +1645,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                               拆成两个下拉是把我们的实现细节漏给了用户
               现在：换文件夹 / 换专家进 `+`，大脑和模型合成**一个**选择器留在框内。
               照 MiniMax Code 的形状：框内只剩「+ · 脑子 · 发送」，**框外零控件**。 */}
+          </div>
         </div>
       </div>
 

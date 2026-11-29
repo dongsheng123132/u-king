@@ -584,4 +584,15 @@ export const workbench: Record<string, string> = {
   "有 {n} 个会话正在回复中，已保留未归档": "{n} session(s) are still replying and were kept active",
   "归档此项目下当前匹配的 {n} 个会话（记录保留，可从底部归档区恢复）":
     "Archive the {n} matching session(s) in this project (history is kept and can be restored from Archived below)",
+  "内置轻助手": "Built-in assistant",
+  "安装 Claude Code 后可自动切换更强编程引擎": "Install Claude Code to switch to the full coding engine",
+  "安装 Claude": "Install Claude",
+  "更多选项（字号 / 切换引擎）": "More options (font size / switch engine)",
+  "正文字号": "Text size",
+  "切到 Claude Code": "Switch to Claude Code",
+  "切到内置轻助手": "Switch to built-in assistant",
+  "切换工作文件夹": "Switch workspace folder",
+  "刚刚": "Just now",
+  "终端等价命令（交互式）": "Interactive terminal command",
+  "查看完整底层调用参数": "View full raw command arguments",
 };

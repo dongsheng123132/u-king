@@ -364,6 +364,7 @@ export function ChatPanel({
   seedPrompt,
   onSeedSent,
   onSwitchToLight,
+  onAutoFallbackToLight,
   onBusyChange,
   isClosing,
 }: {
@@ -373,6 +374,8 @@ export function ChatPanel({
   onGoManage?: () => void;
   /** 没装 Claude Code 时允许小白一键切到内置轻助手，充完值马上就能聊 */
   onSwitchToLight?: () => void;
+  /** 空会话且未安装 Claude Code 时，自动平滑切到内置轻助手，避免先弹黄条拦人 */
+  onAutoFallbackToLight?: () => void;
   /** 通知宿主当前面板是否处于流式回复或识图忙碌态，避免被 LRU 淘汰或在回复中被归档截断 */
   onBusyChange?: (busy: boolean) => void;
   /** 宿主会话是否已进入归档关闭栅栏（返回 true 时拦下新发送） */
@@ -590,7 +593,8 @@ export function ChatPanel({
   // 流式：当前正在累积的 assistant 文本下标
   const streamingIdx = useRef<number | null>(null);
 
-  // 前置体检：claude 装没装 + 驱动配没配（决定是否拦在发送前给引导）
+  // 前置体检：claude 装没装 + 驱动配没配（决定是否拦在发送前给引导；空会话没装 Claude 时自动无缝回落内置轻助手）
+  const autoFallbackDone = useRef(false);
   const checkReady = useCallback(async () => {
     const [detect, driver] = await Promise.all([
       invoke<any>("detect_stack").catch(() => null),
@@ -599,12 +603,25 @@ export function ChatPanel({
     // `active.<tool>` 是后端 `runtime.driver.inspect` 给的「这台机器上它现在挂在谁身上」。
     // "official" = 客户自己的官方登录 / 自己的 Key（我们不注入），其余（xiapan 等）才是我们配的。
     const activeFor = agent === "codex" ? driver?.active?.codex : driver?.active?.claude;
+    const claudeFound = agent === "codex" ? !!detect?.codex?.found : !!detect?.claude?.found;
     setReady({
-      claudeFound: agent === "codex" ? !!detect?.codex?.found : !!detect?.claude?.found,
+      claudeFound,
       hasDriver: agent === "codex" ? !!driver?.codex_provider : !!(driver?.claude_base || driver?.codex_provider),
       ownAccount: activeFor === "official",
     });
-  }, [agent]);
+    if (
+      agent === "claude" &&
+      detect != null &&
+      !claudeFound &&
+      !autoFallbackDone.current &&
+      items.length === 0 &&
+      !busy &&
+      onAutoFallbackToLight
+    ) {
+      autoFallbackDone.current = true;
+      onAutoFallbackToLight();
+    }
+  }, [agent, busy, items.length, onAutoFallbackToLight]);
   useEffect(() => {
     if (active) void checkReady();
   }, [active, checkReady]);
@@ -1032,17 +1049,10 @@ export function ChatPanel({
         </div>
       )}
 
-      {/* 输入区 —— Codex 式：居中、底部大输入框 */}
-      <div className={cn("shrink-0", items.length === 0 && !busy ? "" : "border-t border-white/[0.06]", short ? "p-2" : "p-3")}>
-        {/* 🔴 输入框上方那句小 slogan **删了**：空态主区已经是「U-King / 更多 AI，你来指挥」
-            两行大字（照 WorkBuddy 那张），同一句话在一屏上说两遍不会更响，只会更挤。
-            slogan 该有一个完整、够大的位置 —— 那个位置在上面，不是这儿。 */}
-        {/* 本会话累计用量：只在真产生过用量之后才出现，一行、极轻。
-            客户原话「10 元很快就用完了」—— 他缺的不是省钱手段，是**看得见自己用到哪儿了**。
-            2026-09-15：改用真实 token 数取代写死价表折算的 ¥ —— 那个估算跟真实账单对不上。 */}
-        {/* 2026-09-06 Astra UI 规格 A1：12px / ink-3，保留原位置（右对齐、输入框正上方） */}
-        {spentTok > 0 && (
-          <div className="max-w-2xl mx-auto mb-1 text-right text-[12px] text-ink-3 font-mono">
+      {/* 输入区 —— 居中、贴底清爽输入框（消除多余分割线和单轮重复 Token 展示） */}
+      <div className={cn("shrink-0", short ? "px-2 pb-2 pt-1" : "px-3 pb-3 pt-1")}>
+        {spentTok > 0 && items.filter((it) => it.kind === "usage").length >= 2 && (
+          <div className="max-w-2xl mx-auto mb-1 text-right text-[11px] text-ink-4 font-mono tabular-nums">
             {t("本会话累计 {n} tokens", { n: fmtTok(spentTok) })}
           </div>
         )}
@@ -1139,13 +1149,16 @@ export function ChatPanel({
                *     教客户怎么用原版 → 最多一条引导文案，不做交互。**
                *
                * 所以这里只留下面那条一行字的引导，终端本身归宿主的面板管。 */}
-              <button
-                onClick={reset}
-                title={t("清空对话（开新会话）")}
-                className="inline-flex items-center justify-center w-7 h-7 rounded-lg text-ink-4 hover:text-ink-1 hover:bg-white/[0.06]"
-              >
-                <RotateCcw size={14} />
-              </button>
+              {items.length > 0 && !busy && (
+                <button
+                  onClick={reset}
+                  title={t("清空对话（开新会话）")}
+                  className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] text-ink-4 hover:text-ink-1 hover:bg-bg-3/80 transition-colors"
+                >
+                  <RotateCcw size={12} />
+                  <span>{t("清空")}</span>
+                </button>
+              )}
               </>
             }
             hint={
@@ -1246,62 +1259,64 @@ function CommandStrip({ cmd, onRunInTerminal }: { cmd: CmdInfo; onRunInTerminal?
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   return (
-    <div className="shrink-0 border-t border-white/[0.06] bg-bg-1/40">
-      <div className="max-w-2xl mx-auto px-3 py-1.5">
+    <div className="shrink-0 px-3 pt-1">
+      <div className="max-w-2xl mx-auto">
         <button
           onClick={() => setOpen((v) => !v)}
-          className="w-full flex items-center gap-1.5 text-left group"
+          className="inline-flex max-w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] text-ink-4 hover:bg-bg-3/70 hover:text-ink-2 transition-colors group"
           title={t("这一轮对话，底下真实跑的命令")}
         >
-          {open ? <ChevronDown size={12} className="text-ink-4 shrink-0" /> : <ChevronRight size={12} className="text-ink-4 shrink-0" />}
-          <TermIcon size={11} className="text-accent/70 shrink-0" />
-          <span className="text-[10.5px] text-ink-4 shrink-0">{t("底层命令")}</span>
+          {open ? <ChevronDown size={11} className="shrink-0" /> : <ChevronRight size={11} className="shrink-0" />}
+          <TermIcon size={11} className="text-ink-4 group-hover:text-accent shrink-0" />
+          <span className="shrink-0">{t("底层命令")}</span>
           {!open && (
-            <span className="flex-1 min-w-0 truncate font-mono text-[10.5px] text-ink-5 group-hover:text-ink-3">{cmd.teach}</span>
+            <span className="min-w-0 truncate font-mono text-[10.5px] text-ink-5 group-hover:text-ink-3 max-w-[320px]">{cmd.teach}</span>
           )}
         </button>
 
         {open && (
-          <div className="mt-1.5 mb-1 space-y-2.5">
-            {/* ① 真实执行的命令 —— 一字不差，含只为渲染卡片而加的参数和 exe 全路径 */}
+          <div className="mt-1.5 mb-1.5 rounded-xl border border-white/[0.08] bg-bg-1 p-3 space-y-2.5 shadow-sm">
+            {/* 优先给终端可直接敲的交互式命令 */}
             <div>
-              <div className="flex items-center gap-2 mb-1">
-                <span className="text-[10.5px] text-ink-4">{t("① 这一轮真实执行的（一字不差）")}</span>
-                <div className="flex-1" />
-                <CopyBtn text={cmd.display} label={t("复制")} />
-              </div>
-              <pre className="font-mono text-[10.5px] leading-relaxed text-ink-3 bg-bg-0/60 rounded-md px-2 py-1.5 whitespace-pre-wrap break-all max-h-24 overflow-y-auto select-text">
-                {cmd.display}
-              </pre>
-            </div>
-
-            {/* ② 终端里的等价写法 —— 可点即跑，这才是「培养终端习惯」真正起作用的地方 */}
-            <div>
-              <div className="flex items-center gap-2 mb-1">
-                <span className="text-[10.5px] text-ink-4">{t("② 你在终端里可以这么敲（交互式）")}</span>
+              <div className="flex items-center gap-2 mb-1.5">
+                <span className="text-[11px] font-medium text-ink-2">{t("终端等价命令（交互式）")}</span>
                 <div className="flex-1" />
                 <CopyBtn text={cmd.teach} label={t("复制")} />
                 {onRunInTerminal && (
                   <button
                     onClick={() => onRunInTerminal(cmd.teach)}
                     title={t("贴进右侧终端（不自动回车，你按回车才真跑）")}
-                    className="inline-flex items-center gap-1 h-6 px-2 rounded-md border border-accent/30 bg-accent/[0.12] text-[11px] text-accent hover:bg-accent/[0.2]"
+                    className="inline-flex items-center gap-1 h-6 px-2.5 rounded-md border border-accent/30 bg-accent/[0.10] text-[11px] font-medium text-accent hover:bg-accent/[0.18] transition-colors"
                   >
                     <Play size={10} /> {t("在终端跑")}
                   </button>
                 )}
               </div>
-              <pre className="font-mono text-[10.5px] leading-relaxed text-ink-1 bg-bg-0/60 rounded-md px-2 py-1.5 whitespace-pre-wrap break-all select-text">
+              <pre className="font-mono text-[11px] leading-relaxed text-ink-0 bg-bg-0/80 border border-white/[0.06] rounded-lg px-2.5 py-1.5 whitespace-pre-wrap break-all select-text">
                 {cmd.teach}
               </pre>
-              <div className="flex items-start gap-1.5 mt-1 text-[10px] text-ink-5 leading-relaxed">
-                <Info size={10} className="shrink-0 mt-[2px]" />
-                <span>
-                  {t("和①不等价：去掉了只为把输出画成卡片而加的参数，改成交互模式（会问你要不要批准）。")}
-                  {!cmd.prompt_inlined && t("这次的提示词太长/换行了，没并进命令 —— 敲完回车再把它粘进去。")}
-                </span>
-              </div>
+              {!cmd.prompt_inlined && (
+                <div className="flex items-start gap-1.5 mt-1.5 text-[10.5px] text-ink-4 leading-relaxed">
+                  <Info size={10} className="shrink-0 mt-[3px]" />
+                  <span>{t("这次的提示词太长/换行了，没并进命令 —— 敲完回车再把它粘进去。")}</span>
+                </div>
+              )}
             </div>
+
+            {/* 完整原始 argv 收进次级折叠，默认不干扰普通用户 */}
+            <details className="border-t border-white/[0.06] pt-2">
+              <summary className="cursor-pointer select-none text-[10.5px] text-ink-4 hover:text-ink-2">
+                {t("查看完整底层调用参数")}
+              </summary>
+              <div className="mt-1.5">
+                <div className="flex items-center justify-end mb-1">
+                  <CopyBtn text={cmd.display} label={t("复制")} />
+                </div>
+                <pre className="font-mono text-[10.5px] leading-relaxed text-ink-3 bg-bg-0/70 rounded-lg px-2.5 py-1.5 whitespace-pre-wrap break-all max-h-24 overflow-y-auto select-text">
+                  {cmd.display}
+                </pre>
+              </div>
+            </details>
           </div>
         )}
       </div>

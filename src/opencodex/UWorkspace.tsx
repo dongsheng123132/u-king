@@ -116,11 +116,11 @@ function Inner({ onToast, pendingChatPrompt, onConsumedChat, onInstallClaude, pa
   }, [state.loaded, pendingChatPrompt, onConsumedChat]);
 
   return (
-    <div className="flex h-full min-h-[420px] rounded-2xl border border-white/[0.08] shadow-card overflow-hidden bg-bg-2">
-      {/* 左：SessionList（项目分组 + 会话）。护照/工作树入口已随本轮精简摘掉。 */}
+    <div className="flex h-full min-h-[420px] overflow-hidden bg-bg-2">
+      {/* 左：SessionList（项目分组 + 会话）。 */}
       <SessionList onToast={onToast} />
       {/* 右：按需懒挂载 + LRU 保活（切会话不杀 PTY / 不丢对话，也不一次性挂载全部历史会话） */}
-      <div className="flex-1 min-w-0 min-h-0 relative bg-bg-1/30">
+      <div className="flex-1 min-w-0 min-h-0 relative bg-bg-2">
         {state.tasks.length === 0 ? (
           <div className="absolute inset-0 grid place-items-center text-center px-8">
             <div className="text-ink-3 text-[13px]">{tr("左侧「新建项目」选个文件夹，开始干活")}</div>

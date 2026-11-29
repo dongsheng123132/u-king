@@ -34,8 +34,8 @@ import {
   Wand2,
 } from "lucide-react";
 import { Wizard } from "./Wizard";
-import { MaintenanceAssistant } from "./MaintenanceAssistant";
-// 工作台（原样保留）：Chat（底座 Claude Code）+ 终端 + 会话列表；维护助手不再挂在这里。
+// 工作台：U-Chat（Claude Code / 内置轻助手自动兜底）+ 终端 + 会话列表。
+// 维护助手（MaintenanceAssistant）已合并进工作台（装机/故障交接统一新开内置轻助手会话），不再保留双套聊天框。
 import { UWorkspace } from "./opencodex/UWorkspace";
 import { Sidebar, type TabId } from "./components/Sidebar";
 import { SkillPackList } from "./components/SkillPackList";
@@ -183,15 +183,14 @@ export function App() {
   const [tab, setTab] = useState<TabId>("workbench");
   // 「AI 创作」深链要落到哪个子页（作图 / 视频 / 海报二维码）。
   const [createInitialSub, setCreateInitialSub] = useState<"draw" | "video" | "qrmerge">("draw");
-  // 维护助手的「第几次开」：每进一次都换 key → 组件重挂载 → 全新对话框（不留历史）。
-  const [maintenanceRun, setMaintenanceRun] = useState(0);
   // 旧 tab id 安全回退：外部 route_tab、书签、残留深链喂旧 id 时统一落到仍存在的页。
-  // 旧 chat/termwb 就是工作台的对话态/终端态；draw/video/qrmerge 是 AI 创作的子页。
+  // 旧 chat/termwb/maintenance 统一落工作台；localllm 落 AI 设置；draw/video/qrmerge 是 AI 创作的子页。
   useEffect(() => {
     const LEGACY_TAB_FALLBACK: Partial<Record<string, TabId>> = {
       chat: "workbench",
       termwb: "workbench",
-      maintenance: "maintenance",
+      maintenance: "workbench",
+      localllm: "manage",
       advanced: "toolhub",
       usbgenie: "toolhub",
       // 2026-10-22：软件库不再单开栏目（已并进「我的 AI」的「可安装」），旧深链落回首页。
@@ -228,17 +227,9 @@ export function App() {
    * 这些页所在的 main 不滚、不留 py-6，页面本体改 `h-full` 从父级拿确定高度。
    * （2026-10-19：创作三页已删；维护助手同样是自管高度的三段式，沿用这条通道。）
    */
-  const selfHeightTab = tab === "maintenance" || tab === "workbench" || tab === "create";
-  // 小程序浮层：首页图标条和小程序页都往这里塞，容器只有一个
-  // 「发一句话」handoff：页面里「让 AI 帮你…」→ 存这里 + 切到维护助手 → MaintenanceAssistant
-  // 只把提示词填进草稿框（用户自己按发送，不加载页面就发消息/付费）。
+  const selfHeightTab = tab === "workbench" || tab === "create";
+  // 「发一句话」handoff：页面里「让 AI 帮你…」→ 存这里 + 切到工作台 → UWorkspace 自动新开轻助手会话。
   const [pendingChatPrompt, setPendingChatPrompt] = useState<{ prompt: string; engine?: Engine; passportId?: string } | null>(null);
-  // 每次进入维护助手都换一次 key —— 用户口径：维护对话框「每次都是一个新的」，不串历史。
-  // 🔴 例外：带着 prompt 的交接（「让 AI 给优化建议」/装机失败）不能重挂载，否则组件消费一次
-  // prompt 之后 key 再变 → 第二个实例拿到空 prompt，用户看到的就是「提示词没进聊天框」。
-  useEffect(() => {
-    if (tab === "maintenance" && !pendingChatPrompt) setMaintenanceRun((n) => n + 1);
-  }, [tab, pendingChatPrompt]);
   // 访问过的 TUI 应用（懒挂载，挂载后常驻 display 切换保活，不卸载 → PTY 续跑）
   const [mountedTui, setMountedTui] = useState<Set<string>>(new Set());
   useEffect(() => {
@@ -1099,32 +1090,32 @@ export function App() {
           updateFailed={update?.failed_attempts ?? 0}
           updateFailReason={update?.fail_reason}
           onReinstall={doReinstall}
-          // 矮屏时自定义标题栏被撤（见上），「缩到托盘」搬到侧栏页脚 —— 传 null 表示这台
-          // 机器不矮、标题栏还在，侧栏就别重复放一个（同一动作两个入口，迟早漂移）。
-          onHideToTray={short ? hideToTray : undefined}
+          // 矮屏且非 macOS 时自定义标题栏被撤，「缩到托盘」搬到侧栏页脚；macOS 原生窗口按钮已够用，不摆孤立图标。
+          onHideToTray={short && env?.platform !== "macos" ? hideToTray : undefined}
           // 内嵌终端页入口平时隐藏，只在该页已经挂了会话（快照恢复）时才露出——见 Sidebar 注释。
           showTerminal={termMounted}
         />
         </PanelBoundary>
 
-        {/* 工作台（原样）：U-Chat 底座是 Claude Code，右侧可切终端；会话/PTY 切页保活。
+        {/* 工作台：U-Chat（Claude Code / 内置轻助手自动兜底）+ 终端；会话/PTY 切页保活。
+            全贴边铺满右侧工作区（参考 Linear / Cursor / Claude Desktop），去掉外层多余套框。
             这是**唯一**的 UWorkspace 挂载点（scripts/check-panel-boundary.mjs 会查）。 */}
         <main
-          className={cn("flex-1 min-w-0 min-h-0", short ? "p-1.5" : "p-3")}
+          className="flex-1 min-w-0 min-h-0"
           style={{ display: tab === "workbench" ? undefined : "none" }}
         >
           <PanelBoundary name="U-Workspace">
-            <div className="flex h-full min-h-0 flex-col gap-2">
+            <div className="flex h-full min-h-0 flex-col">
               {/* 2026-10-22 用户口径：余额 0 时在对话里直接给「一键充值」按钮，不只闪一句提示。
                   只在用内置钱包且没充值时出现；用自己的 Key 的用户不打扰。 */}
               {deviceKey && !deviceKey.charged && !usingOwnKey && (
-                <div className="flex shrink-0 flex-wrap items-center gap-2.5 rounded-xl border border-warning-500/40 bg-warning-500/[0.10] px-3.5 py-2.5 text-[12.5px] text-warning-700 dark:text-warning-400">
+                <div className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-warning-500/30 bg-warning-500/[0.08] px-4 py-2 text-[12px] text-warning-700 dark:text-warning-400">
                   <span className="min-w-0 flex-1 font-medium">
                     {tr("内置额度还是 0：充个值马上就能开始聊（¥20 起，¥1 = 50 万 tokens）。")}
                   </span>
                   <button
                     onClick={() => openRechargeAndWatch(deviceKey.recharge_url)}
-                    className="inline-flex h-8 shrink-0 items-center rounded-lg bg-accent px-3.5 text-[12px] font-semibold text-white hover:bg-accent-600 shadow-sm transition-colors"
+                    className="inline-flex h-7 shrink-0 items-center rounded-lg bg-accent px-3 text-[12px] font-semibold text-white hover:bg-accent-600 shadow-sm transition-colors"
                   >
                     {tr("一键充值")}
                   </button>
@@ -1140,22 +1131,6 @@ export function App() {
                 />
               </div>
             </div>
-          </PanelBoundary>
-        </main>
-
-        {/* 维护助手：只在维护场景出现（装机失败 / 体检异常 / 侧栏「更多」）。
-            每进一次 = 新开一个对话框（key 换掉 → 重挂载 → 全新会话，不串历史）。 */}
-        <main
-          className={cn("flex-1 min-w-0 min-h-0", short ? "p-1.5" : "p-3")}
-          style={{ display: tab === "maintenance" ? undefined : "none" }}
-        >
-          <PanelBoundary name="maintenance">
-            <MaintenanceAssistant
-              key={`maint-${maintenanceRun}`}
-              onToast={flash}
-                  pendingPrompt={pendingChatPrompt}
-              onConsumedPrompt={() => setPendingChatPrompt(null)}
-            />
           </PanelBoundary>
         </main>
 
@@ -1217,7 +1192,7 @@ export function App() {
         )}
 
         {/* 非 TUI 页面（manage/codex/myai/setup）：条件渲染，无 PTY 不需保活 */}
-        {tab !== "terminal" && tab !== "maintenance" && tab !== "workbench" && !isTuiAppId(tab) && (
+        {tab !== "terminal" && tab !== "workbench" && !isTuiAppId(tab) && (
         <main className={cn(
           "flex-1 min-w-0",
           selfHeightTab ? "min-h-0 flex flex-col" : "overflow-y-auto",
@@ -1290,7 +1265,7 @@ export function App() {
                 onGoPage={(tb) => setTab(tb as TabId)}
                 onDeviceKeyChange={setDeviceKey}
                 onRecharge={(url) => openRechargeAndWatch(url)}
-                onAskAI={(prompt) => { setPendingChatPrompt({ prompt, engine: "uking", passportId: "ai-settings-repair" }); setTab("maintenance"); }}
+                onAskAI={(prompt) => { setPendingChatPrompt({ prompt, engine: "uking", passportId: "ai-settings-repair" }); setTab("workbench"); }}
                 theme={theme}
                 onToggleTheme={() => setTheme((m) => (m === "dark" ? "light" : "dark"))}
                 onRecheckUpdate={recheck}
@@ -1338,7 +1313,12 @@ export function App() {
                 <Tutorial onGoMyAI={() => setTab("toolhub")} />
               </div>
             ) : tab === "airuntime" ? (
-              <AiRuntime onToast={flash} onGoSetup={() => setTab("setup")} onAskAI={(prompt) => { setPendingChatPrompt({ prompt, engine: "uking", passportId: "airuntime-doctor" }); setTab("maintenance"); }} />
+              <AiRuntime
+                onToast={flash}
+                onGoSetup={() => setTab("setup")}
+                onGoSkillPack={() => setTab("skillpack")}
+                onAskAI={(prompt) => { setPendingChatPrompt({ prompt, engine: "uking", passportId: "airuntime-doctor" }); setTab("workbench"); }}
+              />
             ) : tab === "localllm" ? (
               <LocalLLM onToast={flash} />
             ) : tab === "feedback" ? (
@@ -1402,14 +1382,14 @@ export function App() {
                   onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)}
                   onAskAiToFix={(prompt) => {
                     setPendingChatPrompt({ prompt, engine: "uking", passportId: "toolhub-repair" });
-                    setTab("maintenance");
+                    setTab("workbench");
                   }}
                   onGoSetup={startInstallAll}
                   onGoDoctor={() => setTab("myai")}
-                  onGoChat={() => setTab("maintenance")}
+                  onGoChat={() => setTab("workbench")}
                   onGoWorkbench={() => setTab("workbench")}
                   usingOwnKey={usingOwnKey}
-                  onGoTermWb={() => setTab("maintenance")}
+                  onGoTermWb={() => setTab("workbench")}
                   termSnapshot={termSnapshot}
                   recoveringTermSnapshot={recoveringTermSnapshot}
                   failedTermRestoreCount={failedTermRestores?.length ?? 0}
@@ -1462,7 +1442,7 @@ export function App() {
                     onFinished={refresh}
                     onHandoffToAssistant={(prompt) => {
                       setPendingChatPrompt({ prompt, engine: "uking", passportId: "wizard-handoff" });
-                      setTab("maintenance");
+                      setTab("workbench");
                     }}
                     onGoToolhub={() => setTab("toolhub")}
                     onGoWorkbench={() => setTab("workbench")}

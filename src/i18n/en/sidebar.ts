@@ -118,4 +118,6 @@ export const sidebar: Record<string, string> = {
   "DeepSeek Harness": "DeepSeek Harness",
 
   "U-CLI 终端": "U-CLI terminal",
+  "体检防翻车 · 省 Token": "Diagnostics · Save tokens",
+  "收到托盘": "Hide to tray",
 };

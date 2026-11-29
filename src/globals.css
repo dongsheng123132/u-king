@@ -5,24 +5,24 @@
 @layer base {
   :root {
     color-scheme: light;
-    --color-bg-0: 245 247 251;
-    --color-bg-1: 255 255 255;
+    --color-bg-0: 246 247 249;
+    --color-bg-1: 250 251 253;
     --color-bg-2: 255 255 255;
-    --color-bg-3: 241 245 249;
+    --color-bg-3: 241 244 249;
     --color-bg-4: 226 232 240;
     --color-ink-0: 15 23 42;
     --color-ink-1: 30 41 59;
     --color-ink-2: 71 85 105;
     --color-ink-3: 100 116 139;
     --color-ink-4: 148 163 184;
-    --color-ink-5: 203 213 225;
+    --color-ink-5: 186 196 210;
     --color-ink-6: 226 232 240;
     --color-accent: 79 90 192;
     --color-accent-400: 94 106 210;
     --color-accent-600: 67 78 168;
     --color-accent-700: 54 63 142;
-    --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.08), 0 8px 24px rgba(15, 23, 42, 0.04);
-    --shadow-pop: 0 20px 48px -18px rgba(15, 23, 42, 0.22);
+    --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 12px rgba(15, 23, 42, 0.03);
+    --shadow-pop: 0 12px 32px -10px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.06);
   }
 
   .dark {
@@ -131,17 +131,20 @@
     color: rgb(var(--color-ink-1));
   }
 
-  /* 滚动条中性化 */
+  /* 滚动条中性化：细长克制，不抢正文视觉 */
   ::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
   }
   ::-webkit-scrollbar-thumb {
-    background: rgba(100, 116, 139, 0.32);
-    border-radius: 6px;
+    background: rgba(100, 116, 139, 0.22);
+    border-radius: 9999px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: rgba(100, 116, 139, 0.46);
+    background: rgba(100, 116, 139, 0.42);
   }
 }
 
