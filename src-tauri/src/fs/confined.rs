@@ -213,6 +213,76 @@ mod platform {
         }
 
         #[cfg(target_os = "macos")]
+        pub(crate) fn check_writable(&self) -> io::Result<()> {
+            unsafe extern "C" {
+                fn faccessat(dir: c_int, path: *const std::ffi::c_char, mode: c_int, flags: c_int) -> c_int;
+            }
+            const AT_EACCESS: c_int = 0x0010;
+            const WRITE_AND_SEARCH: c_int = 3;
+            let result = unsafe { faccessat(self.0.as_raw_fd(), c".".as_ptr(), WRITE_AND_SEARCH, AT_EACCESS) };
+            if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+        }
+
+        #[cfg(target_os = "macos")]
+        pub(crate) fn supports_bundle_exchange(&self) -> io::Result<bool> {
+            #[repr(C)]
+            struct AttrList {
+                bitmap_count: u16,
+                reserved: u16,
+                common: u32,
+                volume: u32,
+                directory: u32,
+                file: u32,
+                fork: u32,
+            }
+            #[repr(C)]
+            struct VolumeCapabilities {
+                length: u32,
+                capabilities: [u32; 4],
+                valid: [u32; 4],
+            }
+            unsafe extern "C" {
+                fn fgetattrlist(
+                    fd: c_int, attrs: *mut AttrList, buffer: *mut VolumeCapabilities,
+                    size: usize, options: std::ffi::c_ulong,
+                ) -> c_int;
+            }
+            const ATTR_VOL_INFO_AND_CAPABILITIES: u32 = 0x8002_0000;
+            const VOL_CAPABILITIES_INTERFACES: usize = 1;
+            const VOL_CAP_INT_RENAME_SWAP: u32 = 0x0004_0000;
+            let mut attrs = AttrList {
+                bitmap_count: 5, reserved: 0, common: 0, volume: ATTR_VOL_INFO_AND_CAPABILITIES,
+                directory: 0, file: 0, fork: 0,
+            };
+            let mut buffer = VolumeCapabilities { length: 0, capabilities: [0; 4], valid: [0; 4] };
+            let size = std::mem::size_of_val(&buffer);
+            if unsafe { fgetattrlist(self.0.as_raw_fd(), &mut attrs, &mut buffer, size, 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let index = VOL_CAPABILITIES_INTERFACES;
+            Ok(buffer.length as usize == size
+                && buffer.valid[index] & buffer.capabilities[index] & VOL_CAP_INT_RENAME_SWAP != 0)
+        }
+
+        /// The caller confines both directories to a private, current-user update location.
+        #[cfg(target_os = "macos")]
+        pub(crate) fn move_bundle_to_vacant(
+            &self, from: &OsStr, target: &Self, to: &OsStr,
+        ) -> io::Result<()> {
+            match self.rename_bundle(from, target, to, false) {
+                Err(e) if e.kind() == io::ErrorKind::Unsupported
+                    || matches!(e.raw_os_error(), Some(22 | 45 | 78 | 102)) => {
+                    match target.child(to, false) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => self.rename(from, target, to),
+                        Err(e) => Err(e),
+                        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+                    }
+                }
+                result => result,
+            }
+        }
+
+        #[cfg(target_os = "macos")]
         pub(crate) fn rename_bundle(
             &self, from: &OsStr, target: &Self, to: &OsStr, exchange: bool,
         ) -> io::Result<()> {
@@ -434,11 +504,25 @@ mod platform {
         }
 
         fn pin(path: &Path) -> io::Result<File> {
-            // Deny delete/rename and writable opens on every ancestor until this operation ends.
-            // Inspect the very handle that enforces the sharing restriction.
+            // Deny **deletion/rename of this directory** until the operation ends, while still
+            // allowing our own rename of entries *inside* it.
+            //
+            // 🔴 `SHARE_READ` alone is wrong here, and macOS will never tell you: on Windows a
+            // rename/move inside a directory requires the held directory handle to have shared
+            // **write**. With read-only sharing every `MoveFileExW` under that directory fails
+            // with 32 (ERROR_SHARING_VIOLATION) — even when the target file does not exist.
+            // Measured 2026-11-29 on Windows Server 2022 (CreateFileW + MoveFileExW):
+            //   no handle                     → ok (0)
+            //   share = FILE_SHARE_READ       → err 32, target absent or not
+            //   share = FILE_SHARE_READ|WRITE → ok
+            // That single line is why six Windows-only tests were red in CI while the same
+            // code was green on macOS and Linux.
+            //
+            // `FILE_SHARE_DELETE` stays denied on purpose: that (not write sharing) is what
+            // stops another process from renaming or deleting the pinned path components.
             let file = OpenOptions::new()
                 .read(true)
-                .share_mode(SHARE_READ)
+                .share_mode(SHARE_READ | 2)
                 .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
                 .open(path)?;
             checked(file, true)
