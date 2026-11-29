@@ -324,6 +324,8 @@ export const onboarding: Record<string, string> = {
     "Config written. Now running a connectivity test — having the model actually reply…",
   "Claude Code 链路（Anthropic 格式）": "Claude Code channel (Anthropic format)",
   "Codex 链路（OpenAI 格式）": "Codex channel (OpenAI format)",
+  "驱动配置已写入。当前所选工具暂不支持自动连通实测 —— 请打开工具发一句话确认（能正常回话就说明配好了）。":
+    "Provider config written. The selected tool doesn’t support an automated connectivity test yet — open it and send one message to confirm (a normal reply means it’s set up correctly).",
   "🎉 全部链路打通！驱动已生效（配置热更新，新开终端即可用）。":
     "🎉 All channels are working! The provider is active (config hot-reloads; open a new terminal to use it).",
   "有链路没通。常见原因：Key 没充值 / 模型名不对 / 网络波动。":

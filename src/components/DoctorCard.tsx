@@ -60,13 +60,18 @@ function checkedTime(timestamp: number) {
 /** 单工具升级状态机：idle → running → ok / fail / skip（未安装）。 */
 type UpState = "idle" | "running" | "ok" | "fail" | "skip";
 
-/** 一键升级覆盖的 CLI 工具（skill 清单里的 npm/pip 工具；codex-app 是 GUI，不在此列）。 */
+/** 一键升级覆盖的 CLI 工具（skill 清单里的 npm/pip 工具；codex-app 是 GUI，不在此列）。
+ *
+ *  2026-11-29 清掉两个已下架 id：
+ *   · `opencode` —— 在 `installer::RETIRED_TOOL_IDS` 里，`install_tool` 硬拦（precheck_blocked，
+ *     提示「已下架」），留在队列里每轮一键升级都必然多一条 fail。
+ *   · `openclaw` —— v1.4.7 起从 `tools.rs::TOOL_SPECS` 下架，体检报告（由 TOOL_SPECS 派生）
+ *     里没有它的 label，进度行会直接露出裸 id `openclaw`；ClawX 桌面版有自己的安装/更新
+ *     口径（App.tsx `openTool`），不靠这条 npm 升级。 */
 const UPGRADE_TOOLS = [
   "claude-code",
   "codex",
-  "openclaw",
   "hermes",
-  "opencode",
   "dsh",
   "pi",
 ];

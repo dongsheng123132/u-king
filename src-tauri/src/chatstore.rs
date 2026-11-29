@@ -10,18 +10,14 @@
 //! 3. **删除要反向扫全库**：关会话时得遍历 localStorage 找前缀匹配的 key 才能清干净，
 //!    元数据（tasks.json）与消息（localStorage）劈在两个互不知情的存储层。
 //!
-//! 消息是 append-heavy 的顺序写 → **JSONL（一行一条）**：追加 = 打开+写尾，不用整档重写；
-//! 读侧整档载入后过滤。裁剪规则沿用原 localStorage 版（去 approval、去图片 b64、截超长输出），
-//! 由前端负责——本模块只管字节进出，不懂消息语义。
-//!
-//! ## 纪律（照抄 threads.rs / device.rs 的家规）
-//! - 写盘原子性靠「append 单行」天然近似原子（单行 <4KB 时 POSIX append 语义足够）；
-//!   全量重写（compact）走临时文件 + rename，绝不半截覆盖。
-//! - sessionId 只允许 `[A-Za-z0-9._-]`，防路径穿越——它直接拼进文件名。
-//! - 纯 std + serde_json，零新依赖。
+//! 消息按 JSONL 保存。追加和替换都通过同目录的临时文件提交，归档在目录句柄之间移动。
+//! 活跃区与归档区共用一把锁，保存不能与移动或更新清单交错。
 
+use crate::fs::confined::Directory;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// 单个会话存档的硬上限（字节）。超过后拒绝追加并提示压缩 —— 防止单会话把盘写穿。
@@ -48,154 +44,154 @@ fn uking_home() -> PathBuf {
     PathBuf::from(home).join(".uking")
 }
 
-fn chats_dir() -> PathBuf {
-    uking_home().join("chats")
+fn chats_dir(create: bool) -> io::Result<Directory> {
+    let home = std::path::absolute(uking_home())?;
+    let parent = home
+        .parent()
+        .ok_or_else(|| io::Error::other("聊天目录缺少父目录"))?;
+    let name = home
+        .file_name()
+        .ok_or_else(|| io::Error::other("聊天目录无效"))?;
+    Directory::root(parent)?
+        .child(name, create)?
+        .child(OsStr::new("chats"), create)
 }
 
-/// sessionId → 文件名。非法字符一律拒绝（返回 None），调用方转错误。
-///
-/// 允许集 `[A-Za-z0-9._-]` 正好覆盖三种现有 id 形状：
-/// `sess-<folderhash>-<n>` / `sess-tool-<tool>-<n>` / `native-chat`。
-fn archive_path(session_id: &str) -> Option<PathBuf> {
-    if session_id.is_empty() || session_id.len() > 120 {
-        return None;
-    }
-    if !session_id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+fn archive_path(session_id: &str) -> Option<String> {
+    if session_id.is_empty()
+        || session_id.len() > 120
+        || session_id.starts_with('.')
+        || !session_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
     {
         return None;
     }
-    if session_id.starts_with('.') {
-        return None; // 不给隐藏/相对路径花样留门
-    }
-    Some(chats_dir().join(format!("{session_id}.jsonl")))
+    Some(format!("{session_id}.jsonl"))
 }
 
-/// 追加一批消息到会话存档。前端每轮对话结束调一次（不是每条 delta 都调）。
+fn filename(session_id: &str) -> io::Result<String> {
+    archive_path(session_id).ok_or_else(|| io::Error::other(format!("非法会话 id: {session_id}")))
+}
+
+fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn open_file(dir: &Directory, name: &str) -> io::Result<Option<File>> {
+    optional(dir.open_file(OsStr::new(name)))
+}
+
+fn archived_dir(chats: &Directory, create: bool) -> io::Result<Directory> {
+    chats.child(OsStr::new("archived"), create)
+}
+
+fn save(session_id: &str, items: &[serde_json::Value], append: bool) -> io::Result<()> {
+    let name = filename(session_id)?;
+    let (_guard, chats) = lock_chats_create()?;
+    if let Some(archived) = optional(archived_dir(&chats, false))? {
+        if open_file(&archived, &name)?.is_some() {
+            return Err(io::Error::other("会话已归档，请先恢复再保存"));
+        }
+    }
+    let mut data = Vec::new();
+    if let Some(file) = open_file(&chats, &name)? {
+        if append {
+            file.take(MAX_ARCHIVE_BYTES + 1).read_to_end(&mut data)?;
+            if data.len() as u64 > MAX_ARCHIVE_BYTES {
+                return Err(io::Error::other(
+                    "这个会话的存档已到大小上限，请新建一个会话继续",
+                ));
+            }
+        }
+    }
+    for item in items {
+        serde_json::to_writer(&mut data, item)?;
+        data.write_all(b"\n")?;
+    }
+    chats.write_file(OsStr::new(&name), &data, false, || {
+        open_file(&chats, &name).map(|_| ())
+    })
+}
+
 #[tauri::command]
-pub fn chat_archive_append(session_id: String, items: Vec<serde_json::Value>) -> Result<(), String> {
+pub fn chat_archive_append(
+    session_id: String,
+    items: Vec<serde_json::Value>,
+) -> Result<(), String> {
     if items.is_empty() {
         return Ok(());
     }
-    let path = archive_path(&session_id).ok_or_else(|| format!("非法会话 id: {session_id}"))?;
-    let _ = std::fs::create_dir_all(chats_dir());
-    // 上限检查：追加前看一眼现有大小，超限拒绝并明说，让前端有机会提示「开新会话」。
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > MAX_ARCHIVE_BYTES {
-            return Err("这个会话的存档已到大小上限，请新建一个会话继续".into());
-        }
-    }
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| format!("打开聊天存档失败: {e}"))?;
-    for it in &items {
-        let line =
-            serde_json::to_string(it).map_err(|e| format!("序列化消息失败: {e}"))?;
-        f.write_all(line.as_bytes())
-            .and_then(|_| f.write_all(b"\n"))
-            .map_err(|e| format!("写入聊天存档失败: {e}"))?;
-    }
-    Ok(())
+    save(&session_id, &items, true).map_err(|e| format!("追加聊天存档失败：{e}"))
 }
 
-/// 读回整个会话的历史。文件不存在 = 空历史（新会话的正常形状，不报错）。
 #[tauri::command]
 pub fn chat_archive_load(session_id: String) -> Result<Vec<serde_json::Value>, String> {
-    let path = archive_path(&session_id).ok_or_else(|| format!("非法会话 id: {session_id}"))?;
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(_) => return Ok(Vec::new()),
+    let load = || -> io::Result<_> {
+        let name = filename(&session_id)?;
+        let mut raw = String::new();
+        if let Some((_guard, dir)) = lock_chats_existing()? {
+            if let Some(mut file) = open_file(&dir, &name)? {
+                file.read_to_string(&mut raw)?;
+            }
+        }
+        Ok(raw
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect())
     };
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<serde_json::Value>(line) {
-            Ok(v) => out.push(v),
-            Err(_) => continue, // 单行坏了跳过，别让一条坏行废掉整个会话
-        }
-    }
-    Ok(out)
+    load().map_err(|e| format!("读取聊天存档失败：{e}"))
 }
 
-/// 用一份完整列表**整体替换**会话存档（临时文件 + rename，绝不半截覆盖）。
-/// 前端在「裁剪/去重」后调它；也用于从 localStorage 迁移旧数据。
 #[tauri::command]
-pub fn chat_archive_replace(session_id: String, items: Vec<serde_json::Value>) -> Result<(), String> {
-    let path = archive_path(&session_id).ok_or_else(|| format!("非法会话 id: {session_id}"))?;
-    let _ = std::fs::create_dir_all(chats_dir());
-    let tmp = chats_dir().join(format!(
-        ".{session_id}.tmp-{}",
-        std::process::id()
-    ));
-    {
-        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("创建临时文件失败: {e}"))?;
-        for it in &items {
-            let line =
-                serde_json::to_string(it).map_err(|e| format!("序列化消息失败: {e}"))?;
-            f.write_all(line.as_bytes())
-                .and_then(|_| f.write_all(b"\n"))
-                .map_err(|e| format!("写入聊天存档失败: {e}"))?;
-        }
-    }
-    std::fs::rename(&tmp, &path).map_err(|e| format!("替换聊天存档失败: {e}"))
+pub fn chat_archive_replace(
+    session_id: String,
+    items: Vec<serde_json::Value>,
+) -> Result<(), String> {
+    save(&session_id, &items, false).map_err(|e| format!("替换聊天存档失败：{e}"))
 }
 
-/// 现存全部会话存档的 id 清单（不含扩展名）。侧栏 Standby 灯用：文件在 = 聊过。
-///
-/// 🔴 0 字节文件**不算**：挂载即水合的会话可能留下空档（前端已保证空列表不落盘，
-/// 这里是第二道闸），「建了没说话」绝不能亮 Standby（假灯会诱导客户重开会话）。
 #[tauri::command]
 pub fn chat_archive_list() -> Vec<String> {
-    let dir = chats_dir();
-    let rd = match std::fs::read_dir(&dir) {
-        Ok(rd) => rd,
-        Err(_) => return Vec::new(),
+    let Ok(Some((_guard, dir))) = lock_chats_existing() else {
+        return Vec::new();
     };
-    let mut out = Vec::new();
-    for entry in rd.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if let Some(id) = name.strip_suffix(".jsonl") {
-            if id.starts_with('.') {
-                continue; // 临时文件
-            }
-            // 空文件跳过：等于「没聊过」
-            match entry.metadata() {
-                Ok(m) if m.len() > 0 => out.push(id.to_string()),
-                _ => {}
-            }
-        }
-    }
+    let mut out: Vec<_> = dir
+        .entries()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|name| {
+            let id = name.strip_suffix(".jsonl")?;
+            archive_path(id)?;
+            let file = open_file(&dir, &name).ok().flatten()?;
+            (file.metadata().ok()?.len() > 0).then(|| id.to_string())
+        })
+        .collect();
     out.sort();
     out
 }
 
-/// 删除会话存档。不存在算成功（幂等——删除路径要的就是「再来一次也不报错」）。
 #[tauri::command]
 pub fn chat_archive_delete(session_id: String) -> Result<(), String> {
-    let path = archive_path(&session_id).ok_or_else(|| format!("非法会话 id: {session_id}"))?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("删除聊天存档失败: {e}")),
-    }
+    let delete = || -> io::Result<()> {
+        let name = filename(&session_id)?;
+        if let Some((_guard, dir)) = lock_chats_existing()? {
+            remove_file(&dir, &name)?;
+        }
+        Ok(())
+    };
+    delete().map_err(|e| format!("删除聊天存档失败：{e}"))
 }
 
-// ───────────────────── 归档区（抄 claude-code-history-viewer 的经验）─────────────────────
-//
-// 「关闭会话」原来是二选一：留着 or 彻底删。客户的历史聊天记录没有中间态——
-// 想留又不想占侧栏的，只能一直挂着。归档层补上这个缺口：
-//   archived/<sid>.jsonl  = 原始消息文件**挪**进来（不是复制，不占双份空间）
-//   archived/manifest.json = 全局清单（id/名字/条数/大小/时间），浏览零成本
-// 恢复 = 挪回 chats/。彻底删除只在归档区提供。
-
-fn archived_dir() -> PathBuf {
-    chats_dir().join("archived")
+fn remove_file(dir: &Directory, name: &str) -> io::Result<()> {
+    if open_file(dir, name)?.is_some() {
+        optional(dir.remove(OsStr::new(name)))?;
+    }
+    Ok(())
 }
 
 /// 当前毫秒时间戳（照抄 tasks.rs 的实现，文件不存在等异常时返回 0）。
@@ -229,13 +225,23 @@ struct ArchivedManifest {
 
 impl Default for ArchivedManifest {
     fn default() -> Self {
-        Self { version: 1, sessions: Vec::new() }
+        Self {
+            version: 1,
+            sessions: Vec::new(),
+        }
     }
 }
 
-/// 归档区全部写操作共用一把进程内锁：manifest 是「读→改→写」，并发归档两个会话
-/// 会互相覆盖清单丢条目。四个命令各自拿锁、helpers 不拿（避免重入死锁）。
+// Archiving and all active history writes share both an in-process mutex and a confined
+// OS advisory lock file so parallel sidecar instances cannot lose manifest updates.
 static ARCHIVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const ARCHIVE_LOCK_FILE: &str = ".archive.lock";
+
+struct ArchiveLock {
+    // Field drop order matters: release the OS file lock before the in-process mutex.
+    _file: File,
+    _process: std::sync::MutexGuard<'static, ()>,
+}
 
 fn archive_guard() -> std::sync::MutexGuard<'static, ()> {
     // 中毒的锁说明有 panic 过，但守卫数据本身无不变量可破坏 —— 拿回继续用。
@@ -245,157 +251,186 @@ fn archive_guard() -> std::sync::MutexGuard<'static, ()> {
     }
 }
 
-fn archived_manifest_path() -> PathBuf {
-    archived_dir().join("manifest.json")
+fn lock_chats_create() -> io::Result<(ArchiveLock, Directory)> {
+    let process = archive_guard();
+    let chats = chats_dir(true)?;
+    let file = chats.lock_file(OsStr::new(ARCHIVE_LOCK_FILE))?;
+    Ok((ArchiveLock { _file: file, _process: process }, chats))
 }
 
-fn read_archived_manifest() -> ArchivedManifest {
-    std::fs::read_to_string(archived_manifest_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+fn lock_chats_existing() -> io::Result<Option<(ArchiveLock, Directory)>> {
+    let process = archive_guard();
+    let Some(chats) = optional(chats_dir(false))? else {
+        return Ok(None);
+    };
+    let file = chats.lock_file(OsStr::new(ARCHIVE_LOCK_FILE))?;
+    Ok(Some((ArchiveLock { _file: file, _process: process }, chats)))
 }
 
-fn write_archived_manifest(m: &ArchivedManifest) -> Result<(), String> {
-    let _ = std::fs::create_dir_all(archived_dir());
-    let path = archived_manifest_path();
-    // 唯一临时名（PID + 毫秒）：同进程多线程并发写也不会互相踩
-    let tmp = archived_dir().join(format!(".manifest.tmp-{}-{}", std::process::id(), now_ms()));
-    let s = serde_json::to_string_pretty(m).map_err(|e| format!("序列化归档清单失败: {e}"))?;
-    std::fs::write(&tmp, s).map_err(|e| format!("写归档清单失败: {e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("替换归档清单失败: {e}"))
+const MANIFEST: &str = "manifest.json";
+
+fn read_archived_manifest(dir: &Directory) -> io::Result<ArchivedManifest> {
+    match open_file(dir, MANIFEST)? {
+        Some(file) => Ok(serde_json::from_reader(std::io::BufReader::new(file))?),
+        None => Ok(ArchivedManifest::default()),
+    }
 }
 
-fn archived_file_path(session_id: &str) -> Option<PathBuf> {
-    // 复用同一套 id 白名单校验（archive_path 只拼目录不同）
-    let p = archive_path(session_id)?;
-    let name = p.file_name()?;
-    Some(archived_dir().join(name))
+fn write_archived_manifest(dir: &Directory, manifest: &ArchivedManifest) -> io::Result<()> {
+    let data = serde_json::to_vec_pretty(manifest)?;
+    dir.write_file(OsStr::new(MANIFEST), &data, false, || {
+        open_file(dir, MANIFEST).map(|_| ())
+    })
 }
 
-/// 把一个会话挪进归档区。原文件不存在 = 没聊过，报错让前端别白归档。
+// Move the history and update the index under one lock. Keep the original history
+// recoverable if the index cannot be written.
+fn move_history(
+    from: &Directory,
+    to: &Directory,
+    name: &str,
+    manifest: &Directory,
+    index: &ArchivedManifest,
+) -> io::Result<()> {
+    if open_file(to, name)?.is_some() {
+        return Err(io::Error::other("目标位置已有同名会话，请先处理现有记录"));
+    }
+    let name = OsStr::new(name);
+    from.rename(name, to, name)?;
+    if let Err(error) = write_archived_manifest(manifest, index) {
+        if let Err(revert) = to.rename(name, from, name) {
+            return Err(io::Error::other(format!(
+                "更新归档清单失败：{error}。移动会话回原位置失败：{revert}"
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn chat_session_archive(
     session_id: String,
     name: String,
     dir: Option<String>,
 ) -> Result<ArchivedSessionInfo, String> {
-    let _g = archive_guard();
-    let src = archive_path(&session_id).ok_or_else(|| format!("非法会话 id: {session_id}"))?;
-    if !src.exists() {
-        // 活跃区没文件只有两种可能：真没聊过（拒绝白归档），或**已经归档过**
-        // （重复点关闭）。后者必须幂等成功——报错会把前端整个关会话流程打断。
-        let dst = archived_file_path(&session_id)
-            .ok_or_else(|| format!("非法会话 id: {session_id}"))?;
-        if dst.exists() {
-            let mut m = read_archived_manifest();
-            if let Some(e) = m.sessions.iter_mut().find(|s| s.session_id == session_id) {
-                if !name.trim().is_empty() {
-                    e.name = name.trim().to_string();
+    let archive = || -> io::Result<_> {
+        let filename = filename(&session_id)?;
+        let (_guard, chats) = lock_chats_create()?;
+        let archived = archived_dir(&chats, true)?;
+        let mut manifest = read_archived_manifest(&archived)?;
+        let Some(mut file) = open_file(&chats, &filename)? else {
+            if open_file(&archived, &filename)?.is_some() {
+                if let Some(entry) = manifest
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.session_id == session_id)
+                {
+                    if !name.trim().is_empty() {
+                        entry.name = name.trim().to_string();
+                    }
+                    let info = entry.clone();
+                    write_archived_manifest(&archived, &manifest)?;
+                    return Ok(info);
                 }
-                let info = e.clone();
-                write_archived_manifest(&m)?;
-                return Ok(info);
             }
-        }
-        return Err("这个会话还没有聊天记录，不用归档".into());
-    }
-    let dst = archived_file_path(&session_id)
-        .ok_or_else(|| format!("非法会话 id: {session_id}"))?;
-    let _ = std::fs::create_dir_all(archived_dir());
-    // 目标已存在（重复归档）→ 先清掉旧的，以本次为准
-    let _ = std::fs::remove_file(&dst);
-    std::fs::rename(&src, &dst).map_err(|e| format!("挪进归档区失败: {e}"))?;
-
-    let size_bytes = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
-    // 条数 = 行数（JSONL 一行一条）；读一遍统计，几百 KB 内可忽略
-    let message_count = std::fs::read_to_string(&dst)
-        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count() as u64)
-        .unwrap_or(0);
-
-    let info = ArchivedSessionInfo {
-        session_id,
-        name: name.trim().to_string(),
-        dir: dir.filter(|d| !d.trim().is_empty()),
-        message_count,
-        size_bytes,
-        archived_at_ms: now_ms(),
+            return Err(io::Error::other("这个会话还没有聊天记录，不用归档"));
+        };
+        let size_bytes = file.metadata()?.len();
+        let mut history = String::new();
+        file.read_to_string(&mut history)?;
+        drop(file);
+        let info = ArchivedSessionInfo {
+            session_id,
+            name: name.trim().to_string(),
+            dir: dir.filter(|d| !d.trim().is_empty()),
+            message_count: history.lines().filter(|l| !l.trim().is_empty()).count() as u64,
+            size_bytes,
+            archived_at_ms: now_ms(),
+        };
+        manifest
+            .sessions
+            .retain(|s| s.session_id != info.session_id);
+        manifest.sessions.insert(0, info.clone());
+        move_history(&chats, &archived, &filename, &archived, &manifest)?;
+        Ok(info)
     };
-    let mut m = read_archived_manifest();
-    m.sessions.retain(|s| s.session_id != info.session_id);
-    m.sessions.insert(0, info.clone()); // 新归档排最前
-    if let Err(e) = write_archived_manifest(&m) {
-        // 清单写失败 = 这条归档 UI 看不见（孤儿）。把文件挪回活跃区，保持两边一致，
-        // 让前端拿到明确的错误而不是静默丢记录。
-        let _ = std::fs::rename(&dst, &src);
-        return Err(e);
-    }
-    Ok(info)
+    archive().map_err(|e| format!("归档会话失败：{e}"))
 }
 
-/// 从归档区恢复：挪回活跃区。活跃区已有同名档（恢复前又开过同名会话）时**显式报错**，
-/// 绝不静默覆盖——Windows 的 rename 不跨已存在目标，覆盖语义也不该藏在系统调用里。
 #[tauri::command]
 pub fn chat_session_restore(session_id: String) -> Result<(), String> {
-    let _g = archive_guard();
-    let src = archived_file_path(&session_id)
-        .ok_or_else(|| format!("非法会话 id: {session_id}"))?;
-    if !src.exists() {
-        return Err("归档区里没有这个会话".into());
-    }
-    let dst = archive_path(&session_id).ok_or_else(|| format!("非法会话 id: {session_id}"))?;
-    if dst.exists() {
-        return Err(
-            "活跃区已经有一个同名会话的聊天记录了。先把它归档或删除，再来恢复这份。".into(),
-        );
-    }
-    let _ = std::fs::create_dir_all(chats_dir());
-    std::fs::rename(&src, &dst).map_err(|e| format!("从归档区恢复失败: {e}"))?;
-
-    let mut m = read_archived_manifest();
-    m.sessions.retain(|s| s.session_id != session_id);
-    if let Err(e) = write_archived_manifest(&m) {
-        // 清单写失败同理回滚：文件挪回归档区，清单里那条还在，UI 与盘一致。
-        let _ = std::fs::rename(&dst, &src);
-        return Err(e);
-    }
-    Ok(())
+    let restore = || -> io::Result<()> {
+        let name = filename(&session_id)?;
+        let Some((_guard, chats)) = lock_chats_existing()? else {
+            return Err(io::Error::other("归档区里没有这个会话"));
+        };
+        let archived = archived_dir(&chats, false)?;
+        if open_file(&archived, &name)?.is_none() {
+            return Err(io::Error::other("归档区里没有这个会话"));
+        }
+        let mut manifest = read_archived_manifest(&archived)?;
+        manifest.sessions.retain(|s| s.session_id != session_id);
+        move_history(&archived, &chats, &name, &archived, &manifest)
+    };
+    restore().map_err(|e| format!("恢复会话失败：{e}"))
 }
 
-/// 归档区清单（按归档时间倒序）。
 #[tauri::command]
 pub fn chat_archived_list() -> Vec<ArchivedSessionInfo> {
-    let _g = archive_guard();
-    let mut m = read_archived_manifest();
-    // 清单与磁盘对账：文件被手动删掉的条目剔除（盘是真相，清单是缓存）。
-    // 对账有变化就写回，否则下次任何归档写入又会把陈旧记录带回盘。
-    let before = m.sessions.len();
-    m.sessions.retain(|s| {
-        archived_file_path(&s.session_id)
-            .map(|p| p.exists())
-            .unwrap_or(false)
+    let Ok(Some((_guard, chats))) = lock_chats_existing() else {
+        return Vec::new();
+    };
+    let Ok(dir) = archived_dir(&chats, false) else {
+        return Vec::new();
+    };
+    let Ok(mut manifest) = read_archived_manifest(&dir) else {
+        return Vec::new();
+    };
+    // Drop missing histories from the index. Hide rejected entries without rewriting them.
+    let before = manifest.sessions.len();
+    let mut rejected = Vec::new();
+    manifest.sessions.retain(|entry| {
+        match filename(&entry.session_id).and_then(|name| open_file(&dir, &name)) {
+            Ok(file) => file.is_some(),
+            Err(_) => {
+                rejected.push(entry.session_id.clone());
+                true
+            }
+        }
     });
-    if m.sessions.len() != before {
-        let _ = write_archived_manifest(&m); // 只读命令尽力而为，失败留给下次对账
+    if manifest.sessions.len() != before {
+        let _ = write_archived_manifest(&dir, &manifest);
     }
-    m.sessions.sort_by(|a, b| b.archived_at_ms.cmp(&a.archived_at_ms));
-    m.sessions
+    manifest
+        .sessions
+        .retain(|entry| !rejected.contains(&entry.session_id));
+    manifest
+        .sessions
+        .sort_by(|a, b| b.archived_at_ms.cmp(&a.archived_at_ms));
+    manifest.sessions
 }
 
-/// 从归档区彻底删除（唯一的「找不回来」入口，前端必须二次确认后才调）。
 #[tauri::command]
 pub fn chat_session_purge(session_id: String) -> Result<(), String> {
-    let _g = archive_guard();
-    let path = archived_file_path(&session_id)
-        .ok_or_else(|| format!("非法会话 id: {session_id}"))?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("删除归档失败: {e}")),
-    }
-    let mut m = read_archived_manifest();
-    m.sessions.retain(|s| s.session_id != session_id);
-    write_archived_manifest(&m)
+    let purge = || -> io::Result<()> {
+        let name = filename(&session_id)?;
+        let Some((_guard, chats)) = lock_chats_existing()? else {
+            return Ok(());
+        };
+        let Some(archived) = optional(archived_dir(&chats, false))? else {
+            return Ok(());
+        };
+        let mut manifest = read_archived_manifest(&archived)?;
+        remove_file(&archived, &name)?;
+        let before = manifest.sessions.len();
+        manifest.sessions.retain(|s| s.session_id != session_id);
+        if manifest.sessions.len() != before {
+            write_archived_manifest(&archived, &manifest)?;
+        }
+        Ok(())
+    };
+    purge().map_err(|e| format!("删除归档失败：{e}"))
 }
 
 #[cfg(test)]
@@ -432,15 +467,116 @@ mod tests {
         let loaded = chat_archive_load(sid.to_string()).expect("load");
         assert_eq!(loaded.len(), 3);
         assert_eq!(loaded[0]["content"], "你好");
-        chat_archive_append(sid.to_string(), vec![serde_json::json!({"type":"text","role":"user","content":"再来一条"})])
-            .expect("append");
+        chat_archive_append(
+            sid.to_string(),
+            vec![serde_json::json!({"type":"text","role":"user","content":"再来一条"})],
+        )
+        .expect("append");
         let loaded2 = chat_archive_load(sid.to_string()).expect("load2");
         assert_eq!(loaded2.len(), 4);
         chat_archive_delete(sid.to_string()).expect("delete");
         // 幂等：再删一次也不报错
         chat_archive_delete(sid.to_string()).expect("delete again");
         // 删完读回空
-        assert!(chat_archive_load(sid.to_string()).expect("load empty").is_empty());
+        assert!(chat_archive_load(sid.to_string())
+            .expect("load empty")
+            .is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn chatstore_rejects_symlink_directories_files_and_manifest() {
+        use std::os::unix::fs::symlink;
+
+        crate::testsandbox::with_sandbox("chatstore-symlinks", &["outside"], |root| {
+            let sid = "demo";
+            let outside = root.join("outside");
+            let chats = root.join("chats");
+            let archived = chats.join("archived");
+            let sentinel = outside.join("demo.jsonl");
+            std::fs::write(&sentinel, b"null\n").unwrap();
+
+            symlink(&outside, &chats).unwrap();
+            assert!(chat_archive_load(sid.into()).is_err());
+            assert!(chat_archive_replace(sid.into(), vec![]).is_err());
+            assert!(chat_archive_list().is_empty());
+            std::fs::remove_file(&chats).unwrap();
+            std::fs::create_dir(&chats).unwrap();
+
+            symlink(&sentinel, chats.join("demo.jsonl")).unwrap();
+            assert!(chat_archive_load(sid.into()).is_err());
+            assert!(chat_archive_append(sid.into(), vec![serde_json::json!(1)]).is_err());
+            assert!(chat_archive_delete(sid.into()).is_err());
+            assert!(chat_session_archive(sid.into(), String::new(), None).is_err());
+
+            std::fs::remove_file(chats.join("demo.jsonl")).unwrap();
+            std::fs::remove_dir(&archived).unwrap();
+            symlink(&outside, &archived).unwrap();
+            assert!(chat_archive_replace(sid.into(), vec![]).is_err());
+            assert!(chat_session_restore(sid.into()).is_err());
+            assert!(chat_session_purge(sid.into()).is_err());
+            std::fs::remove_file(&archived).unwrap();
+            std::fs::create_dir(&archived).unwrap();
+
+            symlink(&sentinel, archived.join("manifest.json")).unwrap();
+            chat_archive_replace(sid.into(), vec![serde_json::json!(1)]).unwrap();
+            assert!(chat_session_archive(sid.into(), String::new(), None).is_err());
+            assert!(chat_archived_list().is_empty());
+            assert_eq!(
+                chat_archive_load(sid.into()).unwrap(),
+                vec![serde_json::json!(1)]
+            );
+            assert_eq!(std::fs::read(sentinel).unwrap(), b"null\n");
+        });
+    }
+
+    #[test]
+    fn archive_and_save_are_serialized() {
+        use serde_json::json;
+
+        crate::testsandbox::with_sandbox("chatstore-concurrent", &[], |root| {
+            let sid = "demo";
+            chat_archive_replace(sid.into(), vec![json!("original")]).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            let written = std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    barrier.wait();
+                    chat_archive_append(sid.into(), vec![json!("concurrent")]).is_ok()
+                });
+                barrier.wait();
+                chat_session_archive(sid.into(), "Demo".into(), None).unwrap();
+                writer.join().unwrap()
+            });
+            assert!(!root.join("chats/demo.jsonl").exists());
+            chat_session_restore(sid.into()).unwrap();
+            let messages = chat_archive_load(sid.into()).unwrap();
+            assert_eq!(messages[0], json!("original"));
+            assert_eq!(messages.len(), if written { 2 } else { 1 });
+            if written {
+                assert_eq!(messages[1], json!("concurrent"));
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn replacement_is_atomic_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        crate::testsandbox::with_sandbox("chatstore-replace", &[], |root| {
+            chat_archive_replace("demo".into(), vec![serde_json::json!("old")]).unwrap();
+            let path = root.join("chats/demo.jsonl");
+            let mut previous = File::open(&path).unwrap();
+            chat_archive_replace("demo".into(), vec![serde_json::json!("new")]).unwrap();
+            let mut old = String::new();
+            previous.read_to_string(&mut old).unwrap();
+            assert_eq!(old, "\"old\"\n");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "\"new\"\n");
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        });
     }
 
     /// 归档全流程：写入活跃区 → 归档（挪走）→ 清单在 → 恢复（挪回）→ 彻底删除。
@@ -463,15 +599,23 @@ mod tests {
         assert!(chat_archive_load(sid.to_string()).expect("load").len() == 2);
 
         // ② 归档：活跃区文件挪走，清单记上一笔
-        let info =
-            chat_session_archive(sid.to_string(), "测试会话".into(), Some("C:\\proj\\demo".into()))
-                .expect("archive");
+        let info = chat_session_archive(
+            sid.to_string(),
+            "测试会话".into(),
+            Some("C:\\proj\\demo".into()),
+        )
+        .expect("archive");
         assert_eq!(info.message_count, 2);
         assert_eq!(info.name, "测试会话");
         assert_eq!(info.dir.as_deref(), Some("C:\\proj\\demo"));
-        assert!(chat_archive_load(sid.to_string()).expect("active gone").is_empty());
+        assert!(chat_archive_load(sid.to_string())
+            .expect("active gone")
+            .is_empty());
         let listed = chat_archived_list();
-        assert!(listed.iter().any(|s| s.session_id == sid), "归档清单应包含该会话");
+        assert!(
+            listed.iter().any(|s| s.session_id == sid),
+            "归档清单应包含该会话"
+        );
 
         // ②b 重复归档（活跃区已没文件）必须幂等成功——前端关会话流程不能被打断
         let again = chat_session_archive(sid.to_string(), "".into(), None).expect("archive twice");
@@ -485,19 +629,15 @@ mod tests {
 
         // ④ 再归档一次；然后制造「活跃区与归档区并存」的冲突场景
         chat_session_archive(sid.to_string(), "再归档".into(), None).expect("archive2");
-        chat_archive_replace(
-            sid.to_string(),
-            vec![serde_json::json!({"type":"text","role":"user","content":"同 id 又开了新会话说的话"})],
-        )
-        .expect("recreate active");
-        // ⑤ 冲突保护：活跃区已有同名档，恢复必须**显式报错**（绝不静默覆盖），归档原样保留
-        assert!(chat_session_restore(sid.to_string()).is_err(), "活跃区有同名档时恢复应报冲突");
-        assert!(
-            chat_archived_list().iter().any(|s| s.session_id == sid),
-            "冲突时归档条目不能被动过"
-        );
-        // 清掉活跃区那份，验证从归档区恢复正常路径仍通
-        chat_archive_delete(sid.to_string()).expect("clean active");
+        assert!(chat_archive_replace(sid.into(), vec![serde_json::json!("迟到的保存")]).is_err());
+        assert!(chat_archive_append(sid.into(), vec![serde_json::json!("迟到的追加")]).is_err());
+        assert!(chat_archive_load(sid.into()).unwrap().is_empty());
+        // A legacy state can still contain both files.
+        let active = uking_home().join("chats").join(archive_path(sid).unwrap());
+        std::fs::write(&active, b"null\n").unwrap();
+        assert!(chat_session_restore(sid.into()).is_err());
+        assert!(chat_archived_list().iter().any(|s| s.session_id == sid));
+        chat_archive_delete(sid.into()).expect("clean active");
 
         // ⑥ 从归档区彻底删除（幂等）
         chat_session_purge(sid.to_string()).expect("purge");
@@ -505,8 +645,36 @@ mod tests {
         assert!(chat_archived_list().iter().all(|s| s.session_id != sid));
 
         // ⑤ 活跃区没文件、归档区也没有 → 才是真的「没聊过」，拒绝白归档
-        assert!(
-            chat_session_archive("sess-never-existed".to_string(), "x".into(), None).is_err(),
-        );
+        assert!(chat_session_archive("sess-never-existed".to_string(), "x".into(), None).is_err(),);
+    }
+
+    #[test]
+    fn cross_handle_archive_lock_serializes_manifest_writes() {
+        let _sb = crate::testsandbox::enter("chatstore-cross-lock", &[".uking"]);
+        chat_archive_replace("sess-lock-a".into(), vec![serde_json::json!({"type":"text","role":"user","content":"a"})]).unwrap();
+        chat_archive_replace("sess-lock-b".into(), vec![serde_json::json!({"type":"text","role":"user","content":"b"})]).unwrap();
+
+        // Acquire the OS advisory lock directly via an independent handle to simulate a sidecar instance.
+        let chats = chats_dir(true).unwrap();
+        let external_lock = chats.lock_file(OsStr::new(ARCHIVE_LOCK_FILE)).unwrap();
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released_bg = released.clone();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            released_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(external_lock);
+        });
+
+        let archived_after_release = {
+            chat_session_archive("sess-lock-a".into(), "A".into(), None).unwrap();
+            released.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        holder.join().unwrap();
+        assert!(archived_after_release, "chat_session_archive must wait for the cross-process lock");
+
+        chat_session_archive("sess-lock-b".into(), "B".into(), None).unwrap();
+        let list = chat_archived_list();
+        assert!(list.iter().any(|s| s.session_id == "sess-lock-a"));
+        assert!(list.iter().any(|s| s.session_id == "sess-lock-b"));
     }
 }

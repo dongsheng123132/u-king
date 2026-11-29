@@ -98,7 +98,7 @@ export function Composer({
   return (
     <div className="relative">
       {menu}
-      <div className="rounded-xl border border-white/[0.10] bg-bg-1 transition-colors focus-within:border-accent/40">
+      <div className="rounded-2xl border border-white/[0.10] bg-bg-2 shadow-card transition-all focus-within:border-accent/50 focus-within:ring-2 focus-within:ring-accent/[0.14]">
         <textarea
           ref={ref}
           value={value}
@@ -117,26 +117,36 @@ export function Composer({
           style={{ height: MIN_H }}
           placeholder={placeholder}
           disabled={disabled}
-          className="block w-full resize-none bg-transparent px-3.5 pt-3 pb-1 text-[13px] leading-relaxed text-ink-0 placeholder:text-ink-4 outline-none disabled:opacity-60"
+          className="block w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[13.5px] leading-relaxed text-ink-0 placeholder:text-ink-4 outline-none disabled:opacity-60"
         />
-        <div className="flex items-center gap-1.5 flex-wrap px-2 pb-2 pt-0.5">
+        <div className="flex items-center gap-1.5 flex-wrap px-2.5 pb-2.5 pt-1">
           {left}
           <div className="ml-auto flex items-center gap-1.5">
+            {!busy && !disabled && (
+              <span className="hidden sm:inline text-[10.5px] text-ink-4 mr-1 select-none">
+                {t("Enter 发送 · Shift+Enter 换行")}
+              </span>
+            )}
             {right}
             {busy && onStop ? (
               <button
                 onClick={onStop}
                 title={t("停止这一轮")}
-                className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-danger-500 text-white hover:bg-danger-600"
+                className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-danger-500 text-white shadow-sm hover:bg-danger-600 active:scale-95 transition-all"
               >
-                <Square size={13} />
+                <Square size={12} fill="currentColor" />
               </button>
             ) : (
               <button
                 onClick={onSend}
                 disabled={!canSend}
                 title={t("发送（Enter 发送 · Shift+Enter 换行）")}
-                className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-accent text-white hover:bg-accent-600 disabled:opacity-40"
+                className={cn(
+                  "inline-flex items-center justify-center w-8 h-8 rounded-full transition-all",
+                  canSend
+                    ? "bg-accent text-white shadow-sm hover:bg-accent-600 hover:scale-[1.03] active:scale-95"
+                    : "bg-bg-3 text-ink-4 cursor-not-allowed",
+                )}
               >
                 <ArrowUp size={16} />
               </button>
@@ -353,6 +363,8 @@ export function AttachButton({
   const { t } = useI18n();
   const [open_, setOpen] = useState(false);
   const [sub, setSub] = useState<string | null>(null);
+  // 记录某个二级菜单是否由鼠标 hover 打开：避免悬停展开后用户习惯性点一下反而把它收起。
+  const hoverOpenedRef = useRef<string | null>(null);
   /** 「更多（海外旗舰）」展开没 —— 默认收着，别让人随手点到贵的。 */
   const [more, setMore] = useState(false);
 
@@ -430,9 +442,24 @@ export function AttachButton({
                   {g.hint && <span className="shrink-0 text-[10px] text-ink-4">{g.hint}</span>}
                 </button>
               ) : (
-                <div key={g.label} className="relative" onMouseEnter={() => setSub(g.label)}>
+                <div
+                  key={g.label}
+                  className="relative"
+                  onMouseEnter={() => {
+                    hoverOpenedRef.current = g.label;
+                    setSub(g.label);
+                  }}
+                >
                   <button
-                    onClick={() => setSub((v) => (v === g.label ? null : g.label))}
+                    onClick={() => {
+                      if (sub === g.label && hoverOpenedRef.current === g.label) {
+                        // 刚由悬停展开，首次点击确认钉住而不是瞬间收起
+                        hoverOpenedRef.current = null;
+                        return;
+                      }
+                      hoverOpenedRef.current = null;
+                      setSub((v) => (v === g.label ? null : g.label));
+                    }}
                     className={cn(
                       "flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] hover:bg-white/[0.05] hover:text-ink-0",
                       sub === g.label ? "bg-white/[0.05] text-ink-0" : "text-ink-2",

@@ -316,7 +316,7 @@ pub fn accepts_image(model_id: &str) -> bool {
     if id.is_empty() {
         return false;
     }
-    let id = legacy_alias(id);
+    let id = canonical(id);
     catalog()
         .catalog
         .groups
@@ -325,19 +325,46 @@ pub fn accepts_image(model_id: &str) -> bool {
         .any(|it| it.id == id && it.input.iter().any(|m| m == "image"))
 }
 
-/// 旧模型名的兼容别名（2026-11-21 默认从 `deepseek-v4-flash` 换成官方主线名 `deepseek-flash` 时加）。
+/// 同一个模型的其它写法 → 目录里那唯一一条 id。
 ///
-/// 为什么必须有：**存量客户机的配置里写的是旧名**（`deepseek-v4-flash`），我们升级后目录里
-/// 只剩新名。若不做别名，`accepts_image("deepseek-v4-flash")` 会变 false，于是 DSH / OpenClaw
-/// 那些「目录声明了 image 才写 input」的配置会**把已装客户的识图能力悄悄摘掉** ——
-/// 界面看不出任何变化，客户只会觉得"以前能发图现在不行了"。
-/// 网关侧旧名仍然 serving 成同一个模型（实测 200、返回 model=deepseek-flash），所以只影响
-/// 我们自己的能力判定，别名只用于**查询归一**，不改用户已选中的模型字符串。
-fn legacy_alias(id: &str) -> &str {
-    match id {
-        "deepseek-v4-flash" | "deepseek-v4.1-flash" => "deepseek-flash",
-        _ => id,
+/// 2026-11-21 把默认名从 `deepseek-v4-flash` 换成官方主线名 `deepseek-flash`，只换了新装默认、
+/// 没搬存量：客户机会话里钉着旧字符串，而 provider 配置只登记一条 → DSH 在本地就抛
+/// `no configured model`，请求根本没发出去（2026-11-24「盘前咨询」事故）。
+///
+/// 教训不是「哪个名字更好」，而是**客户端不该把名字当身份**：网关三种写法 serving 成同一个模型，
+/// 所以这里不写死任何方向，只按「目录里实际有哪一条」来归一 —— 以后再改名也不会半边世界。
+const FLASH_FAMILY: [&str; 3] = ["deepseek-v4-flash", "deepseek-v4.1-flash", "deepseek-flash"];
+
+/// 把任意一种写法归一成目录里那一条（目录里没有同族条目就原样返回，绝不瞎改别家的名字）。
+pub fn canonical(model_id: &str) -> String {
+    let id = model_id.trim();
+    if !FLASH_FAMILY.contains(&id) {
+        return id.to_string();
     }
+    let cat = catalog();
+    for item in cat.catalog.groups.iter().flat_map(|g| g.items.iter()) {
+        if FLASH_FAMILY.contains(&item.id.as_str()) {
+            return item.id.clone();
+        }
+    }
+    id.to_string()
+}
+
+/// 同一个模型的全部写法（目录那条在前，其余顺手排上）。**写配置时整组登记**：
+/// 客户机上任何一处钉着其中任何一个写法，引擎查表都能命中，不会再抛 UNKNOWN_MODEL。
+/// 少登记一个，那批客户机就认为「模型不存在」→ 一条请求都发不出去。
+pub fn alias_group(model_id: &str) -> Vec<String> {
+    let prime = canonical(model_id);
+    if !FLASH_FAMILY.contains(&prime.as_str()) {
+        return vec![prime];
+    }
+    let mut out = vec![prime.clone()];
+    for alias in FLASH_FAMILY {
+        if alias != prime {
+            out.push(alias.to_string());
+        }
+    }
+    out
 }
 
 /// 开箱即用的默认模型。
@@ -452,6 +479,16 @@ mod tests {
     }
 
     #[test]
+    fn embedded_revision_ignores_a_same_version_cached_catalog() {
+        crate::testsandbox::with_sandbox("model-catalog-revision", &[], |root| {
+            let path = root.join("demo.json");
+            assert!(embedded().version >= 5);
+            write_cache_at(&path, &with_version(5)).unwrap();
+            assert!(read_cache_at(&path, embedded().version).is_none());
+        });
+    }
+
+    #[test]
     fn embedded_json_is_valid() {
         let c = parse_validated(EMBEDDED).expect("内嵌 xiapan-models.json 必须通过校验");
         assert_eq!(c.catalog, CATALOG_NAME);
@@ -485,7 +522,10 @@ mod tests {
             assert!(!ids.contains(&id), "{id} 不在这 3 个里");
             assert!(!accepts_image(id), "{id} 不在目录里，不许声明 image");
         }
-        assert_eq!(embedded().default, "deepseek-flash", "默认用官方主线名 flash（内部即 V4.1 Flash，2026-11-21 实测 200）");
+        assert_eq!(
+            embedded().default, "deepseek-flash",
+            "目录默认一个字都不改：事故不是名字选错，而是客户端把名字当身份。修法是「整组登记 + 出口归一」，不是换名字（2026-11-24 会审结论）"
+        );
         assert_eq!(embedded().strong, "deepseek-v4-pro");
         // 海外贵档整组下架后，目录里不该再有 pricey 组
         let pricey: Vec<&str> = embedded().groups.iter().filter(|g| g.pricey).flat_map(|g| g.items.iter()).map(|i| i.id.as_str()).collect();
@@ -508,15 +548,19 @@ mod tests {
         assert_eq!(by_id("gpt-image-2.5-flare").verified, "2026-10-04", "verified 只写真实测过的日期");
     }
 
-    /// 旧模型名不能因为换了默认名就丢掉「能看图」的判定（存量客户机的配置里写着旧名）。
+    /// 同一个模型的其它写法都要能看图，并且都能归一到目录里那一条（存量会话可能钉着任一个）。
     #[test]
-    fn accepts_image_keeps_legacy_flash_alias() {
-        assert!(accepts_image("deepseek-flash"), "新默认名必须能看图");
-        assert!(accepts_image("deepseek-v4-flash"), "存量配置里的旧名也要能看图");
-        assert!(accepts_image("deepseek-v4.1-flash"), "过渡期写法同样认");
-        // 别名只作用于查询：目录里**不许**多出一份旧名条目（术语/选型仍只有一份真相源）。
+    fn accepts_image_keeps_flash_aliases() {
+        for id in ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4.1-flash"] {
+            assert!(accepts_image(id), "{id} 是同一个模型的写法，必须能看图");
+            assert_eq!(canonical(id), "deepseek-flash", "{id} 必须归一到目录里那一条（目录当前是 flash）");
+        }
+        // 目录里**只留一条**（术语/选型仍只有一份真相源），别名不进目录。
         let ids: Vec<&str> = embedded().groups.iter().flat_map(|g| g.items.iter()).map(|i| i.id.as_str()).collect();
-        assert!(!ids.contains(&"deepseek-v4-flash"), "目录不许保留旧名条目：{ids:?}");
+        assert_eq!(ids, vec!["deepseek-flash", "deepseek-v4-pro", "kimi-k3"], "别名单列会让下拉变噪音：{ids:?}");
+        // 别家模型名一个字节都不许被改写
+        assert_eq!(canonical("deepseek/deepseek-flash"), "deepseek/deepseek-flash");
+        assert_eq!(canonical("kimi-k3"), "kimi-k3");
         // 纯文本模型和目录外模型仍不许谎报。
         assert!(!accepts_image("deepseek-v4-pro"));
         assert!(!accepts_image("some-old-flash"));

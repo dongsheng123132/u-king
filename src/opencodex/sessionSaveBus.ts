@@ -1,0 +1,231 @@
+/**
+ * U-Chat 会话保存串行协调器 + 运行/关闭互斥栅栏 + LRU 淘汰期间的轻量内存态（engine / draft）。
+ *
+ * 解决三类问题：
+ * 1. 持久化与归档竞态（P1）：
+ *    - 同一会话的多次 `chat_archive_replace` 按序串行提交（合并等待中的旧快照），
+ *      确保 `Chat.tsx` 只有在「最新一次保存真正落盘成功」后才解除保活；
+ *    - 追踪每个会话的运行状态（`busy`）：会话正在回复/停止收尾中时拒绝归档，
+ *      绝不丢掉流式尾部消息；
+ *    - 关闭归档会话前（`SessionList.tsx`）先调用 `flushSessionBeforeArchive(sid)`：
+ *      立刻挂起 `closing` 阻止新发送、冲刷去抖定时器、挂起 `archiving` 栅栏并等待在途保存全部完成，
+ *      防止卸载清理再把尾部消息写回活跃区 `~/.uking/chats/<sid>.jsonl`。
+ * 2. LRU 淘汰重挂不丢状态（P2）：
+ *    - 空闲会话被 `UWorkspace` 从 DOM 回收后，用户选过的对话引擎（例如「轻助手」）和
+ *      未发送草稿（轻助手与 Claude/Codex 面板各自独立）保存在内存 Map 里，切回重挂时原样恢复。
+ */
+import { invoke } from "@tauri-apps/api/core";
+import type { Engine } from "./types";
+
+type SessionUiState = {
+  engine?: Engine;
+  draft?: string;
+  panelDraft?: string;
+};
+
+type QueuedBatch = {
+  seq: number;
+  items: unknown[];
+};
+
+type SaveSlot = {
+  /** 当前正在执行（或排队）的写链尾部 Promise。 */
+  chain: Promise<void>;
+  /** 递增序号：每次 enqueue 分配一个新序号。 */
+  seq: number;
+  /** 最近一次已经落盘成功的序号。 */
+  persistedSeq: number;
+  /** 等待下一轮落盘的最新快照（合并期间多次变更，避免写放大）。 */
+  queued: QueuedBatch | null;
+  /** 注册在挂载组件上的去抖冲刷器：归档前调用它把去抖区里的最新消息立即送入保存队列。 */
+  flusher: (() => Promise<boolean>) | null;
+  /** 是否正在回复或停止收尾中：为 true 时拒绝归档。 */
+  busy: boolean;
+  /** 正在执行归档冲刷（阻塞新发送），防止冲刷窗口期并发开新一轮。 */
+  closing: boolean;
+  /** 是否已进入归档提交态：为 true 时拒绝新的落盘，防止归档后卸载清理把活跃文件重新建出来。 */
+  archiving: boolean;
+};
+
+export type ArchivePrepResult = "ok" | "busy" | "save_failed";
+
+const saveSlots = new Map<string, SaveSlot>();
+const uiStates = new Map<string, SessionUiState>();
+
+function getSlot(sid: string): SaveSlot {
+  let slot = saveSlots.get(sid);
+  if (!slot) {
+    slot = {
+      chain: Promise.resolve(),
+      seq: 0,
+      persistedSeq: 0,
+      queued: null,
+      flusher: null,
+      busy: false,
+      closing: false,
+      archiving: false,
+    };
+    saveSlots.set(sid, slot);
+  }
+  return slot;
+}
+
+/** 同步更新会话是否正忙（运行中 / 停止收尾中 / 排队待发中）。 */
+export function setSessionBusy(sid: string, busy: boolean): void {
+  const slot = getSlot(sid);
+  slot.busy = busy;
+}
+
+/** 查询会话当前是否正忙（阻止归档）。 */
+export function isSessionBusy(sid: string): boolean {
+  return saveSlots.get(sid)?.busy ?? false;
+}
+
+/** 查询会话是否已进入关闭/归档栅栏（阻止新发送）。 */
+export function isSessionClosing(sid: string): boolean {
+  const slot = saveSlots.get(sid);
+  return Boolean(slot && (slot.closing || slot.archiving));
+}
+
+/**
+ * 串行提交一次会话快照到 `chat_archive_replace`。
+ * 返回 Promise 在包含本次（或更新）快照的落盘完成后 resolve（成功 true / 失败或被归档拦下 false）。
+ */
+export function enqueueSessionSave(sid: string, items: unknown[]): Promise<boolean> {
+  const slot = getSlot(sid);
+  if (slot.archiving || items.length === 0) return Promise.resolve(false);
+
+  const seq = ++slot.seq;
+  slot.queued = { seq, items };
+
+  const run = slot.chain.then(async () => {
+    // 若先前合并写入已经成功落盘到 >= seq 的快照，本次直接视为成功。
+    if (slot.persistedSeq >= seq) return true;
+    const batch = slot.queued;
+    slot.queued = null;
+    if (!batch || batch.items.length === 0) {
+      return slot.persistedSeq >= seq;
+    }
+    try {
+      await invoke("chat_archive_replace", { sessionId: sid, items: batch.items });
+      slot.persistedSeq = Math.max(slot.persistedSeq, batch.seq);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  slot.chain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+
+  return run;
+}
+
+/** 注册当前挂载 Chat 实例的去抖冲刷函数，返回注销函数。 */
+export function registerSessionFlusher(sid: string, flusher: () => Promise<boolean>): () => void {
+  const slot = getSlot(sid);
+  slot.flusher = flusher;
+  return () => {
+    if (slot.flusher === flusher) slot.flusher = null;
+  };
+}
+
+/**
+ * 归档会话前调用：
+ * 1. 若会话正忙或已处于归档流程，直接返回 `"busy"` 拒绝归档，绝不截断正在生成的流式尾部；
+ * 2. 立即挂起 `closing = true` 拦截新发送，随后冲刷仍在 500ms 去抖中的最终快照；
+ * 3. 挂起 `archiving = true` 阻止随后的卸载清理再往活跃区回写，并等待全部在途保存真正落盘完成；
+ * 4. 若冲刷期间发生失败，解除全部栅栏并返回 `"save_failed"`。
+ */
+export async function flushSessionBeforeArchive(sid: string): Promise<ArchivePrepResult> {
+  const slot = getSlot(sid);
+  if (slot.busy || slot.closing || slot.archiving) return "busy";
+
+  slot.closing = true;
+  let flushPromise: Promise<boolean> | null = null;
+  if (slot.flusher) {
+    try {
+      flushPromise = slot.flusher();
+    } catch {
+      flushPromise = Promise.resolve(false);
+    }
+  }
+  const targetSeq = slot.seq;
+  slot.archiving = true;
+
+  let flushedOk = true;
+  if (flushPromise) {
+    try {
+      flushedOk = await flushPromise;
+    } catch {
+      flushedOk = false;
+    }
+  }
+  await slot.chain;
+  slot.queued = null;
+
+  if (!flushedOk || slot.persistedSeq < targetSeq) {
+    slot.closing = false;
+    slot.archiving = false;
+    return "save_failed";
+  }
+  return "ok";
+}
+
+/** 归档失败（保留原卡片）或会话从归档恢复时解除栅栏。 */
+export function releaseSessionArchiveLock(sid: string): void {
+  const slot = saveSlots.get(sid);
+  if (slot) {
+    slot.closing = false;
+    slot.archiving = false;
+    slot.seq = 0;
+    slot.persistedSeq = 0;
+    slot.queued = null;
+  }
+}
+
+/** ChatPanel 的草稿按 `${sid}-${engine}` 存（见 Chat.tsx 里 `taskId={`${sessionId}-${engine}`}`），
+ *  而清理方只拿到裸 sid —— 不按引擎后缀再扫一遍，Claude/Codex 的草稿就会残留到同 id 的新会话。 */
+const PANEL_ENGINES = ["claude", "codex"] as const;
+function dropPanelUiStates(sid: string): void {
+  for (const engine of PANEL_ENGINES) uiStates.delete(`${sid}-${engine}`);
+}
+
+/** 仅清理 LRU 内存态（保留 archiving 栅栏，直到组件彻底卸载/会话恢复或销毁）。 */
+export function clearSessionUiState(sid: string): void {
+  uiStates.delete(sid);
+  dropPanelUiStates(sid);
+}
+
+/** 彻底删除（purge）后释放该会话的全部内存槽位。 */
+export function clearSessionMemory(sid: string): void {
+  const slot = saveSlots.get(sid);
+  if (slot) {
+    slot.flusher = null;
+    slot.queued = null;
+    slot.busy = false;
+    slot.closing = false;
+    slot.archiving = false;
+    saveSlots.delete(sid);
+  }
+  uiStates.delete(sid);
+  dropPanelUiStates(sid);
+}
+
+/** 读取会话在 LRU 淘汰前暂存的引擎和草稿。 */
+export function getSessionUiState(sid: string): SessionUiState {
+  return uiStates.get(sid) ?? {};
+}
+
+/** 更新会话在 LRU 淘汰期间需保留的引擎或草稿。 */
+export function patchSessionUiState(sid: string, patch: SessionUiState): void {
+  const prev = uiStates.get(sid) ?? {};
+  const next: SessionUiState = { ...prev, ...patch };
+  if ((!next.engine || next.engine === "claude") && !next.draft && !next.panelDraft) {
+    uiStates.delete(sid);
+  } else {
+    uiStates.set(sid, next);
+  }
+}

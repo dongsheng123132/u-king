@@ -51,7 +51,7 @@ import { useViewport } from "../lib/useViewport";
  * 客户选的是「我要干什么」，不该是「我要用哪个 AI」。
  */
 export type Best = { engine: Engine; why: string };
-type Quick = { label: string; template: string; icon: typeof FileText; best?: Best };
+type Quick = { label: string; desc?: string; template: string; icon: typeof FileText; best?: Best };
 
 /** 作图/出片：轻助手的原生工具一步到位。 */
 const BEST_DRAW: Best = { engine: "uking", why: "自带出图/出片工具，一步出成果、直接进右边预览" };
@@ -145,9 +145,9 @@ export const ALL_QUICK: { scene: string; label: string; template: string; best?:
  * 做（做幻灯片）：能拿到真文件，是「这软件值不值」最直观的一次交付。
  */
 const PICKED: Quick[] = [
-  { label: "装 AI 工具", template: "帮我安装这个 AI 工具：", icon: Download },
-  { label: "写周报", template: "帮我写这周的周报，我的工作是：", icon: FileText },
-  { label: "做幻灯片", template: "把这份内容做成幻灯片：", icon: Presentation, best: BEST_OFFICE },
+  { label: "装 AI 工具", desc: "一句话自动检测并装好", template: "帮我安装这个 AI 工具：", icon: Download },
+  { label: "写周报", desc: "梳理要点、润色成稿", template: "帮我写这周的周报，我的工作是：", icon: FileText },
+  { label: "做幻灯片", desc: "直接产出可打开的文件", template: "把这份内容做成幻灯片：", icon: Presentation, best: BEST_OFFICE },
 ];
 
 export function QuickPrompts({ onPick, className }: {
@@ -156,28 +156,52 @@ export function QuickPrompts({ onPick, className }: {
   className?: string;
 }) {
   const { t } = useI18n();
-  // 矮屏（见 lib/useViewport.ts）：这三个胶囊在 1366×768 上也不是零成本，跟着收高度。
+  // 矮屏（见 lib/useViewport.ts）：这三个卡片在 1366×768 上收成紧凑胶囊。
   const { short } = useViewport();
 
-  return (
-    /* 靠左（2026-08-18 客户改口：「起手词还是靠左边吧」）。
-       输入框本身是一整块卡片、左边缘就是内容起点，起手词靠左才跟它同一条基线。 */
-    <div className={cn(short ? "space-y-1" : "space-y-2", className)}>
-      <div className="flex items-center gap-1.5 flex-wrap">
-        {PICKED.map(({ label, template, icon: Icon, best }) => (
-          <button
-            key={label}
-            onClick={() => onPick(t(template), best)}
-            title={t(template)}
-            className={cn(
-              "inline-flex items-center gap-1 px-2.5 rounded-full bg-bg-1 border border-white/[0.08] text-[11px] text-ink-2 hover:border-accent/40 hover:text-ink-0",
-              short ? "h-6" : "h-7",
-            )}
-          >
-            <Icon size={12} className="text-accent/80" /> {t(label)}
-          </button>
-        ))}
+  if (short) {
+    return (
+      <div className={cn("space-y-1", className)}>
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {PICKED.map(({ label, template, icon: Icon, best }) => (
+            <button
+              key={label}
+              onClick={() => onPick(t(template), best)}
+              title={t(template)}
+              className="inline-flex items-center gap-1.5 h-7 px-3 rounded-full bg-bg-2 border border-white/[0.08] shadow-card text-[11.5px] text-ink-2 hover:border-accent/40 hover:text-ink-0 transition-colors"
+            >
+              <Icon size={12} className="text-accent" /> {t(label)}
+            </button>
+          ))}
+        </div>
       </div>
+    );
+  }
+
+  return (
+    <div className={cn("grid grid-cols-1 sm:grid-cols-3 gap-2", className)}>
+      {PICKED.map(({ label, desc, template, icon: Icon, best }) => (
+        <button
+          key={label}
+          onClick={() => onPick(t(template), best)}
+          title={t(template)}
+          className="group flex items-start gap-2.5 p-2.5 rounded-xl bg-bg-2/90 border border-white/[0.08] text-left shadow-card hover:border-accent/40 hover:bg-bg-2 transition-all"
+        >
+          <span className="shrink-0 grid place-items-center w-7 h-7 rounded-lg bg-accent/[0.10] text-accent group-hover:bg-accent/[0.16] transition-colors">
+            <Icon size={14} />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[12px] font-semibold text-ink-1 group-hover:text-ink-0 truncate">
+              {t(label)}
+            </span>
+            {desc && (
+              <span className="block text-[11px] text-ink-3 truncate mt-0.5">
+                {t(desc)}
+              </span>
+            )}
+          </span>
+        </button>
+      ))}
     </div>
   );
 }

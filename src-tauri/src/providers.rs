@@ -355,6 +355,33 @@ pub fn delegation_env(api_key: &str) -> Vec<(String, String)> {
     v
 }
 
+/// 小到「连一句招呼都放不下」的上下文上限阈值。**只做提示，不据此改任何配置。**
+///
+/// 参照：真实一轮的系统提示 + 技能清单 + CLAUDE.md 通常 1 万 token 上下 —— 4000 这种值
+/// 会让每个会话在发请求前就被 Claude Code 本地判死（2026-11-23 实拍，`Prompt is too long`）。
+pub const LOW_CONTEXT_TOKENS: u32 = 32_000;
+
+/// 只读探针：`~/.claude/settings.json` 里是不是被人写死了一个很小的上下文上限。
+///
+/// 返回 `(文件路径, 键名, 原值)`，**只读、不改** —— 那个值是用户的配置，U-King 这边
+/// 只负责在他撞上 `Prompt is too long` 时说清楚是它、在哪，不做静默修正
+/// （[`apply_claude`] 的「用户自配的键让路」是同一条纪律）。
+///
+/// 读不到 / 解析不了 / 值是正常大小 → `None`（**不许把「没看到」说成「没问题」**，
+/// 调用方拿 None 时保持原来的报错行为）。
+pub fn claude_context_limit_probe() -> Option<(String, String, String)> {
+    let path = claude_settings_path();
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let val = v.get("env")?.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")?.as_str()?;
+    let n: u32 = val.trim().parse().ok()?;
+    if n >= LOW_CONTEXT_TOKENS {
+        return None;
+    }
+    // 回**原值**（不 trim）：界面上要给客户看的就是文件里那一串，方便他对着一字不差地改。
+    Some((path.display().to_string(), "CLAUDE_CODE_MAX_CONTEXT_TOKENS".into(), val.to_string()))
+}
+
 /// 这一轮（对某个大脑）是不是虾盘云委托：`delegation_env` 对**这个工具**真注了 env 才算。
 ///
 /// 🔴 判据必须按工具分开 —— `delegation_env` 返回的列表是 claude 半边 + codex 半边拼的，
@@ -544,7 +571,9 @@ fn custom_providers_path() -> PathBuf {
 /// 并过滤掉与内置同 id 的项（防止用户文件覆盖虾盘云等预置）。
 fn read_custom_providers() -> Vec<ProviderPreset> {
     let builtin_ids: Vec<String> = builtin_providers().into_iter().map(|p| p.id).collect();
-    let Ok(s) = std::fs::read_to_string(custom_providers_path()) else {
+    let path = custom_providers_path();
+    restrict_credential_permissions(&path);
+    let Ok(s) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
     let mut list: Vec<ProviderPreset> = serde_json::from_str(&s).unwrap_or_default();
@@ -584,13 +613,8 @@ fn read_custom_providers() -> Vec<ProviderPreset> {
 /// 写回自定义 provider 列表（原子写：temp + rename）。
 fn write_custom_providers(list: &[ProviderPreset]) -> Result<(), String> {
     let path = custom_providers_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("创建 .uking 目录失败: {e}"))?;
-    }
-    let tmp = path.with_extension("json.tmp");
     let body = serde_json::to_string_pretty(list).map_err(|e| format!("序列化失败: {e}"))?;
-    std::fs::write(&tmp, body).map_err(|e| format!("写 providers.json 失败: {e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("替换 providers.json 失败: {e}"))
+    atomic_write_owner_only(&path, body.as_bytes())
 }
 
 /// slug 化：把名字转成合法的 provider id（只留字母数字和连字符，小写）。
@@ -1021,23 +1045,17 @@ fn dsh_dir() -> PathBuf {
 /// 这期间进程崩溃，或 rename 因为杀软/同步盘占用目标句柄而失败（sharing violation），
 /// 目标文件已经被删掉且没有回滚，客户机上会看到配置文件凭空消失。直接 rename，失败就是
 /// 失败（原文件还在原地，只是没被换成新内容），不会有「文件被删但换不上新的」这个中间态。
-pub(crate) fn atomic_write(path: &PathBuf, data: &[u8]) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {e}"))?;
-    }
-    // 临时名带 pid + 纳秒，避免并发/多实例撞名（无 rand 依赖，用时间戳）
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let fname = path.file_name().and_then(|f| f.to_str()).unwrap_or("cfg");
-    let tmp = path.with_file_name(format!(".{fname}.uking-tmp.{pid}.{stamp}"));
-    std::fs::write(&tmp, data).map_err(|e| format!("写临时文件失败: {e}"))?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp); // 失败别留垃圾
-        return Err(format!("替换目标文件失败: {e}"));
-    }
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
+    atomic_write_with_mode(path, data, credential_config(path))
+}
+
+fn atomic_write_with_mode(path: &Path, data: &[u8], owner_only: bool) -> Result<(), String> {
+    let staged = StagedConfig::write(path, data, owner_only)?;
+    staged.commit(path)?;
+    verify_config_write(path, data)
+}
+
+fn verify_config_write(path: &Path, data: &[u8]) -> Result<(), String> {
     // 写完回读校验（write-then-verify）。
     //
     // 教训来自 pc-*** / Issue #222 #223 #318 #319 #323：我们把 pip.ini 写坏了（UTF-8 vs cp936），
@@ -1070,15 +1088,32 @@ const BACKUP_RETAIN: usize = 5;
 /// 首次接管前备份「最原始配置」一次（`*.uking-bak`，已有则不覆盖 → 永远保住接管前那一份）。
 /// 同时再追加一份**带时间戳的轮换备份**（`*.uking-bak.<ts>`），保留最近 BACKUP_RETAIN 份，
 /// 这样用户多次切换后仍能回到任意较近的历史态（对齐 cc-switch 的多份轮换，旧实现只有单份会被首份锁死）。
-fn backup_once(path: &PathBuf) {
+fn backup_path(path: &Path) -> Option<PathBuf> {
+    path.file_name()?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("cfg");
+    Some(path.with_extension(format!("{ext}.uking-bak")))
+}
+
+fn copy_config(src: &Path, dest: &Path, credential: bool) -> Result<(), String> {
+    if credential {
+        restrict_credential_permissions(src);
+        let data = std::fs::read(src).map_err(|e| e.to_string())?;
+        atomic_write_with_mode(dest, &data, true)
+    } else {
+        std::fs::copy(src, dest).map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+pub(crate) fn backup_once(path: &Path) {
     if !path.exists() {
         return;
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("cfg");
     // ① 原始锚点备份：只在第一次接管时写，之后永不覆盖
-    let anchor = path.with_extension(format!("{ext}.uking-bak"));
+    let Some(anchor) = backup_path(path) else { return };
+    let credential = credential_config(path);
     if !anchor.exists() {
-        let _ = std::fs::copy(path, &anchor);
+        let _ = copy_config(path, &anchor, credential);
     }
     // ② 轮换备份：每次都追加一份时间戳副本，再清理到最多 BACKUP_RETAIN 份
     let stamp = std::time::SystemTime::now()
@@ -1087,7 +1122,7 @@ fn backup_once(path: &PathBuf) {
         .unwrap_or(0);
     let rolling = path.with_extension(format!("{ext}.uking-bak.{stamp}"));
     if !rolling.exists() {
-        let _ = std::fs::copy(path, &rolling);
+        let _ = copy_config(path, &rolling, credential);
     }
     prune_rolling_backups(path, ext);
 }
@@ -1102,7 +1137,7 @@ fn backup_once(path: &PathBuf) {
 /// 永远匹配不上，于是 `.env` 的轮换备份从不清理（BACKUP_RETAIN=5 形同虚设，实测某客户机上
 /// 已堆积 359 份）。改成从 `path.with_extension(format!("{ext}.uking-bak"))`（跟锚点
 /// 完全一样的构造）反推文件名再加一个点，两处规则不可能再分叉。
-fn prune_rolling_backups(path: &PathBuf, ext: &str) {
+fn prune_rolling_backups(path: &Path, ext: &str) {
     let Some(dir) = path.parent() else { return };
     let Some(anchor_name) = path
         .with_extension(format!("{ext}.uking-bak"))
@@ -1310,6 +1345,15 @@ pub struct ApplyResult {
     pub pi: Option<String>,
 }
 
+impl ApplyResult {
+    pub(crate) fn wrote_config(&self) -> bool {
+        [&self.claude, &self.codex, &self.clawx, &self.hermes, &self.dsh,
+            &self.qwen, &self.crush, &self.opencode, &self.pi]
+            .iter().any(|status| status.is_some())
+    }
+}
+
+
 // ============================================================
 // 当前驱动记录（对齐 cc-switch 的 is_current）
 // ------------------------------------------------------------
@@ -1411,6 +1455,8 @@ pub fn apply_provider(
 ) -> Result<ApplyResult, String> {
     let mut p = preset(provider_id)?;
     let api_key = api_key.trim();
+    let normalized = xiapan_model_override(provider_id, model_override);
+    let model_override = normalized.as_deref();
     pair_provider_endpoints(&mut p, api_key);
     let mut r = ApplyResult {
         claude: None,
@@ -1605,6 +1651,20 @@ pub struct ApplyAllResult {
 ///  - **改哪些** = 用户意图，只有用户知道 —— 他可能就是不想让我们碰他的 Codex。
 ///
 /// 名单只做减法：写进名单也得先通过后端的「真装了吗」探测，不会因为前端说装了就去写。
+pub(crate) fn same_xiapan_model(left: &str, right: &str) -> bool {
+    model_catalog::alias_group(left).iter().any(|alias| alias == right)
+}
+
+fn xiapan_model_override<'a>(provider_id: &str, model: Option<&'a str>) -> Option<std::borrow::Cow<'a, str>> {
+    model.map(|model| {
+        if matches!(provider_id, "xiapan" | "builtin_recharge") {
+            std::borrow::Cow::Owned(model_catalog::canonical(model))
+        } else {
+            std::borrow::Cow::Borrowed(model)
+        }
+    })
+}
+
 pub fn apply_xiapan_everywhere(
     provider_id: &str,
     api_key: &str,
@@ -1619,6 +1679,11 @@ pub fn apply_xiapan_everywhere(
     if only.map(|o| o.is_empty()).unwrap_or(false) {
         return Err("没有选中任何工具".into());
     }
+    // 出口归一：会话里钉着的可能是同一个模型的另一种写法（`deepseek-flash` / `deepseek-v4.1-flash`）。
+    // 不归一就会出现「配置只写一条 + 会话钉着另一个写法」→ 引擎本地抛 UNKNOWN_MODEL，
+    // 请求一个字节都发不出去（2026-11-24 盘前咨询事故）。网关两种写法都认，所以在写配置前统一。
+    let normalized = xiapan_model_override(provider_id, model_override);
+    let model_override = normalized.as_deref();
     let want = |tool: &str| only.map(|o| o.iter().any(|x| x == tool)).unwrap_or(true);
     let mut r = ApplyAllResult::default();
 
@@ -1801,7 +1866,7 @@ pub fn heal_codex_wire_api() {
     // 老的 chat 链路写的是 env_key，新版 Codex 对自定义 provider 不读 auth.json、
     // 只认环境变量 → 换成 experimental_bearer_token，把 key 直接内联。
     if fixed.contains(r#"env_key = "OPENAI_API_KEY""#) {
-        if let Some(key) = std::fs::read_to_string(codex_dir().join("auth.json"))
+        if let Some(key) = read_credential_text(codex_dir().join("auth.json"))
             .ok()
             .and_then(|s| {
                 s.split("\"OPENAI_API_KEY\"")
@@ -2612,7 +2677,7 @@ fn reset_codex() -> Result<(), String> {
     let cfg = dir.join("config.toml");
     let cfg_bak = dir.join("config.toml.uking-bak");
     if cfg_bak.exists() {
-        std::fs::copy(&cfg_bak, &cfg).map_err(|e| format!("还原 config.toml 失败: {e}"))?;
+        copy_config(&cfg_bak, &cfg, true).map_err(|e| format!("还原 config.toml 失败: {e}"))?;
     } else if cfg.exists() {
         let ours = std::fs::read_to_string(&cfg)
             .map(|s| s.contains("managed by U-King"))
@@ -2626,7 +2691,7 @@ fn reset_codex() -> Result<(), String> {
     let auth = dir.join("auth.json");
     let auth_bak = dir.join("auth.json.uking-bak");
     if auth_bak.exists() {
-        std::fs::copy(&auth_bak, &auth).map_err(|e| format!("还原 auth.json 失败: {e}"))?;
+        copy_config(&auth_bak, &auth, true).map_err(|e| format!("还原 auth.json 失败: {e}"))?;
     } else if auth.exists() {
         // 没备份 = 我们没整体接管过。只把 chat 链路可能 merge 进去的那个键摘掉，
         // 且**只在它确实是一把 key 时**才摘（官方登录时这里是 null，摘了反而破坏结构）。
@@ -2725,6 +2790,7 @@ fn strip_bom(s: &str) -> &str {
 /// 旧落点**不删**（宪法第 10 条：不静默删用户机器上我们没把握的东西），只是从此不再写它。
 /// 返回 `Some(说明)` 表示真搬了一次；`None` = 无需迁移。
 pub fn migrate_hermes_config_from_legacy() -> Option<String> {
+    let _guard = HERMES_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let legacy = crate::installer::hermes_legacy_dir()?;
     let live = hermes_dir();
     // HERMES_HOME 正好指着旧落点（U-Hermes U 盘版等）→ 那它就是真 home，没什么可搬的。
@@ -2760,7 +2826,9 @@ pub fn migrate_hermes_config_from_legacy() -> Option<String> {
     // `migrate_hermes_config_from_legacy` 返回类型是 `Option<String>`，没有 Err 通道，
     // 读取失败时用 `.ok()?` 归入「无需迁移」（跟本函数上面 legacy 侧的 `.ok()?` 同一个写法），
     // 关键效果一致：提前 return，不会走到下面的 backup_once/写盘。
-    let live_cfg_text = read_existing_text_or_empty(std::fs::read_to_string(&live_cfg), &live_cfg).ok()?;
+    let old_cfg = std::fs::read_to_string(&live_cfg);
+    let had_config = old_cfg.is_ok();
+    let live_cfg_text = read_existing_text_or_empty(old_cfg, &live_cfg).ok()?;
     let live_env_file = live.join(".env");
     let live_env_text =
         read_existing_text_or_empty(std::fs::read_to_string(&live_env_file), &live_env_file).ok()?;
@@ -2775,7 +2843,6 @@ pub fn migrate_hermes_config_from_legacy() -> Option<String> {
         return None;
     }
     // ③ 留底后写。用的就是 apply_hermes 那两个写入器，不另起一套。
-    backup_once(&live_cfg);
     let mut new_cfg = set_yaml_model_block(
         &live_cfg_text,
         &model,
@@ -2787,12 +2854,12 @@ pub fn migrate_hermes_config_from_legacy() -> Option<String> {
     );
     // 搬家目标同样要套一层——旧落点若是接的 opencode Zen，端点搬过来后请求头也得跟着搬。
     new_cfg = set_hermes_route_headers(&new_cfg, &base);
-    atomic_write(&live_cfg, new_cfg.as_bytes()).ok()?;
-
-    backup_once(&live_env_file);
     let mut env_text = set_env_var(&live_env_text, "OPENAI_API_KEY", &key);
     env_text = set_env_var(&env_text, "OPENAI_BASE_URL", &base);
-    atomic_write(&live_env_file, env_text.as_bytes()).ok()?;
+    commit_hermes_configs(
+        (&live_cfg, &new_cfg, had_config.then_some(live_cfg_text.as_str())),
+        (&live_env_file, &env_text),
+    ).ok()?;
 
     Some(format!(
         "已把 Hermes 配置从旧落点 {} 迁到 {}（端点 {base}，模型 {model}）",
@@ -2884,6 +2951,34 @@ fn read_env_var(text: &str, key: &str) -> Option<String> {
     found
 }
 
+static HERMES_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 调用方持有 Hermes 配置锁。先备齐两个新文件和回滚文件，再改动活配置。
+fn commit_hermes_configs(
+    (cfg, new_cfg, old_cfg): (&PathBuf, &str, Option<&str>),
+    (env, new_env): (&PathBuf, &str),
+) -> Result<(), String> {
+    let config = StagedConfig::write(cfg, new_cfg.as_bytes(), true)?;
+    let environment = StagedConfig::write(env, new_env.as_bytes(), true)?;
+    let rollback = old_cfg.map(|text| StagedConfig::write(cfg, text.as_bytes(), true)).transpose()?;
+    verify_config_write(&config.0, new_cfg.as_bytes())?;
+    verify_config_write(&environment.0, new_env.as_bytes())?;
+    backup_once(cfg);
+    backup_once(env);
+    config.commit(cfg).map_err(|e| format!("写 Hermes config.yaml 失败：{e}"))?;
+    if let Err(error) = environment.commit(env) {
+        let restored = match rollback {
+            Some(old) => old.commit(cfg),
+            None => std::fs::remove_file(cfg).map_err(|e| e.to_string()),
+        };
+        return Err(match restored {
+            Ok(()) => format!("写 Hermes .env 失败，已还原 config.yaml：{error}"),
+            Err(e) => format!("写 Hermes .env 失败：{error}；还原 config.yaml 也失败：{e}"),
+        });
+    }
+    Ok(())
+}
+
 /// cc-switch 式接管 Hermes 模型：
 /// - `~/.hermes/config.yaml` 设 `model.default` + `model.provider`
 /// - `~/.hermes/auth.json` 的 `credential_pool` 注入一条凭据（虾盘云 OpenAI 兼容端点 + key）
@@ -2894,6 +2989,7 @@ fn apply_hermes(p: &ProviderPreset, key: &str, model: &str) -> Result<(), String
     if key.trim().is_empty() {
         return Err("API Key 不能为空".into());
     }
+    let _guard = HERMES_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = hermes_dir();
     // ⚠️ 端点必须跟 Hermes 的 api_mode 匹配（pc-*** 客户机实锤的 404 根因）：
     // 老配置 `api_mode: anthropic_messages` + OpenAI 端点 → Hermes 请求 {base}/v1/messages
@@ -2904,7 +3000,11 @@ fn apply_hermes(p: &ProviderPreset, key: &str, model: &str) -> Result<(), String
     // 读取失败（非 UTF-8 等）必须拒绝写入，不能退化成空串——否则下面 `set_yaml_model_block`
     // 会拿假的空文件当基线，把客户 config.yaml 里其它字段冲掉（同 apply_codex 的回归钉子）。
     let cfg_path = dir.join("config.yaml");
-    let existing_cfg_text = read_existing_text_or_empty(std::fs::read_to_string(&cfg_path), &cfg_path)?;
+    let old_cfg = std::fs::read_to_string(&cfg_path);
+    let had_config = old_cfg.is_ok();
+    let existing_cfg_text = read_existing_text_or_empty(old_cfg, &cfg_path)?;
+    let env_file = dir.join(".env");
+    let mut env_text = read_existing_text_or_empty(read_credential_text(&env_file), &env_file)?;
     let api_mode = read_hermes_model_key(&existing_cfg_text, "api_mode").unwrap_or_default();
     // 端点和 api_mode 必须成对决定 —— 只定端点、把 api_mode 留给 Hermes 猜，就是本函数
     // 头部注释里那个 `/v1/responses` 500 的成因。下面这个元组是「唯一一处」定这两件事的地方。
@@ -2943,11 +3043,8 @@ fn apply_hermes(p: &ProviderPreset, key: &str, model: &str) -> Result<(), String
     //    ⚠️ **凭据真正从 .env 读**（见 1.5）—— config.yaml.model.api_key Hermes 基本不认：
     //    pc-*** 实锤，config.yaml 写了 api_key 但 .env 没 key 时，Hermes 仍报 `no API key found`。
     //    所以 1.5 的 .env 那步才是命门。
-    let cfg = dir.join("config.yaml");
-    backup_once(&cfg);
-    let mut text = existing_cfg_text.clone();
-    text = set_yaml_model_block(
-        &text,
+    let mut text = set_yaml_model_block(
+        &existing_cfg_text,
         model,
         provider_name,
         &format!("U-King {}", p.name),
@@ -2955,27 +3052,15 @@ fn apply_hermes(p: &ProviderPreset, key: &str, model: &str) -> Result<(), String
         key,
         api_mode_value,
     );
-    // ⚠️ opencode Zen（`opencode.ai/zen/*`）不带 `x-opencode-session` 请求头一律 400
-    // `MissingSessionID`（2026-09-23 实测）。按 base 决定要不要维护这条托管的路由请求头——
-    // 切到别的供应商时会自动清掉，不会带着这个头去打别家端点。
     text = set_hermes_route_headers(&text, &base);
-    atomic_write(&cfg, text.as_bytes()).map_err(|e| format!("写 hermes config.yaml 失败: {e}"))?;
 
-    // 1.5) .env：**真正的凭据路径**，命门所在。provider=custom 时 Hermes 就吃 `.env` 的
-    //   OPENAI_API_KEY / OPENAI_BASE_URL（真机实测仅这两个键即可 → HELLO_OK，无需 DEEPSEEK_* 等）。
-    //   ⚠️ 必须**无条件写**（含 .env 不存在时创建）—— 老代码 `if env_file.exists()` 把没有 .env 的
-    //   干净机整段跳过 → key 一次都没落地 → Hermes 报 `no API key found`（pc-*** 实锤 2026-06-24，
-    //   见 memory uking-hermes-env-key-not-written-bug）。Claude Code 那条路（settings.json env 块）
-    //   无条件写，所以从不坏；Hermes 这条路被这个 exists 闸坑了，是「Hermes 一直就不是好的」的真因。
-    //   atomic_write 写裸字节（无 BOM，python-dotenv 不会把首行键名连 BOM 吞掉）；只改这两个键、保留其它行。
-    let env_file = dir.join(".env");
-    // 读取放在 backup_once 之前：非 UTF-8 等读取失败要整体拒绝（不写、不备份），
-    // 若先备份再发现读不了，就已经留下了一份没意义的备份、跟「不备份」的承诺不一致。
-    let mut env_text = read_existing_text_or_empty(std::fs::read_to_string(&env_file), &env_file)?;
-    backup_once(&env_file); // 不存在 → no-op；存在 → 留底
+    // Hermes 以 .env 为凭据来源，空目录也要生成这一份。
     env_text = set_env_var(&env_text, "OPENAI_API_KEY", key);
     env_text = set_env_var(&env_text, "OPENAI_BASE_URL", &base);
-    atomic_write(&env_file, env_text.as_bytes()).map_err(|e| format!("写 hermes .env 失败: {e}"))?;
+    commit_hermes_configs(
+        (&cfg_path, &text, had_config.then_some(existing_cfg_text.as_str())),
+        (&env_file, &env_text),
+    )?;
 
     // 2) auth.json：best-effort 也往 credential_pool[provider] 写一条（部分 Hermes 版本会读），
     //    但**不是主路径** —— 主路径是 .env 的 OPENAI_*（见 1.5）。写失败不致命。
@@ -3326,6 +3411,7 @@ fn set_hermes_route_headers(text: &str, base: &str) -> String {
 
 /// 还原 Hermes：优先回滚 config.yaml / auth.json / .env 备份；无备份则删我们写的凭据。
 fn reset_hermes() -> Result<(), String> {
+    let _guard = HERMES_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = hermes_dir();
     // .env 也回滚 —— 它才是真正的凭据文件（与 apply_hermes 对称）。
     for name in ["config.yaml", "auth.json", ".env"] {
@@ -3335,7 +3421,7 @@ fn reset_hermes() -> Result<(), String> {
             f.extension().and_then(|e| e.to_str()).unwrap_or("cfg")
         ));
         if bak.exists() {
-            let _ = std::fs::copy(&bak, &f);
+            let _ = copy_config(&bak, &f, true);
         }
     }
     // config.yaml 的备份若没能整份回滚（首次接管前就没有 *.uking-bak），至少把我们自己写的
@@ -3360,51 +3446,150 @@ fn reset_hermes() -> Result<(), String> {
     Ok(())
 }
 
-/// POSIX 上给凭据文件用的 0600 原子写。权限在 temp 创建时就定好，
-/// 不能「先 rename 再 chmod」：DSH 的 watcher 可能在两步之间读到 0644 并拒绝加载。
-#[cfg(unix)]
-fn atomic_write_owner_only(path: &PathBuf, data: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {e}"))?;
-    }
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let fname = path.file_name().and_then(|f| f.to_str()).unwrap_or("credential");
-    let tmp = path.with_file_name(format!(".{fname}.uking-tmp.{}.{}", std::process::id(), stamp));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| format!("创建凭据临时文件失败: {e}"))?;
-    if let Err(e) = file.write_all(data).and_then(|_| file.sync_all()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("写凭据临时文件失败: {e}"));
-    }
-    drop(file);
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("替换凭据文件失败: {e}"));
-    }
-    match std::fs::read(path) {
-        Ok(back) if back == data => Ok(()),
-        Ok(back) => Err(format!(
-            "凭据写完后回读对不上（写入 {} 字节、读回 {} 字节）: {}",
-            data.len(),
-            back.len(),
-            path.display()
-        )),
-        Err(e) => Err(format!("凭据写完后读不回来: {}: {e}", path.display())),
+/// 仅标记可能直接包含凭据的配置，普通状态文件仍沿用默认权限。
+fn credential_config(path: &Path) -> bool {
+    let name = path.file_name().and_then(|v| v.to_str());
+    match name {
+        Some("device.json" | "providers.json" | "auth.json" | ".env" | ".claude.json"
+            | "clawx-providers.json" | "crush.json" | "opencode.json" | "opencode.jsonc"
+            | "auth-profiles.json" | "openclaw.json") => true,
+        Some("settings.json") => path.parent().and_then(Path::file_name)
+            .is_some_and(|dir| matches!(dir.to_str(), Some(".claude" | ".qwen"))),
+        Some("models.json") => path.ends_with("agent/models.json"),
+        Some("config.toml") => path.ends_with(".codex/config.toml"),
+        Some("config.yaml") => path == hermes_dir().join("config.yaml")
+            || crate::installer::hermes_legacy_dir().is_some_and(|dir| path == dir.join("config.yaml")),
+        _ => false,
     }
 }
 
-#[cfg(not(unix))]
-fn atomic_write_owner_only(path: &PathBuf, data: &[u8]) -> Result<(), String> {
-    atomic_write(path, data)
+fn read_credential_text(path: impl AsRef<Path>) -> std::io::Result<String> {
+    let path = path.as_ref();
+    restrict_credential_permissions(path);
+    std::fs::read_to_string(path)
+}
+
+pub(crate) fn restrict_credential_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.is_file() && meta.permissions().mode() & 0o7777 != 0o600 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+#[cfg(unix)]
+pub(crate) fn restrict_existing_driver_credentials() {
+    let mut paths = vec![
+        custom_providers_path(), claude_settings_path(), claude_state_path(),
+        codex_dir().join("auth.json"), codex_dir().join("config.toml"),
+        hermes_dir().join(".env"), hermes_dir().join("auth.json"), hermes_dir().join("config.yaml"),
+        pi_models_path(), qwen_settings_path(), crush_config_path(),
+        opencode_config_path(), opencode_config_path().with_extension("jsonc"), clawx_providers_path(),
+    ];
+    if let Some(legacy) = crate::installer::hermes_legacy_dir() {
+        paths.extend([".env", "config.yaml"].map(|file| legacy.join(file)));
+    }
+    for home in [openclaw_home(), config_home().join(".uking/openclaw")] {
+        let config = home.join("openclaw.json");
+        paths.push(config.clone());
+        paths.push(home.join("openclaw.json.bak"));
+        if let Ok(entries) = std::fs::read_dir(&home) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_str().is_some_and(|name| name
+                    .strip_prefix("openclaw.json.bak.")
+                    .is_some_and(|suffix| suffix.parse::<u64>().is_ok())) {
+                    restrict_credential_permissions(&entry.path());
+                }
+            }
+        }
+        if let Ok(agents) = std::fs::read_dir(home.join("agents")) {
+            for agent in agents.flatten() {
+                if !agent.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let dir = agent.path().join("agent");
+                if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+                    paths.extend(["models.json", "auth-profiles.json", "auth.json"].map(|file| dir.join(file)));
+                    for suffix in ["", "-wal", "-shm", "-journal"] {
+                        restrict_credential_permissions(&dir.join(format!("openclaw-agent.sqlite{suffix}")));
+                    }
+                }
+            }
+        }
+    }
+    for path in paths {
+        restrict_credential_permissions(&path);
+        let (Some(dir), Some(anchor)) = (path.parent(), backup_path(&path)) else { continue };
+        let Some(name) = anchor.file_name().and_then(|name| name.to_str()) else { continue };
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let entry_name = entry.file_name();
+                if entry_name.to_str().is_some_and(|s| s == name
+                    || s.strip_prefix(name).and_then(|s| s.strip_prefix('.'))
+                        .is_some_and(|suffix| suffix.parse::<u64>().is_ok())) {
+                    restrict_credential_permissions(&entry.path());
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn atomic_write_owner_only(path: &Path, data: &[u8]) -> Result<(), String> {
+    atomic_write_with_mode(path, data, true)
+}
+
+/// 可先准备多个配置，再逐项 rename。凭据临时文件创建时即为 0600。
+struct StagedConfig(PathBuf);
+
+impl StagedConfig {
+    fn write(path: &Path, data: &[u8], owner_only: bool) -> Result<Self, String> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {e}"))?;
+        }
+        let fname = path.file_name().and_then(|f| f.to_str()).unwrap_or("cfg");
+        let tmp = path.with_file_name(format!(
+            ".{fname}.uking-tmp.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if owner_only {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).map_err(|e| format!("创建临时文件失败: {e}"))?;
+        let staged = Self(tmp);
+        #[cfg(unix)]
+        if owner_only {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("设置凭据临时文件权限失败: {e}"))?;
+        }
+        file.write_all(data).map_err(|e| format!("写临时文件失败: {e}"))?;
+        if owner_only {
+            file.sync_all().map_err(|e| format!("同步凭据临时文件失败: {e}"))?;
+        }
+        Ok(staged)
+    }
+
+    fn commit(&self, path: &Path) -> Result<(), String> {
+        std::fs::rename(&self.0, path).map_err(|e| format!("替换目标文件失败: {e}"))
+    }
+}
+
+impl Drop for StagedConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 // ============================================================
@@ -3649,16 +3834,29 @@ fn apply_dsh(p: &ProviderPreset, key: &str, model: &str) -> Result<(), String> {
     // 不一定是同一个模型，硬声明就是伪能力。
     // 主模型收不了图（目录里写 text，或目录里根本没有）时什么都不加：DSH 没有 imageModel 兜底，
     // 产品要求 DSH 只做最低限度配置，不额外塞模型。
-    let mut model_entry = json!({ "id": model, "name": model });
-    if route_id == XIAPAN_MANAGED_ACCOUNT && model_catalog::accepts_image(model) {
-        model_entry["input"] = json!(["text", "image"]);
+    // 登记「正式 id + 兼容名」整组：DSH 会把每个会话的模型选择存在自己那儿，
+    // 存量会话可能钉着旧写法；只登记一条时，引擎在本地就抛 UNKNOWN_MODEL，请求发不出去
+    // （2026-11-24 盘前咨询事故）。网关这几个写法都 serving 成同一个模型，多个条目零风险。
+    let mut model_entries: Vec<Value> = Vec::new();
+    let group = if route_id == XIAPAN_MANAGED_ACCOUNT {
+        model_catalog::alias_group(model)
+    } else {
+        // 别家供应商的同名 id 不一定是同一个模型：既不替它登记别名，也不改写它给的名字。
+        vec![model.to_string()]
+    };
+    for id in group {
+        let mut entry = json!({ "id": id, "name": id });
+        if route_id == XIAPAN_MANAGED_ACCOUNT && model_catalog::accepts_image(&id) {
+            entry["input"] = json!(["text", "image"]);
+        }
+        model_entries.push(entry);
     }
     let profile = serde_yaml::to_value(json!({
         "displayName": p.name,
         "apiKeyEnv": DSH_UKING_CREDENTIAL,
         "api": "openai-completions",
         "baseURL": base,
-        "models": [model_entry]
+        "models": model_entries
     }))
     .map_err(|e| format!("生成 DSH provider 配置失败: {e}"))?;
     providers.insert(yaml_key(&route_id), profile);
@@ -3896,7 +4094,7 @@ mod managed_provider_identity_tests {
                 )
                 .unwrap();
 
-                let crush = root.join("LocalAppData").join("crush").join("crush.json");
+                let crush = crush_config_path();
                 std::fs::create_dir_all(crush.parent().unwrap()).unwrap();
                 std::fs::write(
                     &crush,
@@ -4049,14 +4247,14 @@ mod managed_provider_identity_tests {
                 assert_eq!(
                     oc["agents"]["defaults"]["imageModel"]["primary"],
                     format!("{prov}/deepseek-flash"),
-                    "收不了图的主模型必须有 imageModel 兜底到 deepseek-v4-flash"
+                    "收不了图的主模型必须有 imageModel 兜底到目录默认模型（目录当前是 deepseek-flash）"
                 );
 
                 let models = oc["models"]["providers"][prov]["models"].as_array().unwrap();
                 let flash = models
                     .iter()
                     .find(|m| m["id"] == "deepseek-flash")
-                    .expect("deepseek-v4-flash 必须在 provider models 数组里声明，否则 imageModel 引用解析不到");
+                    .expect("兜底模型（目录 default）必须在 provider models 数组里声明，否则 imageModel 引用解析不到");
                 assert_eq!(flash["input"], json!(["text", "image"]), "必须声明能收图");
                 let pro = models
                     .iter()
@@ -4145,9 +4343,9 @@ mod managed_provider_identity_tests {
                     assert_eq!(
                         oc["agents"]["defaults"]["imageModel"]["primary"],
                         "custom-ukingxia/deepseek-flash",
-                        "{id}：imageModel 必须兜底到目录默认模型"
+                        "{id}：imageModel 必须兜底到目录默认模型（目录当前是 deepseek-flash）"
                     );
-                    let flash = models.iter().find(|m| m["id"] == "deepseek-flash").expect("兜底模型必须声明");
+                    let flash = models.iter().find(|m| m["id"] == "deepseek-flash").expect("兜底模型（目录 default）必须声明");
                     assert_eq!(flash["input"], json!(["text", "image"]));
                 },
             );
@@ -4262,6 +4460,40 @@ mod managed_provider_identity_tests {
                 assert_eq!(after, broken, "拒绝写入后原文件必须一个字节都不变");
             },
         );
+    }
+
+    #[test]
+    fn openclaw_credential_write_error_preserves_sqlite_cache() {
+        crate::testsandbox::with_sandbox("openclaw-credential-error", &["ClawX", ".openclaw", ".uking"], |root| {
+            let primary = root.join(".openclaw/agents/main/agent");
+            let secondary = root.join(".uking/openclaw/agents/main/agent");
+            let caches = [
+                primary.join("openclaw-agent.sqlite"),
+                secondary.join("openclaw-agent.sqlite-wal"),
+            ];
+            for agent in [&primary, &secondary] {
+                std::fs::create_dir_all(agent).unwrap();
+            }
+            for cache in &caches {
+                std::fs::write(cache, b"demo").unwrap();
+            }
+            let model_file = secondary.join("models.json");
+            let auth_file = secondary.join("auth-profiles.json");
+            let preset = custom("custom-demo", "Demo", "https://example.com/v1");
+            let configure = || apply_clawx(&preset, "demo", "demo");
+            for blocked in [&model_file, &auth_file] {
+                std::fs::create_dir(blocked).unwrap();
+                let error = configure().unwrap_err();
+                assert!(error.contains(blocked.file_name().unwrap().to_str().unwrap()), "{error}");
+                for cache in &caches {
+                    assert_eq!(std::fs::read(cache).unwrap(), b"demo");
+                }
+                std::fs::remove_dir(blocked).unwrap();
+            }
+            configure().unwrap();
+            assert!(model_file.is_file() && auth_file.is_file());
+            assert!(caches.iter().all(|cache| !cache.exists()));
+        });
     }
 
     /// 2026-09 会审 medium#3：`ensure_openclaw_text_commands` 是个「尽力而为」的小补丁
@@ -4559,15 +4791,29 @@ mod pi_provider_tests {
         });
     }
 
-    /// 🔴 **带注释的 jsonc = 我们看不见 → 必须报「不知道」，不许猜成「生效了」。**
-    /// 空结果有两义（没查 / 查了没有），把「没查」渲染成绿勾就是又一份假绿。
     #[test]
     fn effective_config_opencode_says_unknown_when_it_cannot_see() {
         crate::testsandbox::with_sandbox("eff-oc-blind", &[".uking"], |root| {
             let dir = root.join(".config").join("opencode");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("opencode.json"), r#"{"model":"uking-xiapan/m"}"#).unwrap();
-            std::fs::write(dir.join("opencode.jsonc"), "{\n // 注释\n \"model\": \"x/y\"\n}").unwrap();
+            let overlay = dir.join("opencode.jsonc");
+            std::fs::write(&overlay, r#"{
+                // Override the model.
+                "model": "example/model",
+                "provider": {"example": {"options": {"baseURL": "https://example.com/a/*b*/,]",},},},
+                /* Preserve punctuation inside strings. */
+            }"#).unwrap();
+            let config = effective_config("opencode");
+            assert!(config.readable);
+            assert_eq!(config.provider_key.as_deref(), Some("example"));
+            assert_eq!(config.base_url.as_deref(), Some("https://example.com/a/*b*/,]"));
+            assert!(parse_opencode_jsonc(r#"{"demo":"quote: \" // /* , ]",}"#).is_some());
+            assert!(parse_opencode_jsonc("[1,,]").is_none());
+
+            std::fs::write(&overlay, "{ /* unterminated").unwrap();
+            record_active_driver("opencode", "xiapan");
+            assert!(!driver_status().active.contains_key("opencode"));
 
             let e = effective_config("opencode");
             assert!(!e.readable, "解析不动却报了 readable —— 这就是「报告是对的，世界是坏的」");
@@ -4943,16 +5189,21 @@ mod dsh_provider_tests {
             apply_dsh(&p, "sk-device-secret", "deepseek-flash").unwrap();
 
             let models = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
-            assert_eq!(models.len(), 1, "只该写主模型这一条，不额外塞模型：{models:?}");
+            // 主模型 + 同一个模型的兼容写法各一条：客户机的会话可能钉着其中任一写法，
+            // 只写一条时引擎会在本地抛 UNKNOWN_MODEL（2026-11-24 事故）。
+            let ids: Vec<Option<&str>> = models.iter().map(|m| at(m, &["id"]).and_then(YamlValue::as_str)).collect();
             assert_eq!(
-                at(&models[0], &["id"]).and_then(YamlValue::as_str),
-                Some("deepseek-flash")
+                ids,
+                vec![Some("deepseek-flash"), Some("deepseek-v4-flash"), Some("deepseek-v4.1-flash")],
+                "目录那条在前，三种对外发过的写法都必须在册（DSH 会话可能钉着任一个）：{models:?}"
             );
-            assert_eq!(
-                model_input(&models[0]),
-                Some(vec!["text".to_string(), "image".to_string()]),
-                "虾盘云 flash 必须声明能收图：{models:?}",
-            );
+            for m in &models {
+                assert_eq!(
+                    model_input(m),
+                    Some(vec!["text".to_string(), "image".to_string()]),
+                    "虾盘云 flash 必须声明能收图：{models:?}",
+                );
+            }
         });
     }
 
@@ -4987,8 +5238,12 @@ mod dsh_provider_tests {
             for id in ["kimi-k3", "deepseek-flash"] {
                 apply_dsh(&p, "sk-device-secret", id).unwrap();
                 let models = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
-                assert_eq!(models.len(), 1, "{id}: {models:?}");
-                assert_eq!(model_input(&models[0]), image_input, "{id} 目录里收图，必须声明：{models:?}");
+                // 只有 flash 家族有第二种写法（主模型 + 兼容名），其它模型严格一条。
+                let expect = model_catalog::alias_group(id).len();
+                assert_eq!(models.len(), expect, "{id}: {models:?}");
+                for m in &models {
+                    assert_eq!(model_input(m), image_input, "{id} 目录里收图，必须声明：{models:?}");
+                }
             }
             for id in ["deepseek-v4-pro", "qwen3.7-max", "glm-5.3", "glm-5.3-flash", "some-user-typed-model"] {
                 apply_dsh(&p, "sk-device-secret", id).unwrap();
@@ -5048,8 +5303,10 @@ mod dsh_provider_tests {
             apply_dsh(&p, "sk-b", "deepseek-flash").unwrap();
             let again = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
             assert_eq!(again, first, "重复 apply 不许改变 models 内容");
-            assert_eq!(again.len(), 1);
-            assert_eq!(model_input(&again[0]), image_input, "input 不许重复或变形：{again:?}");
+            assert_eq!(again.len(), 3, "正式 id + 两个曾发过的写法：{again:?}");
+            for m in &again {
+                assert_eq!(model_input(m), image_input, "input 不许重复或变形：{again:?}");
+            }
 
             apply_dsh(&p, "sk-b", "deepseek-v4-pro").unwrap();
             let pro = dsh_route_models(&settings_path, LEGACY_UKING_PROVIDER_ID);
@@ -5517,13 +5774,15 @@ fn apply_pi(p: &ProviderPreset, key: &str, model: &str) -> Result<(), String> {
             // 这个开关在不触发时**零副作用**（pi 照常发 system 角色），所以无条件写死。
             // 2026-08-04 本机实测：加 reasoning 不加 compat → 400；加了 compat → 正常回话。
             "compat": { "supportsDeveloperRole": false },
-            "models": [{
-                "id": model,
-                "name": model,
+            // 同样登记整组写法：pi 的 settings.json 里 defaultModel 可能是另一个写法，
+            // 只登记一条 → pi 侧报「provider 里没有这个模型」，一句请求都发不出。
+            "models": (if managed_provider_id(p) == XIAPAN_MANAGED_ACCOUNT { model_catalog::alias_group(model) } else { vec![model.to_string()] }).into_iter().map(|id| serde_json::json!({
+                "id": id,
+                "name": id,
                 "input": ["text"],
                 "contextWindow": 131072,
                 "maxTokens": 8192,
-            }],
+            })).collect::<Vec<_>>(),
         }),
     );
     let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
@@ -5743,7 +6002,7 @@ fn restore_backup(f: &std::path::Path) -> bool {
         "{}.uking-bak",
         f.extension().and_then(|e| e.to_str()).unwrap_or("cfg")
     ));
-    bak.exists() && std::fs::copy(&bak, f).is_ok()
+    bak.exists() && copy_config(&bak, f, credential_config(f)).is_ok()
 }
 
 /// ClawX 4.x 真实配置文件（schemaVersion 2）。ClawX 是 Electron 应用，配置落在各平台的
@@ -5963,9 +6222,7 @@ fn apply_clawx(p: &ProviderPreset, key: &str, model: &str) -> Result<(), String>
     // clawx-providers.json 只管 ClawX 的「聊天 provider 选择」，但 ClawX 跑 agent/gateway 时
     // 走的是 ~/.openclaw 的 openclaw.json + agents/<id>/agent/{models,auth-profiles}.json。
     // 这三处不写，agent 找不到 provider 定义就 fallback 到默认 openai → 报缺 key。
-    // best-effort：写不动不让整次 ClawX 切换失败（agent 层是附加项）。
-    let _ = apply_openclaw_agent(&acct_id, &base, key, model);
-    Ok(())
+    apply_openclaw_agent(&acct_id, &base, key, model)
 }
 
 /// OpenClaw **agent 层** provider 键 —— **必须等于 ClawX 从账号 id 派生的键**。
@@ -6089,8 +6346,15 @@ fn apply_openclaw_agent(account_id: &str, base: &str, key: &str, model: &str) ->
     //  ② `~/.uking/openclaw`   —— U-King 终端(term.rs)起 openclaw cli 时把 OPENCLAW_HOME 指到这（CLI 路径）
     // 历史 bug（2026-07-20 客户实锤 + 三 home 对比实证）：只写 ①，PTY 里的 openclaw cli 读 ② = 空配置
     // → 打开报「未配置」弹 setup 安全墙。两份都写齐，openclaw cli 才能「打开即对话」（对齐 hermes）。
+    let mut agent_dirs = Vec::new();
     for home in [openclaw_home(), config_home().join(".uking").join("openclaw")] {
-        apply_openclaw_agent_to_home(&home, account_id, base, key, model)?;
+        agent_dirs.extend(apply_openclaw_agent_to_home(&home, account_id, base, key, model)?);
+    }
+    // Invalidate SQLite only after both homes have persisted both credential files for every agent.
+    for adir in agent_dirs {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(adir.join(format!("openclaw-agent.sqlite{suffix}")));
+        }
     }
     Ok(())
 }
@@ -6101,7 +6365,7 @@ fn apply_openclaw_agent_to_home(
     base: &str,
     key: &str,
     model: &str,
-) -> Result<(), String> {
+) -> Result<Vec<PathBuf>, String> {
     let prov_owned = clawx_agent_provider_key(account_id);
     let prov = prov_owned.as_str();
     let model_entry = json!({ "id": model, "name": model });
@@ -6262,9 +6526,7 @@ fn apply_openclaw_agent_to_home(
             w.entry("lastRunAt").or_insert_with(|| json!(now_iso8601()));
         }
     }
-    backup_once(&oc_path);
-    atomic_write(&oc_path, serde_json::to_string_pretty(&oc).unwrap().as_bytes())
-        .map_err(|e| format!("写 openclaw.json 失败: {e}"))?;
+    crate::installer::write_openclaw_config(&oc_path, serde_json::to_string_pretty(&oc).unwrap().as_bytes())?;
 
     let _ = ensure_openclaw_text_commands();
 
@@ -6281,23 +6543,13 @@ fn apply_openclaw_agent_to_home(
     if agent_ids.is_empty() {
         agent_ids.push("main".into());
     }
-    for id in agent_ids {
-        let adir = agents_dir.join(&id).join("agent");
-        if std::fs::create_dir_all(&adir).is_err() {
-            continue;
-        }
-        // ② models.json
-        write_agent_models_json(&adir.join("models.json"), prov, base, key, &provider_models);
-        // ③ auth-profiles.json
-        write_agent_auth_profiles(&adir.join("auth-profiles.json"), prov, key);
-        // ④ 清掉 agent 的 sqlite auth 缓存（含 wal/shm），逼它下次启动从上面的
-        //    auth-profiles.json（portable static auth）重新导入 —— 否则旧的脏 profile
-        //    （如裸 "uking"）会残留在 sqlite 里，孤儿照旧出现。
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let _ = std::fs::remove_file(adir.join(format!("openclaw-agent.sqlite{suffix}")));
-        }
+    let agent_dirs: Vec<_> = agent_ids.iter().map(|id| agents_dir.join(id).join("agent")).collect();
+    for adir in &agent_dirs {
+        std::fs::create_dir_all(adir).map_err(|e| format!("创建 OpenClaw agent 目录失败：{e}"))?;
+        write_agent_models_json(&adir.join("models.json"), prov, base, key, &provider_models)?;
+        write_agent_auth_profiles(&adir.join("auth-profiles.json"), prov, key)?;
     }
-    Ok(())
+    Ok(agent_dirs)
 }
 
 /// 开 OpenClaw 的 `commands.text`（chat 内 `/skill-name` 斜杠触发技能）。
@@ -6338,14 +6590,12 @@ pub(crate) fn ensure_openclaw_text_commands() -> Result<(), String> {
         }
         commands.insert("text".into(), json!(true));
     }
-    backup_once(&oc_path);
-    atomic_write(&oc_path, serde_json::to_string_pretty(&oc).unwrap().as_bytes())
-        .map_err(|e| format!("写 openclaw.json 失败: {e}"))
+    crate::installer::write_openclaw_config(&oc_path, serde_json::to_string_pretty(&oc).unwrap().as_bytes())
 }
 
 /// 写 agent 的 models.json：providers.<prov> = {baseUrl, api, apiKey, models}。
-/// 合并现有，不动别的 provider。best-effort（失败静默）。
-fn write_agent_models_json(path: &PathBuf, prov: &str, base: &str, key: &str, models: &[Value]) {
+/// 合并现有，不动别的 provider。
+fn write_agent_models_json(path: &PathBuf, prov: &str, base: &str, key: &str, models: &[Value]) -> Result<(), String> {
     let mut root: Value = std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -6353,26 +6603,26 @@ fn write_agent_models_json(path: &PathBuf, prov: &str, base: &str, key: &str, mo
     if !root.is_object() {
         root = json!({ "providers": {} });
     }
-    let obj = root.as_object_mut().unwrap();
+    let obj = root.as_object_mut().ok_or("OpenClaw 凭据必须是 JSON 对象")?;
     let providers = obj.entry("providers").or_insert_with(|| json!({}));
-    if let Some(p) = providers.as_object_mut() {
-        p.retain(|id, _| !is_managed_agent_provider_key(id) || id == prov);
-        p.insert(
-            prov.into(),
-            json!({
-                "baseUrl": base,
-                "api": "openai-completions",
-                "apiKey": key,             // agent models.json 这里放真实 key（ClawX 同款）
-                "timeoutSeconds": OPENCLAW_MODEL_TIMEOUT_SECONDS,
-                "models": models,
-            }),
-        );
-    }
-    let _ = atomic_write(path, serde_json::to_string_pretty(&root).unwrap().as_bytes());
+    let p = providers.as_object_mut().ok_or("OpenClaw 凭据的 providers 字段格式无效")?;
+    p.retain(|id, _| !is_managed_agent_provider_key(id) || id == prov);
+    p.insert(
+        prov.into(),
+        json!({
+            "baseUrl": base,
+            "api": "openai-completions",
+            "apiKey": key,             // agent models.json 这里放真实 key（ClawX 同款）
+            "timeoutSeconds": OPENCLAW_MODEL_TIMEOUT_SECONDS,
+            "models": models,
+        }),
+    );
+    let data = serde_json::to_vec_pretty(&root).map_err(|e| e.to_string())?;
+    atomic_write(path, &data).map_err(|e| format!("写入 OpenClaw agent 凭据失败（{}）：{e}", path.display()))
 }
 
 /// 写 agent 的 auth-profiles.json：profiles["<prov>:default"] + order + lastGood（ClawX 同构）。
-fn write_agent_auth_profiles(path: &PathBuf, prov: &str, key: &str) {
+fn write_agent_auth_profiles(path: &PathBuf, prov: &str, key: &str) -> Result<(), String> {
     let mut root: Value = std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -6380,33 +6630,31 @@ fn write_agent_auth_profiles(path: &PathBuf, prov: &str, key: &str) {
     if !root.is_object() {
         root = json!({ "version": 1, "profiles": {}, "order": {}, "lastGood": {} });
     }
-    let obj = root.as_object_mut().unwrap();
+    let obj = root.as_object_mut().ok_or("OpenClaw 凭据必须是 JSON 对象")?;
     obj.entry("version").or_insert_with(|| json!(1));
     let profile_id = format!("{prov}:default");
 
     let profiles = obj.entry("profiles").or_insert_with(|| json!({}));
-    if let Some(p) = profiles.as_object_mut() {
-        p.retain(|id, _| {
-            id.strip_suffix(":default")
-                .map(|provider| !is_managed_agent_provider_key(provider) || provider == prov)
-                .unwrap_or(true)
-        });
-        p.insert(
-            profile_id.clone(),
-            json!({ "type": "api_key", "provider": prov, "key": key }),
-        );
-    }
+    let p = profiles.as_object_mut().ok_or("OpenClaw 凭据的 profiles 字段格式无效")?;
+    p.retain(|id, _| {
+        id.strip_suffix(":default")
+            .map(|provider| !is_managed_agent_provider_key(provider) || provider == prov)
+            .unwrap_or(true)
+    });
+    p.insert(
+        profile_id.clone(),
+        json!({ "type": "api_key", "provider": prov, "key": key }),
+    );
     let order = obj.entry("order").or_insert_with(|| json!({}));
-    if let Some(o) = order.as_object_mut() {
-        o.retain(|id, _| !is_managed_agent_provider_key(id) || id == prov);
-        o.insert(prov.into(), json!([profile_id.clone()]));
-    }
+    let o = order.as_object_mut().ok_or("OpenClaw 凭据的 order 字段格式无效")?;
+    o.retain(|id, _| !is_managed_agent_provider_key(id) || id == prov);
+    o.insert(prov.into(), json!([profile_id.clone()]));
     let last_good = obj.entry("lastGood").or_insert_with(|| json!({}));
-    if let Some(l) = last_good.as_object_mut() {
-        l.retain(|id, _| !is_managed_agent_provider_key(id) || id == prov);
-        l.insert(prov.into(), json!(profile_id));
-    }
-    let _ = atomic_write(path, serde_json::to_string_pretty(&root).unwrap().as_bytes());
+    let l = last_good.as_object_mut().ok_or("OpenClaw 凭据的 lastGood 字段格式无效")?;
+    l.retain(|id, _| !is_managed_agent_provider_key(id) || id == prov);
+    l.insert(prov.into(), json!(profile_id));
+    let data = serde_json::to_vec_pretty(&root).map_err(|e| e.to_string())?;
+    atomic_write(path, &data).map_err(|e| format!("写入 OpenClaw agent 凭据失败（{}）：{e}", path.display()))
 }
 
 /// 还原 ClawX：删掉 `uking-*` 托管账号 + key + secret，默认指向另一个还存在的账号。
@@ -6641,6 +6889,13 @@ impl EffectiveConfig {
     fn unknown(target: &str) -> Self {
         Self { target: target.into(), readable: false, ..Default::default() }
     }
+
+    pub(crate) fn uses_wallet_route(&self) -> bool {
+        self.readable && match self.base_url.as_deref().filter(|base| !base.trim().is_empty()) {
+            Some(base) => is_xiapan_endpoint(base),
+            None => matches!(self.provider_key.as_deref(), Some("xiapan" | "uking-xiapan")),
+        }
+    }
 }
 
 /// 回读某个配置目标当前**真正生效**的配置。见 [`EffectiveConfig`] 的文档。
@@ -6648,7 +6903,7 @@ pub fn effective_config(target: &str) -> EffectiveConfig {
     let mut r = EffectiveConfig { target: target.into(), readable: true, ..Default::default() };
     match target {
         "workbench" | "claude" => {
-            let Ok(s) = std::fs::read_to_string(claude_settings_path()) else {
+            let Ok(s) = read_credential_text(claude_settings_path()) else {
                 return r; // 文件不存在 = 读得到「没配」，仍算 readable
             };
             let Ok(v) = serde_json::from_str::<Value>(&s) else {
@@ -6686,25 +6941,44 @@ pub fn effective_config(target: &str) -> EffectiveConfig {
             // 否则回验会把「写对了」和「跑对了」再次错开。
             r.provider_key = v.get("defaultProvider").and_then(|x| x.as_str()).map(str::to_string);
             r.model = v.get("defaultModel").and_then(|x| x.as_str()).map(str::to_string);
-            if let (Some(p), Ok(ms)) =
-                (r.provider_key.as_deref(), std::fs::read_to_string(pi_models_path()))
-            {
-                if let Ok(mv) = serde_json::from_str::<Value>(&ms) {
-                    r.base_url = mv
-                        .pointer(&format!("/providers/{p}/baseUrl"))
-                        .and_then(|x| x.as_str())
-                        .map(str::to_string);
+            if let Some(p) = r.provider_key.as_deref() {
+                match std::fs::read_to_string(pi_models_path()) {
+                    Ok(ms) => {
+                        let Ok(mv) = serde_json::from_str::<Value>(&ms) else {
+                            r.readable = false;
+                            return r;
+                        };
+                        r.base_url = mv.get("providers")
+                            .and_then(|providers| providers.get(p))
+                            .and_then(|provider| provider.get("baseUrl"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => r.readable = false,
                 }
             }
         }
         "opencode" => {
             let json = opencode_config_path();
             let jsonc = json.with_extension("jsonc");
-            let read = |p: &std::path::Path| -> Option<Value> {
-                serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+            let read = |path: &std::path::Path| -> Result<Option<Value>, ()> {
+                match std::fs::read_to_string(path) {
+                    Ok(text) => parse_opencode_jsonc(&text).filter(Value::is_object).map(Some).ok_or(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                        && std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Ok(None),
+                    Err(_) => Err(()),
+                }
             };
-            let base = read(&json);
-            let over = read(&jsonc);
+            let (base, over) = match (read(&json), read(&jsonc)) {
+                (Ok(base), Ok(over)) => (base, over),
+                (_, over) => {
+                    let mut unknown = EffectiveConfig::unknown(target);
+                    let unreadable = if over.is_err() { &jsonc } else { &json };
+                    unknown.overridden_by = Some(unreadable.display().to_string());
+                    return unknown;
+                }
+            };
             // 实测（沙箱 `opencode debug config`）：provider 合并，**顶层 model 由 jsonc 说了算**。
             let model_from_jsonc = over.as_ref().and_then(|v| v.get("model")).and_then(|x| x.as_str());
             let model_from_json = base.as_ref().and_then(|v| v.get("model")).and_then(|x| x.as_str());
@@ -6714,30 +6988,28 @@ pub fn effective_config(target: &str) -> EffectiveConfig {
             // 判据必须是「它跟我们写的那份不一样」，不是「它存在」。
             if model_from_jsonc.is_some() && model_from_jsonc != model_from_json {
                 r.overridden_by = Some(jsonc.display().to_string());
-            } else if jsonc.exists() && over.is_none() {
-                // jsonc 在、但严格 JSON 解析不动（带注释）→ 它可能钉着 model，我们看不见。
-                // **不许猜**：整条判成不知道，并如实报出是哪个文件挡住了视线。
-                let mut u = EffectiveConfig::unknown(target);
-                u.overridden_by = Some(jsonc.display().to_string());
-                return u;
             }
-            let model = model_from_jsonc
-                .map(str::to_string)
-                .or_else(|| base.as_ref()?.get("model")?.as_str().map(str::to_string));
+            let configured_model = over.as_ref().and_then(|v| v.get("model"))
+                .or_else(|| base.as_ref().and_then(|v| v.get("model")));
+            let model = configured_model.and_then(Value::as_str);
             // 顶层 model 形如 `<provider>/<model>`
-            if let Some(m) = model.as_deref() {
-                if let Some((p, rest)) = m.split_once('/') {
+            if let Some(m) = model {
+                if let Some((p, rest)) = m.split_once('/').filter(|(p, m)| !p.trim().is_empty() && !m.trim().is_empty()) {
                     r.provider_key = Some(p.to_string());
                     r.model = Some(rest.to_string());
                 } else {
                     r.model = Some(m.to_string());
                 }
             }
-            if let (Some(p), Some(b)) = (r.provider_key.as_deref(), base.as_ref()) {
-                r.base_url = b
-                    .pointer(&format!("/provider/{p}/options/baseURL"))
-                    .and_then(|x| x.as_str())
-                    .map(str::to_string);
+            if let Some(provider) = r.provider_key.as_deref() {
+                let endpoint = |doc: Option<&Value>| -> Option<String> {
+                    doc?.get("provider")?.get(provider)?.pointer("/options/baseURL")?
+                        .as_str().map(str::to_owned)
+                };
+                r.base_url = endpoint(over.as_ref()).or_else(|| endpoint(base.as_ref()));
+            }
+            if (base.is_some() || over.is_some()) && r.provider_key.is_none() {
+                r.readable = false;
             }
         }
         "hermes" => {
@@ -6758,31 +7030,21 @@ pub fn effective_config(target: &str) -> EffectiveConfig {
         // 的文件如实返回 unknown——一个读错的回验比没有回验更坏（它会给出一个
         // 可信的错结论）。
         "qwen" => {
-            // Qwen Code：`~/.qwen/settings.json`。模型 = `model.name`（apply_qwen 写入处
-            // 同一键）。端点 = `modelProviders.openai[]` 里带我们托管 envKey 的那项的
-            // baseUrl —— 用 envKey 认领而不是扫 baseUrl，避免客户自建条目被误认成我们的。
             let Ok(s) = std::fs::read_to_string(qwen_settings_path()) else {
                 return r;
             };
             let Ok(v) = serde_json::from_str::<Value>(&s) else {
                 return EffectiveConfig::unknown(target);
             };
-            r.model = v
-                .pointer("/model/name")
-                .and_then(|x| x.as_str())
-                .map(str::to_string);
-            if let Some(list) = v.pointer("/modelProviders/openai").and_then(|x| x.as_array()) {
-                for e in list {
-                    let is_ours = matches!(
-                        e.get("envKey").and_then(|k| k.as_str()),
-                        Some(UKING_ENV_KEY) | Some(LEGACY_UKING_ENV_KEY)
-                    );
-                    if is_ours {
-                        r.base_url =
-                            e.get("baseUrl").and_then(|x| x.as_str()).map(str::to_string);
-                        break;
-                    }
-                }
+            r.model = v.pointer("/model/name").and_then(Value::as_str).map(str::to_owned);
+            // Match the selected model, which may belong to a customer-configured provider;
+            // fall back to a legacy single entry without `id` so old configs still read back.
+            if let (Some(model), Some(list)) = (r.model.as_deref(), v.pointer("/modelProviders/openai").and_then(Value::as_array)) {
+                r.base_url = list.iter()
+                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some(model))
+                    .or_else(|| list.iter().find(|entry| entry.get("id").is_none()))
+                    .and_then(|entry| entry.get("baseUrl").and_then(Value::as_str))
+                    .map(str::to_owned);
             }
         }
         "crush" => {
@@ -6851,9 +7113,91 @@ fn toml_kv(line: &str, key: &str) -> Option<String> {
     Some(rest.trim_matches('"').to_string())
 }
 
+// Replace comments with whitespace, then remove trailing commas outside strings.
+fn parse_opencode_jsonc(text: &str) -> Option<Value> {
+    let mut bytes = text.as_bytes().to_vec();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => i = json_string_end(&bytes, i)?,
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                    bytes[i] = b' ';
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let end = i + 2 + bytes[i + 2..].windows(2).position(|pair| pair == b"*/")? + 2;
+                bytes[i..end].fill(b' ');
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let mut previous = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match byte {
+            b'"' => i = json_string_end(&bytes, i)?,
+            b',' => {
+                let next = bytes[i + 1..].iter().copied().find(|b| !b.is_ascii_whitespace());
+                if matches!(next, Some(b']' | b'}'))
+                    && !matches!(previous, None | Some(b'[' | b'{' | b',' | b':'))
+                {
+                    bytes[i] = b' ';
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+        if !byte.is_ascii_whitespace() {
+            previous = Some(byte);
+        }
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn json_string_end(bytes: &[u8], opening_quote: usize) -> Option<usize> {
+    let mut i = opening_quote + 1;
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
+            b'"' => return Some(i + 1),
+            b'\\' => i += 2,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn live_readback_driver(config: EffectiveConfig, recorded: Option<String>) -> Option<String> {
+    if config.target == "opencode" && !config.readable {
+        return None;
+    }
+    if config.uses_wallet_route() {
+        return Some("xiapan".into());
+    }
+    if config.readable {
+        if let Some(id) = id_from_base(config.base_url.as_deref()).filter(|id| id != "xiapan") {
+            return Some(id);
+        }
+    }
+    if let Some(provider) = config.provider_key.filter(|key| !key.trim().is_empty()) {
+        return Some(provider).filter(|id| !matches!(id.as_str(), "xiapan" | "uking-xiapan"));
+    }
+    if config.base_url.is_some_and(|base| !base.trim().is_empty()) {
+        return recorded.filter(|id| id != "xiapan");
+    }
+    if config.target == "opencode" {
+        return recorded.filter(|id| id != "xiapan");
+    }
+    recorded
+}
+
 pub fn driver_status() -> DriverStatus {
     let mut st = DriverStatus::default();
-    if let Ok(s) = std::fs::read_to_string(claude_settings_path()) {
+    if let Ok(s) = read_credential_text(claude_settings_path()) {
         if let Ok(v) = serde_json::from_str::<Value>(&s) {
             let env = v.get("env");
             st.claude_base = env
@@ -7001,25 +7345,18 @@ pub fn driver_status() -> DriverStatus {
         }
     }
 
-    // 后上架的那批（qwen/crush/opencode）：装没装 + 当前记的是哪个 provider。
-    // 它们没有各自的「读活配置反推」路径（配置格式各不相同），所以只认显式记录 ——
-    // **推不出来就不写**，宁可界面显示「未配置」，也不要编一个「已配：xxx」。
-    for tool in EXTRA_APPLY_TOOLS {
+    for tool in EXTRA_APPLY_TOOLS.iter()
+        .chain(PROMOTED_TO_LIST_TOOLS.iter())
+        .chain(LEGACY_RETIRED_TARGETS.iter())
+    {
         st.extra_installed
             .insert((*tool).to_string(), crate::installer::tool_installed(tool));
-        if let Some(v) = recorded_of(tool) {
-            st.active.insert((*tool).to_string(), v);
-        }
-    }
-    // 升进 `LIST_TOOLS` 的那批（pi / opencode）也要补同样的记录：它们现在有自己的
-    // provider 列表 Tab，但「一键配好全部」弹窗（`ApplyScopeDialog.tsx` 的 `EXTRA_TOOLS`
-    // 列表）一直靠 `extra_installed`/`active` 判要不要列出它们——**两处入口都要保留**，
-    // 少这一段它们就从弹窗里静默消失。清单见 `PROMOTED_TO_LIST_TOOLS`（原来是给 pi 硬写的两行）。
-    for tool in PROMOTED_TO_LIST_TOOLS.iter().chain(LEGACY_RETIRED_TARGETS.iter()) {
-        st.extra_installed
-            .insert((*tool).to_string(), crate::installer::tool_installed(tool));
-        if let Some(v) = recorded_of(tool) {
-            st.active.insert((*tool).to_string(), v);
+        let driver = match *tool {
+            "pi" | "opencode" => live_readback_driver(effective_config(tool), recorded_of(tool)),
+            _ => recorded_of(tool),
+        };
+        if let Some(id) = driver {
+            st.active.insert((*tool).to_string(), id);
         }
     }
 
@@ -7203,8 +7540,9 @@ mod tool_discovery_source_tests {
         let active: BTreeMap<String, String> = BTreeMap::new();
 
         // 两处都能找到 claude.exe。
-        let machine_file = machine_dir.join("claude.exe");
-        let portable_file = portable_dir.join("claude.exe");
+        let executable = if cfg!(windows) { "claude.exe" } else { "claude" };
+        let machine_file = machine_dir.join(executable);
+        let portable_file = portable_dir.join(executable);
         let exists = move |p: &Path| p == machine_file || p == portable_file;
 
         let out = discover_tools_from(&dirs, &active, entries, exists);
@@ -7225,7 +7563,8 @@ mod tool_discovery_source_tests {
         let machine_dir = PathBuf::from(r"C:\Users\demo\AppData\Roaming\npm");
         let dirs: Vec<(PathBuf, &'static str)> = vec![(machine_dir.clone(), "machine")];
         // 只有 openclaw.exe 存在，没有 clawx.exe。
-        let openclaw_file = machine_dir.join("openclaw.exe");
+        let executable = if cfg!(windows) { "openclaw.exe" } else { "openclaw" };
+        let openclaw_file = machine_dir.join(executable);
         let exists = move |p: &Path| p == openclaw_file;
         let entries: &[(&str, &str)] = &[("clawx", "openclaw")];
         let mut active: BTreeMap<String, String> = BTreeMap::new();
@@ -7235,11 +7574,21 @@ mod tool_discovery_source_tests {
         assert_eq!(out.len(), 1, "clawx 应当通过 openclaw 可执行文件被发现");
         assert_eq!(out[0].name, "clawx", "报告的名字仍是驱动 target 'clawx'，不是 cmd");
         assert!(
-            out[0].path.ends_with("openclaw.exe"),
+            out[0].path.ends_with(executable),
             "实际搜到的文件必须是 openclaw.exe：{}",
             out[0].path
         );
         assert!(out[0].configured, "active 回查也要用 'clawx' 这个 name，不是 cmd");
+    }
+
+    #[test]
+    fn duplicate_tool_paths_are_reported_once_in_discovery() {
+        let bin = PathBuf::from("demo").join("bin");
+        let dirs = [(bin.clone(), "machine"), (bin, "machine")];
+        let entries = [("hermes", "hermes"), ("hermes", "hermes")];
+        let found = discover_tools_from(&dirs, &BTreeMap::new(), &entries, |p| p.ends_with("hermes"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "hermes");
     }
 
     /// 版本号：npm shim 里写着包名，包的 package.json 在 `<shim 目录>/node_modules/<pkg>/`。
@@ -7300,7 +7649,7 @@ fn discover_tools(active: &std::collections::BTreeMap<String, String>) -> Vec<To
         .filter(|s| s.in_list_tools)
         .filter_map(|s| s.config_target.map(|target| (target, s.cmd)))
         .collect();
-    discover_tools_from(&dirs, active, &entries, |p| p.is_file())
+    discover_tools_from(&dirs, active, &entries, crate::installer::is_executable_file)
 }
 
 /// `discover_tools` 的纯函数核心：已分类目录列表、`(name, cmd)` 配对、文件是否存在的判据
@@ -7324,12 +7673,14 @@ fn discover_tools_from(
         &[""]
     };
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (name, cmd) in entries {
         let mut found: Vec<ToolDiscovery> = Vec::new();
         for (dir, source) in dirs {
             for ext in exts {
                 let file = dir.join(format!("{cmd}{ext}"));
-                if exists(&file) {
+                if !seen.contains(&(*name, file.clone())) && exists(&file) {
+                    seen.insert((*name, file.clone()));
                     found.push(ToolDiscovery {
                         name: (*name).to_string(),
                         path: file.display().to_string(),
@@ -7363,7 +7714,7 @@ fn claude_owns_config() -> bool {
         return true;
     }
     // ② 自备 Key，且端点不是我们的虾盘云
-    if let Ok(s) = std::fs::read_to_string(claude_settings_path()) {
+    if let Ok(s) = read_credential_text(claude_settings_path()) {
         if let Ok(v) = serde_json::from_str::<Value>(&s) {
             let env = v.get("env");
             let token = env
@@ -7425,7 +7776,7 @@ fn codex_owns_config() -> bool {
             }
         }
     }
-    if let Ok(s) = std::fs::read_to_string(dir.join("auth.json")) {
+    if let Ok(s) = read_credential_text(dir.join("auth.json")) {
         if let Ok(v) = serde_json::from_str::<Value>(&s) {
             if v.get("tokens").map(|t| !t.is_null()).unwrap_or(false) {
                 return true;
@@ -10127,6 +10478,7 @@ mod hermes_home_tests {
     /// 客户机自愈：旧落点里我们写的那份好配置，要能搬到 Hermes 真会读的 home。
     /// 光把落点改对是不够的 —— 客户升级后若不再点一次「一键配好」，真 home 里的坏配置还在。
     #[test]
+    #[cfg(windows)]
     fn migrates_our_config_out_of_the_legacy_dir() {
         with_sandbox("migrate", |root| {
             let legacy = root.join("LocalAppData").join("hermes");
@@ -10403,6 +10755,24 @@ mod hermes_home_tests {
     /// `backup_once` 留一份没意义的备份、再返回 Err —— 跟“读取失败不备份”的承诺不一致。
     /// 这条钉死修复后的顺序：读取失败必须在 `backup_once` **之前**被拦下。
     #[test]
+    fn hermes_env_commit_failure_restores_config_bytes() {
+        crate::testsandbox::with_sandbox("hermes-paired-commit", &[".hermes"], |root| {
+            let cfg = root.join(".hermes/config.yaml");
+            let env = root.join(".hermes/.env");
+            std::fs::create_dir(&env).unwrap();
+            // Staging both files is possible; replacing .env with a file is rejected.
+            assert!(commit_hermes_configs((&cfg, "model: new", None), (&env, "DEMO=new")).is_err());
+            assert!(!cfg.exists());
+            let old = "model: demo\n# retain this line\n";
+            std::fs::write(&cfg, old).unwrap();
+            let error = commit_hermes_configs((&cfg, "model: new", Some(old)), (&env, "DEMO=new")).unwrap_err();
+            assert!(error.contains("已还原"));
+            assert_eq!(std::fs::read_to_string(&cfg).unwrap(), old);
+            assert!(env.is_dir());
+        });
+    }
+
+    #[test]
     fn apply_hermes_refuses_to_touch_non_utf8_env_without_backing_up() {
         with_sandbox("non-utf8-env", |root| {
             let live = root.join(".hermes");
@@ -10546,6 +10916,100 @@ mod hermes_home_tests {
         let out = set_hermes_route_headers(src, "https://opencode.ai/zen/go/v1");
         assert!(out.contains("model:\n  provider: custom\n  base_url: https://opencode.ai/zen/go/v1\n  default: gpt-5.1\n"));
         assert!(out.contains("other_section:\n  foo: bar\n"));
+    }
+}
+
+#[cfg(test)]
+mod driver_regression_tests {
+    use super::*;
+
+    #[test]
+    fn only_xiapan_overrides_use_model_catalog_aliases() {
+        for (provider, expected) in [
+            ("xiapan", "deepseek-flash"),
+            ("builtin_recharge", "deepseek-flash"),
+            ("demo", "deepseek-v4-flash"),
+        ] {
+            assert_eq!(xiapan_model_override(provider, Some("deepseek-v4-flash")).as_deref(), Some(expected));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openclaw_credentials_and_rolling_backups_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::testsandbox::with_sandbox("openclaw-credential-perms", &[
+            ".openclaw/agents/main/agent", ".uking/openclaw/agents/demo/agent",
+        ], |root| {
+            let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+            let main = openclaw_home().join("openclaw.json");
+            let agent = openclaw_home().join("agents/main/agent");
+            std::fs::write(&main, "{}").unwrap();
+            apply_openclaw_agent("uking-demo", "https://example.com/v1", "demo-key", "demo").unwrap();
+            for path in [&main, &agent.join("models.json"), &agent.join("auth-profiles.json")] {
+                assert_eq!(mode(path), 0o600);
+            }
+            assert_eq!(mode(&backup_path(&main).unwrap()), 0o600);
+            assert!(std::fs::read_dir(openclaw_home()).unwrap().flatten().any(|entry|
+                entry.file_name().to_string_lossy().starts_with("openclaw.json.uking-bak.")
+                && mode(&entry.path()) == 0o600));
+
+            for home in [openclaw_home(), root.join(".uking/openclaw")] {
+                let agent_id = if home == openclaw_home() { "main" } else { "demo" };
+                let agent = home.join("agents").join(agent_id).join("agent");
+                let paths = [
+                    home.join("openclaw.json"), home.join("openclaw.json.bak"),
+                    home.join("openclaw.json.bak.1"), home.join("openclaw.json.uking-bak.123"),
+                    agent.join("models.json"), agent.join("auth-profiles.json"),
+                    agent.join("auth.json"), agent.join("openclaw-agent.sqlite-wal"),
+                ];
+                for path in &paths {
+                    std::fs::write(path, "{}").unwrap();
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                restrict_existing_driver_credentials();
+                for path in &paths {
+                    assert_eq!(mode(path), 0o600, "{}", path.display());
+                }
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_writes_backups_and_startup_migration_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::testsandbox::with_sandbox("driver-credential-perms", &[".uking", ".claude", ".codex", ".hermes"], |_| {
+            let paths = [
+                custom_providers_path(), claude_settings_path(), codex_dir().join("auth.json"),
+                hermes_dir().join(".env"), hermes_dir().join("config.yaml"),
+            ];
+            let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+            for path in &paths {
+                std::fs::write(path, "old").unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                let backup = backup_path(path).unwrap();
+                std::fs::write(&backup, "old").unwrap();
+                std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let public = active_drivers_path();
+            std::fs::write(&public, "{}").unwrap();
+            std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o644)).unwrap();
+            restrict_existing_driver_credentials();
+            assert_eq!(mode(&public), 0o644);
+            for path in &paths {
+                assert_eq!(mode(path), 0o600);
+                assert_eq!(mode(&backup_path(path).unwrap()), 0o600);
+                atomic_write(path, b"new").unwrap();
+                backup_once(path);
+                assert_eq!(mode(path), 0o600);
+                for entry in std::fs::read_dir(path.parent().unwrap()).unwrap().flatten() {
+                    if entry.file_name().to_string_lossy().contains(".uking-bak") {
+                        assert_eq!(mode(&entry.path()), 0o600);
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -10787,7 +11251,7 @@ mod auto_compact_window_tests {
     }
 
     fn read_env() -> serde_json::Map<String, Value> {
-        let s = std::fs::read_to_string(claude_settings_path()).expect("settings.json 应该存在");
+        let s = read_credential_text(claude_settings_path()).expect("settings.json 应该存在");
         let root: Value = serde_json::from_str(&s).expect("settings.json 应是合法 JSON");
         root.get("env").unwrap().as_object().cloned().expect("env 应是对象")
     }
@@ -11049,7 +11513,11 @@ mod auto_compact_window_tests {
             let get = |k: &str| v.iter().find(|(key, _)| key == k).map(|(_, val)| val.clone());
             assert_eq!(get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), Some(DEEPSEEK_AUTO_COMPACT_WINDOW.to_string()));
             assert_eq!(get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"), Some(DEEPSEEK_AUTO_COMPACT_WINDOW.to_string()));
-            assert_eq!(get("ANTHROPIC_MODEL"), Some("deepseek-flash".to_string()));
+            assert_eq!(
+                get("ANTHROPIC_MODEL"),
+                Some("deepseek-flash".to_string()),
+                "委派注入的默认模型必须跟目录 default 一致"
+            );
         });
     }
 
@@ -11251,7 +11719,7 @@ mod claude_bridge_tests {
 
             apply_claude_via_bridge(&p, "sk-x", None, "http://127.0.0.1:15723").unwrap();
 
-            let s = std::fs::read_to_string(claude_settings_path()).expect("settings.json 没写出来");
+            let s = read_credential_text(claude_settings_path()).expect("settings.json 没写出来");
             let v: Value = serde_json::from_str(&s).unwrap();
             let env = v.get("env").and_then(|e| e.as_object()).expect("env 段没了");
             assert_eq!(env["ANTHROPIC_BASE_URL"], json!("http://127.0.0.1:15723"));
@@ -11835,4 +12303,78 @@ mod image_bytes_tests {
         assert!(!is_image_bytes(b"<!DOCTYPE html><h1>404</h1>"));
         assert!(!is_image_bytes(b""));
     }
+}
+
+/// 「本机 Claude 配置把上下文上限写死成很小的值」这条诊断的只读探针
+/// （2026-11-23 `Prompt is too long` 事故：settings.json 里 4000，任何一句话都发不出去）。
+#[cfg(test)]
+mod claude_window_probe_tests {
+    use super::*;
+
+    /// 在隔离的假 home 里摆一份 settings.json 再跑断言。
+    fn with_settings(tag: &str, body: Option<&str>, f: impl FnOnce()) {
+        crate::testsandbox::with_sandbox(&format!("claude-window-{tag}"), &[".claude"], |root| {
+            if let Some(b) = body {
+                std::fs::write(root.join(".claude").join("settings.json"), b).unwrap();
+            }
+            f();
+        });
+    }
+
+    /// ★ 客户现场那条：4000 ⇒ 探针必须把它连同「哪个文件、哪个键」一起交出来，
+    /// 否则界面只能说一句「聊太长了」，而开新会话照样撞墙。
+    #[test]
+    fn tiny_limit_is_reported_with_file_and_key() {
+        with_settings("tiny", Some(r#"{"env":{"CLAUDE_CODE_MAX_CONTEXT_TOKENS":"4000"}}"#), || {
+            let (file, key, value) = claude_context_limit_probe().expect("4000 必须被探到");
+            assert_eq!(key, "CLAUDE_CODE_MAX_CONTEXT_TOKENS");
+            assert_eq!(value, "4000");
+            assert!(file.ends_with("settings.json"), "要能说清是哪个文件: {file}");
+        });
+    }
+
+    /// 正常值（U-King 自己注入的 200000）不是故障 —— 探针不许乱报。
+    #[test]
+    fn normal_limit_is_not_flagged() {
+        with_settings("normal", Some(r#"{"env":{"CLAUDE_CODE_MAX_CONTEXT_TOKENS":"200000"}}"#), || {
+            assert!(claude_context_limit_probe().is_none());
+        });
+    }
+
+    /// 读不到 / 解析不了 / 值不是数字 ⇒ None（「没看到」不等于「有问题」）。
+    #[test]
+    fn unreadable_values_are_unknown_not_flagged() {
+        for body in [
+            Some(r#"{"env":{}}"#),
+            Some(r#"{"env":{"CLAUDE_CODE_MAX_CONTEXT_TOKENS":"abc"}}"#),
+            Some("not json at all"),
+            None,
+        ] {
+            with_settings("unknown", body, || {
+                assert!(claude_context_limit_probe().is_none(), "不许把未知说成有故障");
+            });
+        }
+    }
+
+    #[test]
+    fn opencode_missing_both_configs_does_not_fall_back_to_stale_xiapan() {
+        crate::testsandbox::with_sandbox("opencode-missing-both-configs", &[".uking"], |_root| {
+            // Seed a stale recorded xiapan entry in active-drivers.json while neither opencode.json nor opencode.jsonc exists.
+            record_active_driver("opencode", "xiapan");
+            assert_eq!(
+                load_active_drivers().get("opencode").and_then(Value::as_str),
+                Some("xiapan"),
+                "precondition: stale active-drivers.json must record opencode=xiapan",
+            );
+            let eff = effective_config("opencode");
+            assert!(eff.provider_key.is_none());
+            assert!(eff.base_url.is_none());
+            assert_eq!(live_readback_driver(eff, Some("xiapan".into())), None);
+            assert!(
+                !driver_status().active.contains_key("opencode"),
+                "opencode must not fall back to stale xiapan when both config files are absent",
+            );
+        });
+    }
+
 }

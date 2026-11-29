@@ -25,6 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// 单个日志文件上限；超了直接丢弃重来（滚动，不留 .1 .2，省得占客户磁盘）。
 const MAX_BYTES: u64 = 256 * 1024;
 
+#[cfg(not(test))]
 fn home_dir() -> PathBuf {
     std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
@@ -34,6 +35,12 @@ fn home_dir() -> PathBuf {
 
 /// 日志根目录 `~/.uking/logs/`。
 pub fn log_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("UKING_TEST_HOME").filter(|path| !path.is_empty()) {
+        return PathBuf::from(home).join(".uking").join("logs");
+    }
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("uking-test-logs-{}", std::process::id()));
+    #[cfg(not(test))]
     home_dir().join(".uking").join("logs")
 }
 

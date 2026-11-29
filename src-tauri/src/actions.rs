@@ -315,6 +315,12 @@ pub const FOOTPRINT_INSPECT: &str = "runtime.footprint.inspect";
 pub const TOOLBOX_INSPECT: &str = "runtime.toolbox.inspect";
 pub const HERMES_BROWSER_INSPECT: &str = "runtime.hermes_browser.inspect";
 pub const CLAWX_INSPECT: &str = "runtime.clawx.inspect";
+/// 装/修 ClawX 桌面端。跟 `CLAWX_INSPECT`（只答「在不在跑」）配对。
+///
+/// 在这之前 `tools::install_clawx` 只挂了一个 Tauri 命令 —— GUI 点得到，CLI、MCP、
+/// 回归跑道、远程维护都够不着，装机链路的真机实测只能靠人手点按钮。
+/// 动作核心仍是那一个 `install_clawx`，本动作只是它的第一个无界面调用方。
+pub const CLAWX_INSTALL: &str = "runtime.clawx.install";
 pub const UU_REMOTE_INSPECT: &str = "runtime.uu_remote.inspect";
 pub const OPTIMIZER_INSPECT: &str = "runtime.optimizer.inspect";
 /// 任务本象（2Origin 长期存储层）：这个任务**干到哪了、验过什么、下一步是什么**。

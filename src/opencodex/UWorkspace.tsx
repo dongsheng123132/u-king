@@ -9,7 +9,7 @@
  *
  * 会话是 display 保活的：切会话不杀 PTY、不丢对话；切走再回来接着看。
  */
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { WorkbenchProvider, useWorkbench } from "./store";
 import { dirBasename, type Task, type Engine } from "./types";
@@ -17,6 +17,17 @@ import { SessionList } from "./SessionList";
 import { Chat } from "./Chat";
 import { queueHandoff } from "./handoff";
 import { useI18n } from "../i18n";
+
+/**
+ * 最多同时在 DOM 里保活多少个空闲会话（LRU）。
+ *
+ * 🔴 2026-11-27 线上实证（P0）：以前 `state.tasks.map` 一次性把全部历史任务挂载到 DOM，
+ * 346 条历史任务一开工作台就瞬间并发 346 次 detect_stack + 346 次 get_driver_status +
+ * 346 次 get_device_key，把 Tokio blocking 线程池堵到 42 秒。
+ * 改为「按需懒挂载 + LRU 最多保活 6 个 + 任何正在运行（status=running）的会话绝不卸载」：
+ * 既保住多会话切换不杀 PTY / 不丢流式进度，又把冷启动并发从 O(N) 降到 O(1)。
+ */
+const KEEP_ALIVE_MAX = 6;
 
 export function UWorkspace({ onToast, pendingChatPrompt, onConsumedChat, onInstallClaude, paneMode }: {
   onToast?: (m: string) => void;
@@ -44,6 +55,37 @@ function Inner({ onToast, pendingChatPrompt, onConsumedChat, onInstallClaude, pa
   const { t: tr } = useI18n();
   const { state, addTask, setTaskStatus, activate, renameTask } = useWorkbench();
   const autoCreated = useRef(false);
+  // LRU 已访问会话 id 列表（队头最新）；只挂载「最近访问的 KEEP_ALIVE_MAX 个 ∪ 正在跑任务的 ∪ 锁定保活（开过终端或有待落盘消息）的」。
+  const [recentIds, setRecentIds] = useState<string[]>([]);
+  const [pinnedIds, setPinnedIds] = useState<Set<string>>(() => new Set());
+  const setPinned = (id: string, pin: boolean) => {
+    setPinnedIds((prev) => {
+      if (pin === prev.has(id)) return prev;
+      const next = new Set(prev);
+      if (pin) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    const cur = state.activeId;
+    if (!cur) return;
+    setRecentIds((prev) => {
+      if (prev[0] === cur && prev.length <= KEEP_ALIVE_MAX) return prev;
+      return [cur, ...prev.filter((id) => id !== cur)].slice(0, KEEP_ALIVE_MAX);
+    });
+  }, [state.activeId]);
+
+  const mountedTasks = useMemo(() => {
+    const keep = new Set<string>(recentIds);
+    if (state.activeId) keep.add(state.activeId);
+    for (const id of pinnedIds) keep.add(id);
+    for (const t of state.tasks) {
+      if (t.status === "running") keep.add(t.id);
+    }
+    return state.tasks.filter((t) => keep.has(t.id));
+  }, [state.tasks, state.activeId, recentIds, pinnedIds]);
 
   // 首次加载后一个会话都没有 → 用主目录自动建一个（不必先选文件夹就能聊，对齐 OpenCodex）
   useEffect(() => {
@@ -74,28 +116,32 @@ function Inner({ onToast, pendingChatPrompt, onConsumedChat, onInstallClaude, pa
   }, [state.loaded, pendingChatPrompt, onConsumedChat]);
 
   return (
-    <div className="flex h-full min-h-[420px] rounded-card border border-white/[0.08] overflow-hidden bg-bg-2">
+    <div className="flex h-full min-h-[420px] rounded-2xl border border-white/[0.08] shadow-card overflow-hidden bg-bg-2">
       {/* 左：SessionList（项目分组 + 会话）。护照/工作树入口已随本轮精简摘掉。 */}
-      <SessionList />
-      {/* 右：每个任务(项目)一个 Chat 实例常驻，display 切换保活（切会话不杀 PTY / 不丢对话） */}
-      <div className="flex-1 min-w-0 min-h-0 relative">
+      <SessionList onToast={onToast} />
+      {/* 右：按需懒挂载 + LRU 保活（切会话不杀 PTY / 不丢对话，也不一次性挂载全部历史会话） */}
+      <div className="flex-1 min-w-0 min-h-0 relative bg-bg-1/30">
         {state.tasks.length === 0 ? (
           <div className="absolute inset-0 grid place-items-center text-center px-8">
             <div className="text-ink-3 text-[13px]">{tr("左侧「新建项目」选个文件夹，开始干活")}</div>
           </div>
         ) : (
-          state.tasks.map((t: Task) => (
-            <div key={t.id} className="absolute inset-0" style={{ display: t.id === state.activeId ? "block" : "none" }}>
-              {/* onStatus：会话跑起来/跑完/跑挂了都染左侧那个小圆点。
-                  会话是 display 保活的 —— 你在看会话 A 时 B 照样在跑。 */}
-              {/* 🔴 常驻挂载的会话不该有导航权：不往 Chat 传任何「跳去别的页」的回调。 */}
-              <Chat sessionId={t.id} initialWorkspace={t.dir} onToast={onToast} onInstallClaude={onInstallClaude} taskName={t.name}
-                paneMode={paneMode}
-                onStatus={(s) => setTaskStatus(t.id, s)}
-                /* 自动命名接线：Chat 首条消息会调 onTitle 当会话标题；只改首条，用户手动改过的不覆盖。 */
-                onTitle={(title) => { if (t.name === dirBasename(t.dir) || t.name === tr("新对话")) void renameTask(t.id, title); }} />
-            </div>
-          ))
+          mountedTasks.map((t: Task) => {
+            const isActive = t.id === state.activeId;
+            return (
+              <div key={t.id} className="absolute inset-0" style={{ display: isActive ? "block" : "none" }}>
+                {/* onStatus：会话跑起来/跑完/跑挂了都染左侧那个小圆点。
+                    会话是 display 保活的 —— 你在看会话 A 时 B 照样在跑。 */}
+                {/* 🔴 常驻挂载的会话不该有导航权：不往 Chat 传任何「跳去别的页」的回调。 */}
+                <Chat sessionId={t.id} initialWorkspace={t.dir} isActive={isActive} onToast={onToast} onInstallClaude={onInstallClaude} taskName={t.name}
+                  paneMode={paneMode}
+                  onKeepAliveChange={(pin) => setPinned(t.id, pin)}
+                  onStatus={(s) => setTaskStatus(t.id, s)}
+                  /* 自动命名接线：Chat 首条消息会调 onTitle 当会话标题；只改首条，用户手动改过的不覆盖。 */
+                  onTitle={(title) => { if (t.name === dirBasename(t.dir) || t.name === tr("新对话")) void renameTask(t.id, title); }} />
+              </div>
+            );
+          })
         )}
       </div>
     </div>

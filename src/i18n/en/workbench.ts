@@ -555,4 +555,33 @@ export const workbench: Record<string, string> = {
     "⚠️ Image \"{name}\" is no longer where it was (moved or deleted) and has been removed from attachments. Drag it in again and resend.",
   "⚠️ 图片「{name}」没能附上：{e}": "⚠️ Couldn't attach image \"{name}\": {e}",
   "移除图片 {name}": "Remove image {name}",
+
+  // 2026-11-27 U-Chat UI 升级与小白直达优化
+  "Enter 发送 · Shift+Enter 换行": "Enter to send · Shift+Enter for newline",
+  "一句话自动检测并装好": "Auto-detect & install in one message",
+  "梳理要点、润色成稿": "Organize highlights & polish",
+  "直接产出可打开的文件": "Export a ready-to-open slide file",
+  "搜索会话或项目…": "Search chats or projects…",
+  "清除搜索": "Clear search",
+  "没有匹配的会话": "No matching sessions",
+  "点击切换工作文件夹：{dir}": "Click to switch workspace folder: {dir}",
+  "工作文件夹：{dir}（会话已开始，已锁定）": "Workspace folder: {dir} (locked — this session has already started)",
+  "会话已经开始，工作文件夹不能再改（换了 AI 会接不上上一轮的上下文）":
+    "This session has already started, so the workspace folder can no longer be changed (a new folder would break the AI's context from the previous turn)",
+  "轻助手": "Light Assistant",
+  "切回 Claude Code 模式": "Switch back to Claude Code mode",
+  "切回 Claude": "Switch to Claude",
+  "内置轻助手 · 充完值直接聊": "Built-in Light Assistant · chat right after top-up",
+  "先用内置轻助手直接聊": "Chat now with built-in assistant",
+  "一键安装 Claude Code": "One-click install Claude Code",
+  "内置额度还是 0：充个值马上就能开始聊（¥20 起，¥1 = 50 万 tokens）。":
+    "Built-in credit is 0: top up now to start chatting right away (from ¥20, ¥1 = 500k tokens).",
+  "仍在等待上一轮收尾，请稍候…": "Still waiting for the previous turn to finish…",
+  "读取会话历史失败，请切换会话或稍后重试": "Failed to load chat history; switch sessions or try again shortly",
+  "读取会话历史失败，正在重试…": "Failed to load chat history; retrying…",
+  "该会话正在回复中，请先停止或等待本轮完成后再归档": "This session is still replying; stop it or wait for the turn to finish before archiving",
+  "保存最新消息失败，已保留该会话以免丢失记录": "Failed to save the latest messages; keeping this session so nothing is lost",
+  "有 {n} 个会话正在回复中，已保留未归档": "{n} session(s) are still replying and were kept active",
+  "归档此项目下当前匹配的 {n} 个会话（记录保留，可从底部归档区恢复）":
+    "Archive the {n} matching session(s) in this project (history is kept and can be restored from Archived below)",
 };

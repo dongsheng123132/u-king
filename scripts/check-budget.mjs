@@ -39,6 +39,14 @@ import { join } from "node:path";
 
 // 基线含内部工作日志，维护在私有 ops 仓；公开 CI 跳过本检查。
 const BASELINE = process.env.UKING_BUDGET_BASELINE || "UKING-OPS-budget.json.private";
+
+/**
+ * 会话常驻文档：私有开发环境里是 `CLAUDE.md`，公开仓里同一份内容是 `AGENTS.md`
+ * （`CLAUDE.md` 在 .gitignore 里，外部贡献者和干净 checkout 都拿不到）。
+ * 只认死 `CLAUDE.md` 会让这条闸门在公开仓上直接 ENOENT 崩掉 —— 崩掉的闸门等于没有闸门。
+ */
+const CONTEXT_DOC = existsSync("CLAUDE.md") ? "CLAUDE.md" : "AGENTS.md";
+
 const argv = process.argv.slice(2);
 const STRICT = argv.includes("--strict");
 const ACCEPT = argv.includes("--accept") ? argv[argv.indexOf("--accept") + 1] : null;
@@ -201,10 +209,14 @@ const METRICS = {
     },
   },
   claude_md_lines: {
-    label: "CLAUDE.md 行数（每次会话全量进上下文）",
+    // 私有环境读 CLAUDE.md，公开仓回落 AGENTS.md（见顶部 CONTEXT_DOC）。
+    label: `会话常驻文档行数（${CONTEXT_DOC}，每次会话全量进上下文）`,
     target: 300,
     fmt: String,
-    measure: () => ({ value: readFileSync("CLAUDE.md", "utf8").split("\n").length }),
+    measure: () => {
+      if (!existsSync(CONTEXT_DOC)) return { skip: true, why: `${CONTEXT_DOC} 不存在` };
+      return { value: readFileSync(CONTEXT_DOC, "utf8").split("\n").length };
+    },
   },
   // CLAUDE.md 的预算表里「活跃分支 5」这条，2026-08-19 之前**根本没人量** —— 于是它跟
   // 那张表刚立时的处境一模一样：写在文档里，不阻断任何东西，就是一句抱怨。
@@ -337,8 +349,14 @@ if (shrank.length) {
   writeFileSync(BASELINE, JSON.stringify(base, null, 2) + "\n");
   console.log(`\n🔻 有 ${shrank.length} 项降了，基线已自动收紧（棘轮只往一个方向转）：${shrank.join(", ")}`);
 } else if (!existsSync(BASELINE)) {
-  writeFileSync(BASELINE, JSON.stringify(base, null, 2) + "\n");
-  console.log(`\n📌 已写下第一份基线 ${BASELINE}`);
+  // 🔴 没有基线时**不自动写**：基线含内部工作日志，只在私有 ops 环境里维护。
+  // 干净 checkout（公开仓 / 外部贡献者）跑一次就凭空落一个未跟踪的 private 文件，
+  // 下次 `git add -A` 就把它顺进公开仓 —— 这正是本仓反复踩的那类事故。
+  // 本次只给报告（全部指标「新记」、无从判涨），要立基线由维护者显式 --accept。
+  console.log(
+    `\n📌 没有基线 ${BASELINE} —— 本次只报告实际数值，不写文件。` +
+      `\n   （基线维护在私有 ops 仓；要在这里立基线：node scripts/check-budget.mjs --accept "理由"）`,
+  );
 }
 
 if (STRICT && skipped.length) {

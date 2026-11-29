@@ -694,6 +694,52 @@
     {
       "bindings": [
         {
+          "surface": "cli",
+          "target": "cli:action run runtime.clawx.install --json --no-input"
+        }
+      ],
+      "description": "Download the ClawX installer, verify it (exact byte count plus SHA-512 when the release manifest carries one; a package that cannot be verified is never executed), then install it. Same pipeline as the tool-centre card and the wizard. Idempotent — an existing install short-circuits unless force is true.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "always",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": true,
+        "timeout_ms": 1800000
+      },
+      "id": "runtime.clawx.install",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "force": {
+            "description": "Repair / reinstall even when ClawX is already installed.",
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
+      "title": "Install or repair the ClawX desktop app"
+    },
+    {
+      "bindings": [
+        {
           "surface": "desktop",
           "target": "tauri:command/action_run"
         },
@@ -3054,7 +3100,7 @@
   "application": {
     "id": "org.u-king.desktop",
     "name": "U-King",
-    "version": "1.4.14"
+    "version": "1.4.16"
   },
   "conformance_targets": [
     "AP-1",
@@ -3062,7 +3108,7 @@
   ],
   "generated_from": {
     "generator": "U-King Action Registry host projection",
-    "revision": "1.4.14"
+    "revision": "1.4.16"
   },
   "spec_version": "0.5.0",
   "state": {

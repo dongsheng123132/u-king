@@ -394,7 +394,10 @@ mod turnlog_tests {
     /// 它会把「等模型」的问题指成「工具卡住」，下一个人照着查一整天。
     #[test]
     fn worst_gap_is_attributed_to_the_phase_it_happened_in() {
+        let sandbox = crate::testsandbox::enter("turnlog-phase", &[]);
+        let live = sandbox.root().join(".uking/logs").join(LIVE_FILE);
         let mut t = TurnLog::start("chat-test", "claude", "t-phase", None, false);
+        assert!(std::fs::read_to_string(&live).unwrap().contains("t-phase"));
         t.spawned(0);
         t.on_event("tool_start", Some("Bash")); // → 进入「工具执行」
         std::thread::sleep(Duration::from_millis(120)); // 这段静默属于工具执行
@@ -406,6 +409,8 @@ mod turnlog_tests {
         std::thread::sleep(Duration::from_millis(260));
         t.on_event("text", None);
         assert_eq!(t.worst.1, "等模型回话", "更长的那段没顶掉旧的");
+        t.finish("ok", None);
+        assert!(!std::fs::read_to_string(&live).unwrap().contains("t-phase"));
     }
 
     /// 解析必须真的解析出来。**用 [`TurnLog::finish`] 亲手写的那种行去测**，不是我另编一条 ——
