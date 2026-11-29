@@ -61,6 +61,28 @@ const MAX_READ_BYTES: usize = 200_000;
 const MAX_CMD_OUTPUT: usize = 20_000;
 const CMD_OUTPUT_HARD_CAP: usize = 200_000; // 缓冲上限（>MAX_CMD_OUTPUT，好留尾部给 head_tail 首尾截断）
 const CMD_TIMEOUT_SECS: u64 = 60;
+/// 子进程退出后留给 reader 线程的收尾窗口。
+///
+/// **不能无限等。** 管道读到 EOF 才结束，而常驻孙进程（`npm run dev`、守护进程、被
+/// `claude -p` 拉起的子 CLI）继承着同一个写端 —— 命令本身退出了，EOF 也不会来。
+/// 以前这里是裸 `join()`，于是整个工具轮卡死在「收尾」，`chat_interrupt` 也救不回来
+/// （它只能杀 PID，杀不掉「等 EOF」这件事）。到点就撒手：`JoinHandle` 被 drop 即 detach，
+/// 线程会随管道关闭自然结束，进程退出时一并回收。
+const CMD_DRAIN_GRACE_MS: u64 = 2_000;
+
+/// 等 reader 线程收尾，但**有截止时间**（见 `CMD_DRAIN_GRACE_MS`）。
+/// 抽成独立函数是为了能直接测「卡住的句柄不会把调用方一起卡死」。
+fn drain_readers(handles: Vec<std::thread::JoinHandle<()>>, grace: std::time::Duration) {
+    let deadline = std::time::Instant::now() + grace;
+    for handle in handles {
+        while !handle.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        }
+    }
+}
 
 const MAX_PRE_CANCELLED_TURNS: usize = 64;
 
@@ -1137,7 +1159,7 @@ fn run_shell(command: &str, cwd: &str, task_id: &str, api_key: &str, emit: &dyn 
         std::thread::sleep(Duration::from_millis(150));
     }
     let _ = child.wait();
-    for h in hs { let _ = h.join(); }
+    drain_readers(hs, Duration::from_millis(CMD_DRAIN_GRACE_MS));
     if let Some(run) = runs().lock().unwrap_or_else(|e| e.into_inner()).active.get_mut(task_id) {
         run.shell_pid = None;
     }
@@ -1483,6 +1505,28 @@ pub fn chat_test_headless(prompt: &str, workspace: Option<String>, system: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 复现 Windows 上的「卡在收尾」：reader 线程在等 EOF，而常驻孙进程握着管道写端，
+    /// EOF 永远不来。裸 `join()` 会一直等到天荒地老（`chat_interrupt` 也救不回来，它只杀 PID）。
+    ///
+    /// 判据可证伪：把 `drain_readers` 的 deadline 换回裸 `join()`，这条会跑满 60 秒，
+    /// 第一个断言必红。
+    #[test]
+    fn drain_readers_gives_up_after_grace_instead_of_hanging() {
+        let stuck = std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_secs(60)));
+        let done = std::thread::spawn(|| {});
+        let started = std::time::Instant::now();
+        drain_readers(vec![stuck, done], std::time::Duration::from_millis(150));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "收尾窗口到点后没有返回（{elapsed:?}）—— 又卡死了"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(140),
+            "窗口还没到就返回了（{elapsed:?}），尾巴会被截断"
+        );
+    }
 
     #[cfg(unix)]
     #[test]
