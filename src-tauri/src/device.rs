@@ -488,7 +488,7 @@ fn apply_wallet_to_consumers(key: Option<&str>) -> Result<(), String> {
 /// 每次调用 401，而 new-api 对作废 token 报的就是通用的「Invalid token」，
 /// 跟「余额烧光」一字不差。重启能救回来，但用户不知道要重启。
 fn apply_wallet_with(
-    hook: Option<&(dyn Fn(Option<&str>) -> Result<(), String> + Send + Sync)>,
+    hook: Option<&WalletConsumerHook>,
     key: Option<&str>,
     last: &mut Option<(PathBuf, String)>,
     path: &std::path::Path,
