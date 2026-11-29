@@ -98,6 +98,9 @@ pub struct DeviceKey {
 }
 
 fn uking_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("UKING_TEST_HOME").filter(|home| !home.is_empty()) {
+        return PathBuf::from(home).join(".uking");
+    }
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .unwrap_or_else(|_| ".".into());
@@ -113,23 +116,20 @@ pub fn get_device_key() -> Result<DeviceKey, String> {
     // 先把身份收敛好（绑定 / 迁移 / 把上次没走完的收尾）。best-effort，失败不阻塞。
     ensure_activated_best_effort();
 
-    let st = load_state();
     let key = current_key()?;
     let mut balance = query_balance(&key).ok();
-    // charged = 真有正余额（>0）。注意不能用 balance.is_some()：欠费/超用账户余额查询
-    // 也成功（返回 tokens<=0），那种不算「已充值可用」，否则引导/状态会误判已就绪。
-    let mut charged = balance.as_ref().map(|b| b.tokens > 0).unwrap_or(false);
-    // 自愈：本地标了已就绪但服务端这把 token 实际不存在 → 余额永远 0、调模型直接 401
-    // （Invalid token）。成因：① 老客户端在服务端加 mint 步骤（2026-06-13）之前就把
-    // activated 写死了，从没真正 mint 过；② token 被清过。charged=false 时**强制再收敛
-    // 一次**（无视本地标记）把这些机器救回来。沙箱下自身跳过，不污染 selfcheck。
-    if !charged {
+    // 真余额为零是合法状态。指纹钱包的旧激活记录才需要重试服务端 mint。
+    let st = load_state();
+    if balance.is_none() && st.kind != KIND_RANDOM {
         force_reconcile();
-        let k = current_key()?;
-        balance = query_balance(&k).ok();
-        charged = balance.as_ref().map(|b| b.tokens > 0).unwrap_or(false);
     }
-    let key = current_key()?;
+    let key_after = current_key()?;
+    if key_after != key || (balance.is_none() && st.kind != KIND_RANDOM) {
+        balance = query_balance(&key_after).ok();
+    }
+    let key = key_after;
+    let st = load_state();
+    let charged = balance.as_ref().is_some_and(|b| b.tokens > 0);
     // 门槛取 ¥0.5：实测挡住客户的那次预扣是 ¥0.358（Claude Code + 默认模型）。
     // 留 40% 余量是因为**预扣额随上下文和模型价浮动**，钉死在 0.358 会让「刚好过线
     // 又当场被拒」的人拿不到提醒 —— 提醒早一点只是多看一眼，晚一点就是发不出去还不知道为什么。
@@ -346,7 +346,9 @@ struct DeviceState {
 }
 
 fn load_state() -> DeviceState {
-    let raw = match std::fs::read_to_string(cache_path()) {
+    let path = cache_path();
+    providers::restrict_credential_permissions(&path);
+    let raw = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(_) => return DeviceState::default(),
     };
@@ -413,11 +415,9 @@ fn save_state_checked(st: &DeviceState) -> Result<(), String> {
         "note": "U-King 设备访问凭证。keyKind=random 时由服务端随机签发，可在界面上更新；\
                  删除本文件会导致余额无法自动找回，请凭充值订单号联系客服。",
     });
-    let p = cache_path();
-    let tmp = p.with_extension("json.tmp");
     let encoded = serde_json::to_string_pretty(&body).map_err(|e| format!("序列化设备钱包失败: {e}"))?;
-    std::fs::write(&tmp, encoded).map_err(|e| format!("写设备钱包临时文件失败: {e}"))?;
-    std::fs::rename(&tmp, &p).map_err(|e| format!("保存设备钱包失败: {e}"))
+    providers::atomic_write_owner_only(&cache_path(), encoded.as_bytes())
+        .map_err(|e| format!("保存设备钱包失败: {e}"))
 }
 
 /// 当前该拿去用的凭证。
@@ -452,6 +452,11 @@ fn save_pending(new_key: &str, kind: &str, from: &str, wallet_id: &str) -> Resul
 /// 不在这儿再实现第二份。
 type WalletConsumerHook = dyn Fn(Option<&str>) -> Result<(), String> + Send + Sync;
 static WALLET_CONSUMER_HOOK: OnceLock<Box<WalletConsumerHook>> = OnceLock::new();
+static WALLET_CONSUMER_SYNC: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+
+fn needs_consumer_sync(last: Option<(&std::path::Path, &str)>, path: &std::path::Path, key: &str, force: bool) -> bool {
+    force || last != Some((path, key))
+}
 
 /// 注册「Key 换了」的收尾动作。只认第一次注册，重复调用无效（幂等）。
 pub fn set_wallet_consumer_hook(f: Box<WalletConsumerHook>) {
@@ -460,7 +465,15 @@ pub fn set_wallet_consumer_hook(f: Box<WalletConsumerHook>) {
 
 fn apply_wallet_to_consumers(key: Option<&str>) -> Result<(), String> {
     match WALLET_CONSUMER_HOOK.get() {
-        Some(f) => f(key),
+        Some(f) => {
+            let result = f(key);
+            // 失败已记账，当前进程的余额轮询仍保持只读。新进程会再次收敛。
+            if key.is_some() || result.is_ok() {
+                *WALLET_CONSUMER_SYNC.lock().unwrap_or_else(|e| e.into_inner()) =
+                    key.map(|key| (cache_path(), key.to_string()));
+            }
+            result
+        }
         None if key.is_none() => Err("设备钱包消费者尚未初始化，已保留本机钱包".into()),
         None => Ok(()),
     }
@@ -541,12 +554,19 @@ fn reconcile_identity_locked(force: bool) {
 
     // ② 已经是随机凭证 → 顺手修复真实消费者，再结束。这样 adopt/rotate 在
     // “钱包已落盘、消费者写回失败”之间崩溃时，下次启动能自动收敛。
-    if st.kind == KIND_RANDOM && !st.key.is_empty() && !force {
-        let _ = apply_wallet_to_consumers(Some(&st.key));
-        return;
-    }
     if st.kind == KIND_RANDOM && !st.key.is_empty() {
-        let _ = apply_wallet_to_consumers(Some(&st.key));
+        let should_sync = {
+            let last = WALLET_CONSUMER_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+            needs_consumer_sync(
+                last.as_ref().map(|(path, key)| (path.as_path(), key.as_str())),
+                &cache_path(),
+                &st.key,
+                force,
+            )
+        };
+        if should_sync {
+            let _ = apply_wallet_to_consumers(Some(&st.key));
+        }
         return;
     }
 
@@ -968,6 +988,36 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::{classify_pending, sha256_hex, DeviceState, PendingPolicy, PENDING_MIGRATE, PENDING_ROTATE};
+
+    #[test]
+    fn wallet_consumer_sync_runs_once_per_key_unless_forced() {
+        use std::path::Path;
+        let path = Path::new("demo/device.json");
+        let last = Some((path, "sk-test-old"));
+        assert!(super::needs_consumer_sync(None, path, "sk-test-old", false));
+        assert!(!super::needs_consumer_sync(last, path, "sk-test-old", false));
+        assert!(super::needs_consumer_sync(last, path, "sk-test-new", false));
+        assert!(super::needs_consumer_sync(last, path, "sk-test-old", true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_credentials_are_private_on_read_and_write() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::testsandbox::with_sandbox("device-permissions", &[".uking"], |_| {
+            let path = super::cache_path();
+            std::fs::write(&path, r#"{"key":"sk-test-old","keyKind":"random"}"#).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let mut state = super::load_state();
+            assert_eq!(state.key, "sk-test-old");
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+
+            state.key = "sk-test-new".into();
+            super::save_state_checked(&state).unwrap();
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(super::load_state().key, "sk-test-new");
+        });
+    }
 
     #[test]
     fn sha256_known_vectors() {
