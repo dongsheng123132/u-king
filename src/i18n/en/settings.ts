@@ -3,6 +3,7 @@ export const settings: Record<string, string> = {
   // ---- Manager：设置页底部技术支持行（2026-10-21 从侧栏页脚搬来）----
   "技术支持 · 报告问题": "Support · Report an issue",
   "官网 · 充值说明": "Website · Top-up guide",
+  "商用与版权说明": "Content rights & commercial terms",
   // AI 设置的分区（2026-11-21：免费额度/免费算力已随产品减法整体移除，只剩五个分区）
   "工具分配": "Tools",
   "哪个 AI 用哪家、用什么模型": "Which provider and model each AI uses",

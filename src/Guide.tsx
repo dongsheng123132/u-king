@@ -445,6 +445,15 @@ export function Guide({
           <ExternalLink size={12} /> {t("全部模型与价格 · 官网")}
         </button>
         <span className="text-ink-5">·</span>
+        <button
+          onClick={() => {
+            openUrl("https://u-claw.org.cn/rights.html").catch(() => {});
+          }}
+          className="inline-flex items-center gap-1.5 text-accent hover:text-ink-0"
+        >
+          <ExternalLink size={12} /> {t("商用与版权说明")}
+        </button>
+        <span className="text-ink-5">·</span>
         <span className="text-ink-4">{t("余额永久有效，按量计费，不用不扣")}</span>
       </section>
     </div>

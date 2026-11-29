@@ -2631,6 +2631,15 @@ export function Manager({
         <button onClick={() => onGoPage?.("guide")} className="hover:text-ink-0 transition-colors">
           {t("官网 · 充值说明")}
         </button>
+        <span className="text-ink-4">·</span>
+        <button
+          onClick={() => {
+            openUrl("https://u-claw.org.cn/rights.html").catch(() => {});
+          }}
+          className="hover:text-ink-0 transition-colors"
+        >
+          {t("商用与版权说明")}
+        </button>
       </div>
       {toast && (
         <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 animate-fade-in">

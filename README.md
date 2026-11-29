@@ -119,3 +119,5 @@ git tag v1.4.10 && git push origin v1.4.10    # 触发 release.yml
 软件本体以 [Apache-2.0](LICENSE) 开源。官方提供可选的虾盘云 API 中转服务，按 token 计费；使用它不是运行 U-King 的前提。
 
 Apache-2.0 授权的是源代码，不授予 “U-King”、logo、“虾盘云”及相关域名的商标使用权；详见 [NOTICE](NOTICE)。
+
+使用虾盘云接口生成的输出内容，权利归属与商用条件见 [《AI 生成内容权利与商业使用说明》](https://u-claw.org.cn/rights.html)（属 [《用户服务协议》](https://u-claw.org.cn/terms.html) 组成部分）。
