@@ -38,12 +38,16 @@ import { useComposerMenu } from "./ComposerMenu";
 import { AttachButton, Composer } from "./Composer";
 import { buildSystemPrompt } from "./experts";
 import { deliver, takeHandoff, type Handoff } from "./handoff";
+import { ACTION, createTauriActionClient } from "../generated/action-client";
 import { releaseYield, reportTermWidth } from "../lib/yieldChain";
 import type { ProviderPreset } from "../Wizard";
 import type { DeviceKey } from "../lib/types";
 import { useI18n } from "../i18n";
 import { initOtel, wrapGenAICall } from "../lib/otel/tracer";
 import { enqueueSessionSave, getSessionUiState, isSessionClosing, patchSessionUiState, registerSessionFlusher, setSessionBusy } from "./sessionSaveBus";
+
+/** 影核动作的 GUI 调用口（跟 App.tsx / Wizard.tsx 同一个客户端，动作实现只有后端那一份）。 */
+const callAction = createTauriActionClient(invoke, { surface: "gui" });
 
 // 对话大脑：uking=自家虾盘云直连(轻快·作图·小白)；claude=驱动真身 Claude Code(结构化卡片,agent/claude.rs)；
 // codex/hermes=在中间开真身 CLI 的 TUI 终端(组合调用最强工具;需先在装 AI/虾盘云一键配好该工具)
@@ -1098,6 +1102,48 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     setSeed(h);
   }, [sessionId]);
 
+  // 「默认就给最好的」：没装 Claude Code 时，先用内置轻助手让用户立刻能聊，
+  // 同时在后台把 Claude Code 装上；装好、且这一轮还没开聊，就自动切回 Claude。
+  // 顶栏不再摆「安装 Claude / 切回 Claude」——那是让用户在两个大脑之间做选择题，
+  // 而他既不知道区别，也不该被问第二次（他只是想要个能聊的）。
+  const itemsLenRef = useRef(0);
+  itemsLenRef.current = items.length;
+  const busyRef = useRef(false);
+  busyRef.current = busy;
+  useEffect(() => {
+    if (!autoFallbackLight) return;
+    let alive = true;
+    let installing = false;
+    let failures = 0;
+    const tick = async () => {
+      try {
+        const d = await invoke<{ claude?: { found?: boolean } }>("detect_stack");
+        if (!alive) return;
+        if (d?.claude?.found) {
+          // 已经聊起来了就别中途换大脑（上下文接不上），留给下一个新会话。
+          if (itemsLenRef.current === 0 && !busyRef.current) {
+            setAutoFallbackLight(false);
+            setEngine("claude");
+          }
+          return;
+        }
+      } catch { /* 探测失败：继续用轻助手，不打扰 */ }
+      if (installing) return;
+      // 连装 3 次都失败就别再撞了（离线/系统不支持时 8 秒一次等于拿安装器打对方服务器）；
+      // 但轮询继续 —— 用户自己装好了照样自动切过去。
+      if (failures >= 3) return;
+      installing = true;
+      // 跟首页安装按钮同一条流水线（`runtime.aitool.install`），不是在 Chat 里另造一份。
+      // confirmed 由产品默认行为背书（默认就给最好的），不再问用户一次。
+      void callAction(ACTION.RUNTIME_AITOOL_INSTALL, { tool_id: "claude-code" }, { confirmed: true })
+        .catch(() => { failures += 1; /* 装不上就继续用内置轻助手 */ })
+        .finally(() => { installing = false; });
+    };
+    void tick();
+    const id = window.setInterval(() => void tick(), 8000);
+    return () => { alive = false; window.clearInterval(id); };
+  }, [autoFallbackLight]);
+
   // 键盘字号缩放快捷键（Cmd/Ctrl + +/-/0），释放顶栏视觉空间
   useEffect(() => {
     if (!isActive || cliMode) return;
@@ -1197,26 +1243,12 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                   <span className="truncate">{workspace.split(/[\\/]/).filter(Boolean).pop() || workspace}</span>
                 </button>
               )}
+              {/* 只报到「现在用的是哪个大脑」。**不给按钮**：没装 Claude Code 时后台会自动装，
+                  装好自动切过去（见上方 autoFallbackLight 的 effect）。让用户在两个引擎之间
+                  做选择题，等于把我们的技术债推给他 —— 他只想聊。 */}
               {engine === "uking" && (
                 <span className="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-accent/[0.08] border border-accent/20 text-[11px] font-medium text-accent">
                   {t("内置轻助手")}
-                  {autoFallbackLight && onInstallClaude ? (
-                    <button
-                      onClick={onInstallClaude}
-                      className="underline hover:opacity-80 text-[10.5px]"
-                      title={t("安装 Claude Code 后可自动切换更强编程引擎")}
-                    >
-                      {t("安装 Claude")}
-                    </button>
-                  ) : (
-                    <button
-                      onClick={() => { setAutoFallbackLight(false); setEngine("claude"); }}
-                      className="underline hover:opacity-80 text-[10.5px]"
-                      title={t("切回 Claude Code 模式")}
-                    >
-                      {t("切回 Claude")}
-                    </button>
-                  )}
                 </span>
               )}
             </div>
@@ -1527,7 +1559,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                       : (busy && i === items.length - 1 ? <Loader2 size={14} className="animate-spin text-accent mt-1" /> : "")}
                   </div>
                   {it.content && (
-                    <button onClick={() => copyText(it.content)} title={t("复制这段")} className="absolute top-0 right-0 opacity-0 group-hover:opacity-100 inline-flex items-center justify-center w-6 h-6 rounded-md bg-bg-2/90 border border-white/[0.08] text-ink-4 hover:text-ink-1 transition-opacity"><Copy size={12} /></button>
+                    <button onClick={() => copyText(it.content)} title={t("复制这段")} className="absolute bottom-0 right-0 opacity-0 group-hover:opacity-100 inline-flex items-center justify-center w-6 h-6 rounded-md bg-bg-2/90 border border-white/[0.08] text-ink-4 hover:text-ink-1 transition-opacity"><Copy size={12} /></button>
                   )}
                 </div>
               );

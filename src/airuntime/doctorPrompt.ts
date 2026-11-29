@@ -46,7 +46,10 @@ function formatCheck(check: DoctorReportCheck): string {
 export function buildDoctorPrompt(report: DoctorReport): string {
   const intro = "这是一台 Windows/Mac 电脑的「AI 优化大师」体检结果，请根据失分项给具体的优化建议，按优先级排序，每条说清为什么、怎么修、能省多少 token 或避免什么翻车。";
   const passedCount = report.checks.filter((check) => check.status === "pass").length;
-  const summary = `总分 ${report.score}/${report.total}（已获得 ${report.earned}/${report.total} 分），已达标 ${passedCount} 项。`;
+  // 🔴 别写成 `score/total`：`score` 是**百分制**（earned*100/total），`total` 是权重合计。
+  // 老写法在满分机器上会印成「总分 100/62」，等于把百分比和分数拼成一个不存在的数，
+  // AI 只好反过来花一段话替我们解释这个坏数字（客户截图里就是这么被绕进去的）。
+  const summary = `总分 ${report.earned}/${report.total} 分（百分制 ${report.score}/100），已达标 ${passedCount} 项。`;
   const tail = [
     "如需重新获取完整体检数据，可调用只读动作 runtime.optimizer.inspect。",
     "如需直接修改机器配置，可调用写动作 runtime.optimizer.apply（会先弹确认）。",

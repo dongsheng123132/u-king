@@ -61,10 +61,12 @@ const GITHUB_REPO_URL = "https://github.com/dongsheng123132/u-king";
 
 // 懒加载「条件渲染、非首屏」的页面 —— 首屏只解析外壳 + 当前页，其余按需拉各自 chunk。
 // 治「打开慢」（原本一次性 eager import 全部页面塞进 1.6MB 主包），并缩小首屏解析面（降低
-// Mac 内存压力/黑屏面）。命名导出映射成 default 给 React.lazy。首屏 myai（内联）/setup（Wizard）/
-// MaintenanceAssistant（新主对话入口，无 PTY 不需保活）保持 eager，避免首屏 Suspense 闪烁。
+// Mac 内存压力/黑屏面）。命名导出映射成 default 给 React.lazy。首屏 myai（内联）/setup（Wizard）
+// 保持 eager，避免首屏 Suspense 闪烁。
 // 2026-10-19 轻量维护助手批次：Create/Draw/QrMerge/Video（创作产品）与 Advanced/UsbToolDisk
 // 两条产品线入口已摘、页面已删 —— 不再 lazy import。
+// 2026-11-29：维护助手整页已并进工作台 U-Chat，`MaintenanceAssistant.tsx` 不再被任何地方 import
+// （文件暂留，等 1.4.18 清）；别再把它当「首屏 eager」列在这里。
 const Manager = lazy(() => import("./Manager").then((m) => ({ default: m.Manager })));
 // 「AI 创作」独立页（作图 / 视频 / 海报二维码）：工作台里不再嵌创作面板，创作走这一页。
 const Create = lazy(() => import("./Create").then((m) => ({ default: m.Create })));
