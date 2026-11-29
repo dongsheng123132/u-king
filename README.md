@@ -70,6 +70,12 @@ pnpm install
 pnpm tauri build
 ```
 
+`src-tauri/tauri.conf.json` 里默认的 bundle target 是 `nsis`（Windows 安装包）。在 macOS 上本地打 `.app` 需要显式指定：
+
+```bash
+pnpm tauri build --bundles app
+```
+
 日常开发可用：
 
 ```bash

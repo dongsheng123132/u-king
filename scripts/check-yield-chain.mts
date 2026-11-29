@@ -35,16 +35,19 @@ const win = (w: number) => { (globalThis.window as any).innerWidth = w; };
 
 console.log(`\nTERM_FLOOR_PX=${TERM_FLOOR_PX}  RELEASE_MARGIN_PX=${RELEASE_MARGIN_PX}\n`);
 
-// ── 1. 饿了就一级级升，最多到 2 ────────────────────────────────
+// ── 1. 饿了就升一级，封顶在 1（level 2 已于 2026-08-19 取消）────
+// 原第 2 级「把主侧栏收成窄条」被客户第二次否掉后删掉了 —— 终端只活在 U-Workspace 里，
+// 进去就窄 → 一升就到 2 级 → 等于「点 U-Workspace 就收起主侧栏」。见 yieldChain.ts
+// 的 YIELD_MAX 注释。这条闸门钉的是：**再饿也不许越级去动主侧栏**。
 console.log("1. 升级");
 resetYield(); win(900);
 eq("初始不让步", yieldLevel(), 0);
 reportTermWidth("A", 197);              // 实测那个数
 eq("197px → level 1", yieldLevel(), 1);
 reportTermWidth("A", 343);              // 会话栏收窄后拿回 ~146px，仍不够 480
-eq("343px → level 2", yieldLevel(), 2);
-reportTermWidth("A", 399);              // 主侧栏也收了，还是不够（900 的窗口就这么大）
-eq("封顶在 2", yieldLevel(), 2);
+eq("343px 仍饿 → 保持 1（不越级）", yieldLevel(), 1);
+reportTermWidth("A", 399);              // 再窄也一样：主侧栏不再进让步链
+eq("封顶在 1（主侧栏不动）", yieldLevel(), 1);
 
 // ── 2. 隐藏的会话报 0 不算饥饿 ──────────────────────────────────
 console.log("\n2. 隐藏会话报 0");

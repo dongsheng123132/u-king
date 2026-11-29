@@ -15,6 +15,14 @@ website/.vercel/
 uking-*.json
 *.bak-before*
 
+# 本机敏感 / 临时目录 —— 只在本地保留，绝不进公开仓：
+#   .clash-qr/  代理客户端的分享二维码（含本机节点与订阅信息）
+#   out/        本地构建 / 导出产物
+#   .deja/      会话记忆的本地索引
+.clash-qr/
+out/
+.deja/
+
 # 临时调试产物（截图 / 一次性 json / 脚本，本地保留不入库）
 .tmp-*
 # 本地临时工作区 + pnpm 内容寻址 store（体积大、纯本地；闸门的 SKIP_DIRS 也已认它）

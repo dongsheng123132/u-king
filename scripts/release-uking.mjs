@@ -17,7 +17,7 @@
  *   "oss": { "binary": "ossutil", "bucketPrefix": "oss://example-bucket/uking" }
  * }
  */
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, sign } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -231,6 +231,7 @@ async function readVersionSources(websiteDir) {
   const changelog = await fs.readFile(path.join(ROOT, "CHANGELOG.md"), "utf8");
   const packageVersion = JSON.parse(await fs.readFile(path.join(ROOT, "package.json"), "utf8")).version;
   const tauriVersion = JSON.parse(await fs.readFile(path.join(ROOT, "src-tauri", "tauri.conf.json"), "utf8")).version;
+  const actionParityVersion = JSON.parse(await fs.readFile(path.join(ROOT, "src", "generated", "action-parity.json"), "utf8")).application?.version;
   const sourceWebsiteVersionPath = path.join(ROOT, "website", "version.json");
   const websiteVersionPath = path.join(websiteDir, "version.json");
   const sourceWebsiteBuffer = await fs.readFile(sourceWebsiteVersionPath);
@@ -241,14 +242,13 @@ async function readVersionSources(websiteDir) {
     packageVersion,
     tsVersion,
     tauriVersion,
+    actionParityVersion,
     cargoVersion,
     lockVersion,
     sourceWebsiteVersion: sourceWebsite.version,
     deploymentWebsiteVersion: website.version,
     changelog,
-    websiteVersionBuffer,
-    websiteVersionBytes: websiteVersionBuffer.length,
-    websiteVersionSha256: createHash("sha256").update(websiteVersionBuffer).digest("hex"),
+    website,
   };
 }
 
@@ -258,6 +258,7 @@ async function assertVersionConsistency(config) {
     "package.json": versions.packageVersion,
     "src/version.ts": versions.tsVersion,
     "src-tauri/tauri.conf.json": versions.tauriVersion,
+    "src/generated/action-parity.json": versions.actionParityVersion,
     "src-tauri/Cargo.toml": versions.cargoVersion,
     "src-tauri/Cargo.lock:u-king-mini": versions.lockVersion,
     "website/version.json": versions.sourceWebsiteVersion,
@@ -270,11 +271,7 @@ async function assertVersionConsistency(config) {
   }
   const escapedVersion = config.version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   if (!(new RegExp(`^## ${escapedVersion}（`, "m")).test(versions.changelog)) fail(`CHANGELOG.md 缺少 ${config.version} 条目`);
-  return {
-    buffer: versions.websiteVersionBuffer,
-    bytes: versions.websiteVersionBytes,
-    sha256: versions.websiteVersionSha256,
-  };
+  return versions.website;
 }
 
 async function macZipVersion(zipPath) {
@@ -461,13 +458,27 @@ async function freezeReleaseInputs(inspected, websiteVersion, config) {
     if (await sha256(snapshotPath) !== artifact.sha256) fail(`冻结 ${artifact.name} 时内容发生变化；中止发布`);
     artifacts.push({ ...artifact, path: snapshotPath });
   }
-  if (!Buffer.isBuffer(websiteVersion.buffer) || websiteVersion.bytes !== websiteVersion.buffer.length) fail("冻结的 version.json 字节快照无效");
-  const metadataHash = createHash("sha256").update(websiteVersion.buffer).digest("hex");
-  if (metadataHash !== websiteVersion.sha256) fail("冻结的 version.json 哈希不一致");
+  const macZip = artifacts.find((artifact) => artifact.kind === "mac-zip");
+  const version = { ...websiteVersion };
+  delete version.mac_manifest_sig;
+  if (macZip) {
+    version.mac_sha256 = macZip.sha256;
+    // The corresponding PEM public key is embedded via UKING_MAC_MANIFEST_PUBKEY_PEM.
+    const signingKeyPath = process.env.UKING_MAC_MANIFEST_PRIVATE_KEY_PATH;
+    if (signingKeyPath) {
+      const key = await fs.readFile(signingKeyPath);
+      const payload = Buffer.from(`v1\n${version.version}\n${macZip.sha256.toLowerCase()}\n`);
+      version.mac_manifest_sig = sign("sha256", payload, key).toString("base64");
+    }
+  } else {
+    delete version.mac_sha256;
+  }
+  const metadataBuffer = Buffer.from(JSON.stringify(version, null, 2) + "\n");
+  const metadataHash = createHash("sha256").update(metadataBuffer).digest("hex");
   const metadataPath = path.join(snapshotDir, "version.json");
-  await fs.writeFile(metadataPath, websiteVersion.buffer, { flag: "wx" });
-  if (await sha256(metadataPath) !== websiteVersion.sha256) fail("冻结 version.json 后哈希不一致");
-  const metadata = { name: "version.json", path: metadataPath, bytes: websiteVersion.bytes, sha256: websiteVersion.sha256 };
+  await fs.writeFile(metadataPath, metadataBuffer, { flag: "wx" });
+  if (await sha256(metadataPath) !== metadataHash) fail("冻结 version.json 后哈希不一致");
+  const metadata = { name: "version.json", path: metadataPath, bytes: metadataBuffer.length, sha256: metadataHash };
   let skill = null;
   if (config.targets.some((target) => target.skillPaths.length > 0)) {
     const skillBuffer = await fs.readFile(path.join(ROOT, "website", "skills", "install-windows.json"));
