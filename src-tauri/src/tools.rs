@@ -8,7 +8,7 @@
 //! 真正的重型下载（Node 运行时 + OpenClaw ~400MB）留给各工具自己的安装脚本，
 //! 与复杂版 toolkit 的 install-windows.bat 一脉相承，这里只做「入口聚合 + 状态展示」。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// 一个可安装工具的元信息（回前端渲染卡片）。
@@ -785,11 +785,26 @@ fn uking_home() -> PathBuf {
 }
 
 /// ClawX 官方国内下载源（阿里云 OSS）。版本会变，**不能硬编码版本号文件名**
-/// —— 官方发新版会删旧文件（实测 0.4.10 → 0.4.11 后旧链 NoSuchKey/404，客户装不上）。
-/// 这里拉 `release-info.json` 动态取当前平台直链；拉不到才回退到一个兜底版本。
+/// —— 官方发新版会删旧文件（实测 0.4.10 → 0.4.11 → 0.7.1 后旧链 NoSuchKey/404，客户装不上）。
+/// 这里拉 `release-info.json` 动态取当前平台直链，并配合同目录 `latest.yml` 拿精确字节数与
+/// SHA-512；拉不到才回退到兜底版本。
 const CLAWX_RELEASE_MANIFEST: &str = "https://oss.intelli-spectrum.com/latest/release-info.json";
+#[cfg_attr(not(windows), allow(dead_code))]
+const CLAWX_LATEST_YML: &str = "https://oss.intelli-spectrum.com/latest/latest.yml";
 /// 兜底直链：网络/解析失败时用。**发现客户报 404 就把这里更到 release-info.json 的当前版本**。
-const CLAWX_FALLBACK_URL: &str = "https://oss.intelli-spectrum.com/latest/ClawX-0.4.11-win-x64.exe";
+const CLAWX_FALLBACK_URL: &str = "https://oss.intelli-spectrum.com/latest/ClawX-0.7.1-win-x64.exe";
+const CLAWX_OSS_PREFIX: &str = "https://oss.intelli-spectrum.com/";
+const CLAWX_GH_PREFIX: &str = "https://github.com/ValueCell-ai/ClawX/releases/download/";
+/// ClawX 0.7.x 实测 ~408 MB（389 MiB）；在拿不到精确字节数时用于估算进度与最低体积下限。
+#[cfg_attr(not(windows), allow(dead_code))]
+const CLAWX_EST_MB: u64 = 390;
+#[cfg_attr(not(windows), allow(dead_code))]
+const CLAWX_MIN_BYTES: u64 = 150_000_000;
+
+/// ClawX 兜底直链（单一真相源，lib.rs 复用，避免两处版本号漂移）。
+pub fn clawx_fallback_url() -> &'static str {
+    CLAWX_FALLBACK_URL
+}
 
 /// UU远程（原网易 GameViewer 远程，网易官方出品）下载页。手机/平板/另一台电脑远控这台机器 ——
 /// 定位「出门在外用手机盯着 AI 在电脑上干活、随时接管」。官方站 uuyc.163.com，全平台客户端都在这。
@@ -894,32 +909,510 @@ fn uu_remote_installed() -> bool {
     false
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClawxRelease {
+    version: String,
+    primary_url: String,
+    fallback_url: Option<String>,
+    integrity: ClawxIntegrity,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClawxIntegrity {
+    Sha512 { size: Option<u64>, sha512: String },
+    LengthAndHeaderOnly,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ClawxLatestFile {
+    url: Option<String>,
+    sha512: Option<String>,
+    size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ClawxLatestYml {
+    files: Option<Vec<ClawxLatestFile>>,
+    path: Option<String>,
+    sha512: Option<String>,
+    size: Option<u64>,
+}
+
+fn url_basename(url: &str) -> Option<&str> {
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    let name = clean.rsplit('/').next()?.trim();
+    if name.is_empty() || name.contains("..") || name.contains('\\') {
+        return None;
+    }
+    Some(name)
+}
+
+fn is_trusted_clawx_url(url: &str) -> bool {
+    let Ok(parsed) = tauri::Url::parse(url) else {
+        return false;
+    };
+    [CLAWX_OSS_PREFIX, CLAWX_GH_PREFIX].iter().any(|prefix| {
+        let Some(tail) = url.strip_prefix(prefix) else {
+            return false;
+        };
+        let path = tail.split(['?', '#']).next().unwrap_or_default();
+        // URL 解析会消去点路径，原始路径也要拒绝明文和百分号编码的父目录。
+        parsed.as_str().starts_with(prefix)
+            && !path.contains('\\')
+            && !path.split('/').any(|segment| {
+                segment.to_ascii_lowercase().replace("%2e", ".") == ".."
+            })
+    })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn clawx_github_fallback_url(version: &str, primary_url: &str) -> Option<String> {
+    let ver = version.trim().trim_start_matches('v');
+    if ver.is_empty()
+        || !ver
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return None;
+    }
+    let filename = url_basename(primary_url)?;
+    if !(filename.ends_with(".exe") || filename.ends_with(".dmg")) {
+        return None;
+    }
+    let url = format!("{CLAWX_GH_PREFIX}v{ver}/{filename}");
+    is_trusted_clawx_url(&url).then_some(url)
+}
+
+fn parse_clawx_release_manifest(raw: &str, os: &str, arch: &str) -> Option<(String, String)> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let version = v
+        .get("version")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let dl = v.get("downloads")?;
+    let url = if os == "macos" {
+        let a = if arch == "aarch64" { "arm64" } else { "x64" };
+        dl.get("mac").and_then(|m| m.get(a)).and_then(|u| u.as_str())
+    } else {
+        let preferred = if arch == "aarch64" { "arm64" } else { "x64" };
+        dl.get("win")
+            .and_then(|w| w.get(preferred).or_else(|| w.get("x64")))
+            .and_then(|u| u.as_str())
+    }?;
+    let url = url.trim().to_string();
+    if !is_trusted_clawx_url(&url) {
+        return None;
+    }
+    Some((version, url))
+}
+
+/// 从 electron-builder 的 `latest.yml` 提取精确 `size` 与 `sha512`（base64）。
+/// 只有文件名与当前待下载安装包一致时才采信（避免 win-arm64 或发布瞬间版本漂移误拒）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_clawx_latest_yml(raw: &str, expected_filename: &str) -> Option<ClawxIntegrity> {
+    let yml: ClawxLatestYml = serde_yaml::from_str(raw).ok()?;
+    if let Some(files) = yml.files {
+        for f in files {
+            let name_match = f
+                .url
+                .as_deref()
+                .and_then(url_basename)
+                .is_some_and(|n| n.eq_ignore_ascii_case(expected_filename));
+            if name_match {
+                if let Some(sha) = f.sha512.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(ClawxIntegrity::Sha512 {
+                        size: f.size.filter(|&sz| sz > 0),
+                        sha512: sha.into(),
+                    });
+                }
+            }
+        }
+    }
+    let top_match = yml
+        .path
+        .as_deref()
+        .and_then(url_basename)
+        .is_some_and(|n| n.eq_ignore_ascii_case(expected_filename));
+    if top_match {
+        if let Some(sha) = yml.sha512.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(ClawxIntegrity::Sha512 {
+                size: yml.size.filter(|&sz| sz > 0),
+                sha512: sha.into(),
+            });
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_clawx_integrity(
+    primary_url: &str,
+    mut fetch_latest: impl FnMut(&str) -> Option<String>,
+) -> ClawxIntegrity {
+    let Some(filename) = url_basename(primary_url) else {
+        return ClawxIntegrity::LengthAndHeaderOnly;
+    };
+    let mut fetch_matching = |url: &str| {
+        fetch_latest(url).and_then(|raw| parse_clawx_latest_yml(&raw, filename))
+    };
+    if let Some(integrity) = fetch_matching(CLAWX_LATEST_YML) {
+        return integrity;
+    }
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let retry_url = format!("{CLAWX_LATEST_YML}?t={timestamp}");
+    fetch_matching(&retry_url).unwrap_or(ClawxIntegrity::LengthAndHeaderOnly)
+}
+
+/// 从 `curl -sSIL` 输出的多跳响应头里提取最终 2xx 响应的 `Content-Length`。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_content_length(headers: &str) -> Option<u64> {
+    let mut last_status: u16 = 0;
+    let mut last_len: Option<u64> = None;
+    for raw_line in headers.lines() {
+        let line = raw_line.trim();
+        if line.to_ascii_uppercase().starts_with("HTTP/") {
+            last_status = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            last_len = None;
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(n) = v.trim().parse::<u64>() {
+                    if n > 0 {
+                        last_len = Some(n);
+                    }
+                }
+            }
+        }
+    }
+    if (200..300).contains(&last_status) {
+        last_len
+    } else {
+        None
+    }
+}
+
+/// 极小标准 base64 编码（与 dshdesk.rs 同款，叶子工具不跨模块耦合）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// 流式计算安装包 SHA-512 并编码为 base64（匹配 electron-builder `latest.yml`）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sha512_base64(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha512};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("读取安装包失败: {e}"))?;
+    let mut hasher = Sha512::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("读取安装包失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(b64_encode(&hasher.finalize()))
+}
+
+// 此错误专指既无精确字节数又无 SHA-512，调用方据此转到浏览器手动下载。
+#[cfg_attr(not(windows), allow(dead_code))]
+const UNVERIFIED_INSTALLER: &str = "unverified: 缺少精确文件大小和 SHA-512 校验值";
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn require_installer_integrity(
+    size: Option<u64>,
+    sha512: Option<&str>,
+) -> Result<(), String> {
+    if size.is_none() && sha512.is_none() {
+        return Err(UNVERIFIED_INSTALLER.into());
+    }
+    Ok(())
+}
+
+/// 校验下载完成的 Windows 安装程序（PE `MZ` 头及至少一种依据：精确字节数或 SHA-512）。
+/// 任何一项不通过即拒绝启动 NSIS，杜绝把半截坏包/错误页丢给安装器弹出 `NSIS Error`。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn verify_downloaded_installer(
+    path: &Path,
+    expected_size: Option<u64>,
+    expected_sha512_b64: Option<&str>,
+    min_bytes: u64,
+) -> Result<u64, String> {
+    use std::io::Read;
+    require_installer_integrity(expected_size, expected_sha512_b64)?;
+    let sz = std::fs::metadata(path)
+        .map_err(|e| format!("读取安装包信息失败: {e}"))?
+        .len();
+    if let Some(exp) = expected_size {
+        if sz != exp {
+            return Err(format!(
+                "安装包下载不完整（已下 {sz} 字节，应为 {exp} 字节）"
+            ));
+        }
+    } else if sz < min_bytes {
+        return Err(format!(
+            "安装包不完整（仅 {sz} 字节，低于预期下限 {min_bytes} 字节）"
+        ));
+    }
+
+    let mut f = std::fs::File::open(path).map_err(|e| format!("打开安装包失败: {e}"))?;
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic)
+        .map_err(|e| format!("读取安装包文件头失败: {e}"))?;
+    if magic != *b"MZ" {
+        return Err("下载到的文件不是有效的 Windows 安装程序（可能被网络/代理拦截）".into());
+    }
+    drop(f);
+
+    if let Some(exp_sha) = expected_sha512_b64 {
+        let actual = sha512_base64(path)?;
+        if actual.trim() != exp_sha.trim() {
+            return Err("安装包 SHA-512 校验失败（文件已损坏或与官方清单不符）".into());
+        }
+    }
+    Ok(sz)
+}
+
+#[cfg(test)]
+mod clawx_download_tests {
+    use super::*;
+
+    fn demo_integrity(size: Option<u64>) -> ClawxIntegrity {
+        ClawxIntegrity::Sha512 { size, sha512: "demo-sha".into() }
+    }
+
+    #[test]
+    fn release_manifest_selects_platform_and_arch() {
+        let win_x64 = format!("{CLAWX_OSS_PREFIX}demo-x64.exe");
+        let win_arm64 = format!("{CLAWX_GH_PREFIX}v0.0.0/demo-arm64.exe");
+        let mac_arm64 = format!("{CLAWX_OSS_PREFIX}demo-arm64.dmg");
+        let raw = serde_json::json!({
+            "version": "0.0.0",
+            "downloads": {"win": {"x64": win_x64, "arm64": win_arm64}, "mac": {"arm64": mac_arm64}}
+        }).to_string();
+        for (os, arch, url) in [("windows", "x86_64", win_x64), ("windows", "aarch64", win_arm64), ("macos", "aarch64", mac_arm64)] {
+            assert_eq!(parse_clawx_release_manifest(&raw, os, arch), Some(("0.0.0".into(), url)));
+        }
+    }
+
+    #[test]
+    fn release_manifest_rejects_untrusted_url_and_missing_downloads() {
+        let raw = r#"{"version":"0.0.0","downloads":{"win":{"x64":"https://evil.example.com/x.exe"}}}"#;
+        assert_eq!(parse_clawx_release_manifest(raw, "windows", "x86_64"), None);
+        assert_eq!(parse_clawx_release_manifest(r#"{"version":"0.0.0"}"#, "windows", "x86_64"), None);
+    }
+
+    #[test]
+    fn github_release_urls_reject_parent_path_segments() {
+        for path in ["../../demo.exe", "v1/%2e%2E/demo.exe", "v1/../v2/demo.exe"] {
+            assert!(!is_trusted_clawx_url(&format!("{CLAWX_GH_PREFIX}{path}")));
+        }
+        assert!(is_trusted_clawx_url(&format!("{CLAWX_GH_PREFIX}v1/demo.exe")));
+        assert!(clawx_github_fallback_url("1", "https://example.com/foo\\demo.exe").is_none());
+    }
+
+    #[test]
+    fn latest_yml_matches_basename_case_insensitively() {
+        let raw = "files:\n  - url: other.exe\n    size: 10\n    sha512: other\n  - url: https://example.com/releases/DEMO.EXE?download=1\n    size: 42\n    sha512: demo-sha\n";
+        assert_eq!(parse_clawx_latest_yml(raw, "demo.exe"), Some(demo_integrity(Some(42))));
+        assert_eq!(parse_clawx_latest_yml(raw, "missing.exe"), None);
+    }
+
+    #[test]
+    fn latest_yml_accepts_top_level_fallback() {
+        let raw = "files: []\npath: releases/DEMO.EXE\nsize: 42\nsha512: demo-sha\n";
+        assert_eq!(parse_clawx_latest_yml(raw, "demo.exe"), Some(demo_integrity(Some(42))));
+        assert_eq!(parse_clawx_latest_yml(raw, "other.exe"), None);
+    }
+
+    #[test]
+    fn latest_yml_requires_sha512_but_size_is_optional() {
+        for (fields, expected) in [
+            ("size: 42", None),
+            ("sha512: demo-sha", Some(demo_integrity(None))),
+        ] {
+            let top = format!("path: demo.exe\n{fields}\n");
+            let file = format!("files:\n  - url: demo.exe\n    {fields}\n");
+            assert_eq!(parse_clawx_latest_yml(&top, "demo.exe"), expected);
+            assert_eq!(parse_clawx_latest_yml(&file, "demo.exe"), expected);
+        }
+    }
+
+    #[test]
+    fn latest_yml_mismatch_retries_and_reports_integrity() {
+        let manifest = format!(
+            r#"{{"version":"1","downloads":{{"win":{{"x64":"{CLAWX_OSS_PREFIX}demo-new.exe"}}}}}}"#
+        );
+        let (_, url) = parse_clawx_release_manifest(&manifest, "windows", "x86_64").unwrap();
+        let stale = "path: demo-old.exe\nsize: 41\nsha512: stale-sha\n";
+        let current = "path: demo-new.exe\nsize: 42\nsha512: demo-sha\n";
+        for (first, second, expected) in [
+            (Some(stale), Some(current), demo_integrity(Some(42))),
+            (None, Some(current), demo_integrity(Some(42))),
+            (Some(stale), Some(stale), ClawxIntegrity::LengthAndHeaderOnly),
+        ] {
+            let mut requests = Vec::new();
+            let integrity = resolve_clawx_integrity(&url, |requested_url| {
+                requests.push(requested_url.to_owned());
+                match requests.len() {
+                    1 => first.map(str::to_owned),
+                    2 => second.map(str::to_owned),
+                    _ => panic!("只应重试一次"),
+                }
+            });
+            assert_eq!(integrity, expected);
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0], CLAWX_LATEST_YML);
+            assert!(requests[1].starts_with(&format!("{CLAWX_LATEST_YML}?t=")));
+        }
+    }
+
+    #[test]
+    fn content_length_uses_only_final_success_response() {
+        let redirect = "HTTP/1.1 302 Found\r\nContent-Length: 10\r\n\r\n";
+        assert_eq!(parse_content_length(&format!("{redirect}HTTP/2 200 OK\r\ncontent-length: 42\r\n\r\n")), Some(42));
+        assert_eq!(parse_content_length("HTTP/2 200 OK\nContent-Length: 42\n\nHTTP/2 404 Not Found\nContent-Length: 7\n"), None);
+        assert_eq!(parse_content_length(&format!("{redirect}HTTP/2 200 OK\r\n\r\n")), None);
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        for (raw, encoded) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg==")] {
+            assert_eq!(b64_encode(raw.as_bytes()), encoded);
+        }
+    }
+
+    struct TempInstaller(PathBuf);
+
+    impl Drop for TempInstaller {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn temp_installer() -> Result<TempInstaller, std::time::SystemTimeError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // 独立文件避免并行测试互相覆盖；断言失败时也通过 Drop 清理。
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        Ok(TempInstaller(std::env::temp_dir().join(format!(
+            "uking-clawx-test-{}-{unique}-{}.exe", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+        ))))
+    }
+
+    #[test]
+    fn installer_verification_rejects_half_of_400_mb_without_sha512() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = temp_installer()?;
+        std::fs::write(&tmp.0, b"MZ")?;
+        std::fs::OpenOptions::new().write(true).open(&tmp.0)?.set_len(200_000_000)?;
+        let err = verify_downloaded_installer(&tmp.0, Some(400_000_000), None, CLAWX_MIN_BYTES)
+            .expect_err("应拒绝只下载一半的安装包");
+        assert!(err.contains("应为 400000000"));
+        // 同一个半包超过体积下限，网络又未提供精确长度时也必须拒绝。
+        assert_eq!(
+            verify_downloaded_installer(&tmp.0, None, None, CLAWX_MIN_BYTES),
+            Err(UNVERIFIED_INSTALLER.into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn installer_verification_rejects_corruption_and_accepts_valid_file() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = temp_installer()?;
+        std::fs::write(&tmp.0, b"MZdemo")?;
+        let sha = "Ac+wjK/6jIH/DEXV/5cBOzezXpM5ssZqL74oKahi50DmtqGRI/S0RJ1MHkCx72gCJYb6Fet4LHD30h7LJzlUIg==";
+        assert_eq!(sha512_base64(&tmp.0)?, sha);
+        let err = verify_downloaded_installer(&tmp.0, Some(7), None, 2).expect_err("应拒绝半包");
+        assert!(err.contains("应为 7"));
+        let err = verify_downloaded_installer(&tmp.0, None, Some(sha), 7).expect_err("应检查下限");
+        assert!(err.contains("低于预期下限"));
+        let err = verify_downloaded_installer(&tmp.0, Some(6), Some("wrong-sha"), 2).expect_err("应拒绝哈希不符");
+        assert!(err.contains("SHA-512"));
+        assert_eq!(verify_downloaded_installer(&tmp.0, Some(6), Some(sha), 2), Ok(6));
+        assert_eq!(verify_downloaded_installer(&tmp.0, None, Some(sha), 2), Ok(6));
+        assert_eq!(verify_downloaded_installer(&tmp.0, Some(6), None, 2), Ok(6));
+        std::fs::write(&tmp.0, b"NOdemo")?;
+        let err = verify_downloaded_installer(&tmp.0, Some(6), None, 2).expect_err("应拒绝非安装包");
+        assert!(err.contains("不是有效的 Windows 安装程序"));
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn resolve_clawx_release() -> ClawxRelease {
+    let manifest_raw = crate::installer::curl(&[
+        "-fsSL",
+        "-m",
+        "20",
+        "-A",
+        "U-King/1.0",
+        CLAWX_RELEASE_MANIFEST,
+    ])
+    .ok();
+    let (version, primary_url) = manifest_raw
+        .as_deref()
+        .and_then(|s| parse_clawx_release_manifest(s, std::env::consts::OS, std::env::consts::ARCH))
+        .unwrap_or_else(|| ("0.7.1".into(), CLAWX_FALLBACK_URL.into()));
+    let fallback_url = clawx_github_fallback_url(&version, &primary_url);
+    let integrity = resolve_clawx_integrity(&primary_url, |url| {
+        crate::installer::curl(&[
+            "-fsSL",
+            "-m",
+            "15",
+            "-A",
+            "U-King/1.0",
+            url,
+        ])
+        .ok()
+    });
+    ClawxRelease {
+        version,
+        primary_url,
+        fallback_url,
+        integrity,
+    }
+}
+
 /// 动态取 ClawX 当前平台的官方下载直链。失败兜底到 CLAWX_FALLBACK_URL（绝不返回坏链）。
-/// 平台键：Windows→win.x64、macOS arm→mac.arm64、macOS x86→mac.x64。
+/// 平台键：Windows→win.x64/arm64、macOS arm→mac.arm64、macOS x86→mac.x64。
 pub fn clawx_download_url() -> String {
     // release-info.json 需带 User-Agent，否则 OSS 可能返回空响应（见下载源 memory）。
     let raw = crate::installer::curl(&[
-        "-sS",
+        "-fsSL",
         "-m",
         "20",
         "-A",
         "U-King/1.0",
         CLAWX_RELEASE_MANIFEST,
     ]);
-    let url = raw.ok().and_then(|s| {
-        let v: serde_json::Value = serde_json::from_str(&s).ok()?;
-        let dl = v.get("downloads")?;
-        #[cfg(target_os = "macos")]
-        let key = if std::env::consts::ARCH == "aarch64" {
-            ("mac", "arm64")
-        } else {
-            ("mac", "x64")
-        };
-        #[cfg(not(target_os = "macos"))]
-        let key = ("win", "x64");
-        dl.get(key.0)?.get(key.1)?.as_str().map(String::from)
-    });
-    url.filter(|u| u.starts_with("https://"))
+    raw.ok()
+        .and_then(|s| parse_clawx_release_manifest(&s, std::env::consts::OS, std::env::consts::ARCH))
+        .map(|(_, url)| url)
         .unwrap_or_else(|| CLAWX_FALLBACK_URL.to_string())
 }
 
@@ -1297,68 +1790,208 @@ mod catalog_probe_tests {
     }
 }
 
-/// 帮用户下载并**静默安装** ClawX（NSIS `/S`）。小白主路径：点一下全自动，不用手点下一步。
-/// 流程：动态取直链 → 下到临时目录(curl -o，重试 OSS/官方) → 跑 `<exe> /S`(NSIS 静默) →
-/// 等装完(轮询 clawx_app_installed)。静默装失败(杀软拦/权限)→ 回退「非静默」拉起安装界面。
-/// 返回人话进度给前端 toast。仅 Windows（ClawX 只有 Windows/Mac/Linux 各自包，这里管 Win）。
+/// 大安装包断点续传下载（ClawX ~408MB / UU远程 ~86MB 共用）。
+///
+/// 🔴 2026-11-29 客户截图实锤 `NSIS Error: Installer integrity check has failed`：旧实现
+/// `curl -sSL -m 600` 一把梭，**丢掉 curl 退出码**、只卡「≥50MB」。ClawX 0.7.x 涨到 408MB 后，
+/// 慢网 600s 超时 / 中途断流留下的 50~407MB 半包被当成「下载完成」直接 `/S` 执行，NSIS 自校验
+/// 失败后又把同一个坏包可视拉起 → 客户看到那个红叉弹窗。现在的硬约束：
+///  ① curl 带 `-f`（4xx/5xx 不落错误页）+ `-C -` 同源断点续传 + `--retry`，每源最多 4 轮；
+///  ② 换源前清半包（跨源字节不可续）；
+///  ③ 至少有精确字节数或 SHA-512 才下载，收尾必须过 [`verify_downloaded_installer`]，
+///     任何一项不过就删包、绝不交给安装器。
+/// 当前 curl 跟随重定向，HEAD 和下载均未检查最终 origin。
 #[cfg(windows)]
-pub fn install_clawx(on_progress: &(dyn Fn(&str) + Send + Sync)) -> Result<String, String> {
+#[allow(clippy::too_many_arguments)]
+fn download_installer_resumable(
+    label: &str,
+    urls: &[String],
+    tmp: &Path,
+    expected_size: Option<u64>,
+    expected_sha512_b64: Option<&str>,
+    min_bytes: u64,
+    est_mb: u64,
+    on_progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<u64, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    // 前置去重（幂等）：已装就别再下 210MB 重装 —— 修「装了没检测到 / Wizard『一键全安装』无条件重装 → 又装一次」。
+    let tmp_s = tmp.to_string_lossy().to_string();
+    let mut last_err = String::from("没有可用的下载地址");
+    for (idx, url) in urls.iter().enumerate() {
+        let _ = std::fs::remove_file(tmp); // 换源：半包不可跨源续传
+        if idx > 0 {
+            on_progress(&format!("主下载源不稳定，已切换备用源继续下载 {label}…"));
+        }
+        // 精确总字节：优先官方清单；拿不到就 HEAD 取最终 2xx 的 Content-Length（只用于进度与比对）。
+        let total = expected_size.or_else(|| {
+            crate::installer::curl(&["-sSIL", "-A", "Mozilla/5.0 U-King", "-m", "15", url])
+                .ok()
+                .and_then(|h| parse_content_length(&h))
+        });
+        if let Err(e) = require_installer_integrity(total, expected_sha512_b64) {
+            last_err = e;
+            continue;
+        }
+        let total_mb = total.map(|b| b / 1_000_000).filter(|m| *m > 0).unwrap_or(est_mb);
+        let mut downloaded = false;
+        for attempt in 1..=4u32 {
+            let spawned = std::process::Command::new(crate::installer::system_tool("curl"))
+                .args([
+                    "--ssl-no-revoke",
+                    "-fL",
+                    "-sS",
+                    "-C",
+                    "-",
+                    "--retry",
+                    "3",
+                    "--retry-delay",
+                    "3",
+                    "--connect-timeout",
+                    "20",
+                    "-m",
+                    "1800",
+                    "-A",
+                    "Mozilla/5.0 U-King",
+                    "-o",
+                    &tmp_s,
+                    url.as_str(),
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            let mut child = match spawned {
+                Ok(c) => c,
+                Err(e) => return Err(format!("启动下载失败: {e}")),
+            };
+            let code = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break st.code().unwrap_or(-1),
+                    Ok(None) => {}
+                    Err(_) => break -1,
+                }
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                let mb = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0) / 1_000_000;
+                if mb > 0 {
+                    let pct = ((mb * 100) / total_mb.max(1)).min(99);
+                    on_progress(&format!(
+                        "正在下载 {label}… {mb} / {total_mb} MB（{pct}%，断网会自动续传，请耐心等）"
+                    ));
+                }
+            };
+            let sz = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
+            if total.is_some_and(|t| sz > t) || matches!(code, 33 | 36) {
+                // 比官方还大 = 续传拼错；33/36 = 服务器不认断点 → 只能清掉从头来
+                let _ = std::fs::remove_file(tmp);
+            }
+            if code == 0 || total.is_some_and(|t| sz == t) {
+                downloaded = true;
+                break;
+            }
+            last_err = format!("curl 退出码 {code}（已下 {} MB）", sz / 1_000_000);
+            on_progress(&format!(
+                "{label} 下载中断，正在第 {attempt}/4 次断点续传（已下 {} MB）…",
+                sz / 1_000_000
+            ));
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        if !downloaded {
+            continue;
+        }
+        on_progress(&format!("{label} 下载完成，正在校验安装包完整性…"));
+        match verify_downloaded_installer(tmp, total, expected_sha512_b64, min_bytes) {
+            Ok(sz) => return Ok(sz),
+            Err(e) => {
+                let _ = std::fs::remove_file(tmp);
+                last_err = e;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(tmp);
+    Err(last_err)
+}
+
+#[cfg(windows)]
+fn open_manual_installer_download(label: &str, url: &str) -> Result<String, String> {
+    tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| {
+        format!("{UNVERIFIED_INSTALLER}。打开浏览器失败：{e}。请手动访问 {url} 下载 {label}。")
+    })?;
+    Ok(format!("{label} 缺少完整性校验依据，已打开浏览器，请手动下载安装。"))
+}
+
+/// 帮用户下载并**静默安装** ClawX（NSIS `/S`）。小白主路径：点一下全自动，不用手点下一步。
+/// 流程：release-info.json 取直链 + latest.yml 取精确 size/SHA-512 → 断点续传下载（OSS 主源 →
+/// GitHub 同名资产兜底）→ 完整性校验通过才跑 `<exe> /S` → 轮询 clawx_app_installed。
+/// 静默装失败(杀软拦/权限)→ 回退「非静默」拉起安装界面（此时包已校验过，不会再弹 NSIS Error）。
+/// 返回人话进度给前端 toast。仅 Windows（ClawX 只有 Windows/Mac/Linux 各自包，这里管 Win）。
+#[cfg(windows)]
+pub fn install_clawx(force: bool, on_progress: &(dyn Fn(&str) + Send + Sync)) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // 前置去重（幂等）：已装就别再下 ~400MB 重装 —— 修「装了没检测到 / Wizard『一键全安装』无条件重装 → 又装一次」。
     // 后端兜底，不管前端哪条路调进来都安全（App.tsx openTool 有 fresh 去重，但 Wizard 的『一键全安装』没有）。
     // 口径 = clawx_app_installed()，与「已装」徽标和装完轮询完全一致，不引入第三套判据。
-    if crate::providers::clawx_app_installed() {
+    if !force && crate::providers::clawx_app_installed() {
         on_progress("检测到 ClawX 已安装，跳过重复安装。");
         return Ok("ClawX 已安装（跳过重复安装）。".into());
     }
 
-    let url = clawx_download_url();
-    let tmp = std::env::temp_dir().join("ClawX-Setup-uking.exe");
-    let _ = std::fs::remove_file(&tmp);
-
-    // 下载（curl -o；ClawX 包 ~210MB）。spawn 后边等边轮询临时文件大小报 MB 进度 ——
-    // 让小白看到「正在下载 12 MB / 210 MB」而不是干等以为卡死。
-    on_progress("开始下载 ClawX（约 210 MB，网络好约 1-3 分钟，请耐心等）…");
-    let mut child = std::process::Command::new(crate::installer::system_tool("curl"))
-        .args([
-            "-sSL",
-            "-A",
-            "Mozilla/5.0 U-King",
-            "-m",
-            "600",
-            "-o",
-            &tmp.to_string_lossy(),
-            &url,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("启动下载失败: {e}"))?;
-    // 总大小未知（OSS 不一定回 Content-Length），按经验 ~210MB 估算百分比，给个安心感。
-    const EST_TOTAL_MB: u64 = 210;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,           // 下载进程结束
-            Ok(None) => {}                  // 还在下
-            Err(_) => break,
-        }
-        std::thread::sleep(std::time::Duration::from_millis(700));
-        let mb = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) / 1_000_000;
-        if mb > 0 {
-            let pct = ((mb * 100) / EST_TOTAL_MB).min(99);
-            on_progress(&format!("正在下载 ClawX… {mb} / {EST_TOTAL_MB} MB（{pct}%，请耐心等）"));
+    if force {
+        on_progress("正在关闭 ClawX，准备重新安装…");
+        // 旧程序占用文件会妨碍覆盖安装；未运行或无法关闭时仍允许安装器自行处理。
+        if let Ok(mut child) = std::process::Command::new("taskkill")
+            .args(["/IM", "ClawX.exe", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while matches!(child.try_wait(), Ok(None)) {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
         }
     }
-    let sz = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-    if sz < 50_000_000 {
-        let _ = std::fs::remove_file(&tmp);
+
+    on_progress("正在获取 ClawX 最新版本信息…");
+    let rel = resolve_clawx_release();
+    let (expected_size, expected_sha512_b64) = match &rel.integrity {
+        ClawxIntegrity::Sha512 { size, sha512 } => (*size, Some(sha512.as_str())),
+        ClawxIntegrity::LengthAndHeaderOnly => {
+            on_progress("ClawX 最新清单未提供匹配的 SHA-512，将核对下载源的精确文件大小与文件头。");
+            (None, None)
+        }
+    };
+    let tmp = std::env::temp_dir().join("ClawX-Setup-uking.exe");
+    let mut urls = vec![rel.primary_url.clone()];
+    if let Some(f) = rel.fallback_url.clone().filter(|f| *f != rel.primary_url) {
+        urls.push(f);
+    }
+    let est_mb = expected_size.map(|b| b / 1_000_000).unwrap_or(CLAWX_EST_MB);
+    on_progress(&format!(
+        "开始下载 ClawX {}（约 {est_mb} MB，网络慢时可能要十几分钟，断网会自动续传）…",
+        rel.version
+    ));
+    if let Err(e) = download_installer_resumable(
+        "ClawX",
+        &urls,
+        &tmp,
+        expected_size,
+        expected_sha512_b64,
+        CLAWX_MIN_BYTES,
+        CLAWX_EST_MB,
+        on_progress,
+    ) {
+        if e == UNVERIFIED_INSTALLER {
+            return open_manual_installer_download("ClawX", &rel.primary_url);
+        }
         return Err(format!(
-            "ClawX 下载失败（{} 字节）。可在工具卡点「打开下载页」手动下。",
-            sz
+            "ClawX 下载失败：{e}。不完整的安装包已自动清理，可稍后重试，或在工具卡点「打开下载页」手动下载。"
         ));
     }
-    on_progress("下载完成，正在安装 ClawX…");
+    on_progress("校验通过，正在安装 ClawX…");
 
     // NSIS 静默安装：/S。部分机器静默会被杀软拦 → 失败回退拉起常规安装界面。
     let silent = std::process::Command::new(&tmp)
@@ -1370,7 +2003,10 @@ pub fn install_clawx(on_progress: &(dyn Fn(&str) + Send + Sync)) -> Result<Strin
             // 等静默装完（最多 ~120s 轮询，给慢盘/杀软扫描留余量）；装好 clawx_app_installed 会变 true
             for _ in 0..60 {
                 std::thread::sleep(std::time::Duration::from_secs(2));
-                if crate::providers::clawx_app_installed() {
+                // 重装时旧文件一直存在，必须等新安装器成功退出，不能把旧安装误认成完成。
+                let installer_done = !force
+                    || matches!(child.try_wait(), Ok(Some(status)) if status.success());
+                if installer_done && crate::providers::clawx_app_installed() {
                     let _ = std::fs::remove_file(&tmp);
                     on_progress("安装完成，正在放行网络 + 接入虾盘云…");
                     // 装完立刻预放行防火墙：ClawX 第一次开会监听本地端口，不预放行小白
@@ -1388,7 +2024,9 @@ pub fn install_clawx(on_progress: &(dyn Fn(&str) + Send + Sync)) -> Result<Strin
                 return Ok("ClawX 正在后台安装，稍候会自动完成并接入虾盘云。".into());
             }
             // ② 静默进程已退出：再确认一次是否其实已装好（探测偶尔滞后于进程退出，别误判成失败）。
-            if crate::providers::clawx_app_installed() {
+            let installer_done = !force
+                || matches!(child.try_wait(), Ok(Some(status)) if status.success());
+            if installer_done && crate::providers::clawx_app_installed() {
                 let _ = std::fs::remove_file(&tmp);
                 add_clawx_firewall_rule();
                 return Ok("ClawX 已安装完成，正在自动接入虾盘云…".into());
@@ -1409,7 +2047,7 @@ pub fn install_clawx(on_progress: &(dyn Fn(&str) + Send + Sync)) -> Result<Strin
 }
 
 #[cfg(not(windows))]
-pub fn install_clawx(_on_progress: &(dyn Fn(&str) + Send + Sync)) -> Result<String, String> {
+pub fn install_clawx(_force: bool, _on_progress: &(dyn Fn(&str) + Send + Sync)) -> Result<String, String> {
     Err("当前平台请到工具卡点「打开下载页」安装 ClawX".into())
 }
 
@@ -1456,40 +2094,23 @@ pub fn install_uu_remote(on_progress: &(dyn Fn(&str) + Send + Sync)) -> Result<S
     on_progress(&format!(
         "开始下载 UU远程（网易官方，约 {UU_REMOTE_WIN_MB} MB，网络好约 1-2 分钟）…"
     ));
-    let mut child = std::process::Command::new(crate::installer::system_tool("curl"))
-        .args([
-            "-sSL", // -L 必须有：官方入口是 302 到带签名的直链
-            "-A",
-            "Mozilla/5.0 U-King",
-            "-m",
-            "600",
-            "-o",
-            &tmp.to_string_lossy(),
-            UU_REMOTE_DL_WIN,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("启动下载失败: {e}"))?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {}
-            Err(_) => break,
+    // UU远程的下载入口没有可用的官方哈希。仅在 HEAD 能给出精确长度时才允许自动安装，
+    // 否则交给浏览器手动下载。curl 需要跟随官网到带签名直链的 302。
+    if let Err(e) = download_installer_resumable(
+        "UU远程",
+        &[UU_REMOTE_DL_WIN.to_string()],
+        &tmp,
+        None,
+        None,
+        40_000_000,
+        UU_REMOTE_WIN_MB,
+        on_progress,
+    ) {
+        if e == UNVERIFIED_INSTALLER {
+            return open_manual_installer_download("UU远程", UU_REMOTE_DOWNLOAD_PAGE);
         }
-        std::thread::sleep(std::time::Duration::from_millis(700));
-        let mb = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) / 1_000_000;
-        if mb > 0 {
-            let pct = ((mb * 100) / UU_REMOTE_WIN_MB).min(99);
-            on_progress(&format!("正在下载 UU远程… {mb} / {UU_REMOTE_WIN_MB} MB（{pct}%）"));
-        }
-    }
-    // 下限卡在 40MB：CDN 抽风/被代理拦时会回一个几 KB 的错误页，HTTP 200 但内容是垃圾，
-    // 直接拿去执行就是「双击没反应」这种最难查的故障（installer.rs 的下载校验同一个教训）。
-    let sz = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-    if sz < 40_000_000 {
-        let _ = std::fs::remove_file(&tmp);
         return Err(format!(
-            "UU远程下载失败（只拿到 {sz} 字节，多半是网络被拦）。可以点「打开官网下载页」自己下。"
+            "UU远程下载失败（{e}，多半是网络被拦）。可以点「打开官网下载页」自己下。"
         ));
     }
     on_progress("下载完成，正在安装 UU远程…");
@@ -1780,10 +2401,85 @@ pub fn find_clawx_exe() -> Option<PathBuf> {
         Path::new(&pf).join("ClawX").join("ClawX.exe"),
         Path::new(&pf86).join("ClawX").join("ClawX.exe"),
         Path::new(&local).join("Programs").join("ClawX").join("ClawX.exe"),
+        // 2026-11-29：`clawx_app_installed()` 认这个落点、这里却漏了 → 「显示已装、点打开报找不到」
+        Path::new(&local).join("ClawX").join("ClawX.exe"),
         Path::new(&home).join("ClawX").join("ClawX.exe"),
         Path::new(&home).join("Desktop").join("ClawX").join("ClawX.exe"),
     ];
-    candidates.into_iter().find(|p| p.exists())
+    if let Some(p) = candidates.into_iter().find(|p| p.exists()) {
+        return Some(p);
+    }
+    // 自定义安装目录（升级/重装时客户改过路径）：读卸载表里安装器自己登记的位置。
+    if let Some(p) = clawx_exe_from_registry() {
+        return Some(p);
+    }
+    // 绿色版/解压版（与 providers::portable_clawx_found 同口径的子集：桌面/下载下 ClawX*/ClawX.exe）
+    for root in [Path::new(&home).join("Desktop"), Path::new(&home).join("Downloads")] {
+        let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+            if p.is_dir() && name.contains("clawx") && p.join("ClawX.exe").exists() {
+                return Some(p.join("ClawX.exe"));
+            }
+        }
+    }
+    None
+}
+
+/// 从 `reg query <Uninstall> /s /f ClawX /d` 的输出里抽 ClawX.exe 候选路径（纯函数，可单测）。
+/// 认 `InstallLocation`（目录 → 拼 ClawX.exe）和 `DisplayIcon`（`"...\ClawX.exe",0`）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn clawx_reg_candidates(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        let name = line.split_whitespace().next().unwrap_or("");
+        let data = ["REG_EXPAND_SZ", "REG_SZ"]
+            .iter()
+            .find_map(|ty| line.find(ty).map(|i| line[i + ty.len()..].trim()));
+        let Some(data) = data.filter(|d| !d.is_empty()) else { continue };
+        if name.eq_ignore_ascii_case("InstallLocation") {
+            let dir = data.trim_matches('"').trim_end_matches(['\\', '/']);
+            if !dir.is_empty() {
+                out.push(PathBuf::from(format!("{dir}\\ClawX.exe")));
+            }
+        } else if name.eq_ignore_ascii_case("DisplayIcon") {
+            let exe = data.split(',').next().unwrap_or("").trim().trim_matches('"');
+            if exe.to_ascii_lowercase().ends_with("clawx.exe") {
+                out.push(PathBuf::from(exe));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn clawx_exe_from_registry() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    for hive in [
+        "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        "HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+    ] {
+        let Ok(out) = std::process::Command::new(crate::installer::system_tool("reg"))
+            .args(["query", hive, "/s", "/f", "ClawX", "/d"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        // 中文 Windows 的 reg 输出是 GBK，中文用户名路径不能按 UTF-8 硬解
+        let text = crate::installer::decode_console_by_line(&out.stdout);
+        if let Some(p) = clawx_reg_candidates(&text).into_iter().find(|p| p.exists()) {
+            return Some(p);
+        }
+    }
+    None
 }
 
 /// 在常见 electron-builder 落点里找 Hermes 桌面版的 exe。检测「已装」与「打开应用」共用。

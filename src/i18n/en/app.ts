@@ -52,12 +52,20 @@ export const app: Record<string, string> = {
   "ClawX 已安装，请从开始菜单 / 桌面图标打开": "ClawX is installed — open it from the Start menu or desktop icon",
   "正在检测 ClawX…": "Checking ClawX…",
   "已检测到 ClawX，正在打开…": "ClawX detected — opening…",
-  "开始下载 ClawX（约 210 MB）…": "Downloading ClawX (about 210 MB)…",
+  "开始下载 ClawX（约 400 MB）…": "Downloading ClawX (about 400 MB)…",
   "（装好后可在顶部「接入虾盘云」一键配置）":
     " (once installed, use \"Connect Xiapan Cloud\" at the top to configure in one click)",
   "自动安装未成：": "Auto-install failed: ",
   "打开链接失败": "Failed to open link",
   "没找到 ClawX，先帮你安装…": "ClawX not found — installing it for you…",
+  "ClawX 已安装": "ClawX is installed",
+  "ClawX 没能打开 —— 点「重装 / 修复」重装一次通常就能修好":
+    "ClawX didn't open — click \"Reinstall / Repair\"; one reinstall usually fixes it",
+  "ClawX 没能打开。重装一次通常就能修好（会话和模型配置都还在）":
+    "ClawX didn't open. One reinstall usually fixes it (your sessions and model settings stay).",
+  "重装 / 修复": "Reinstall / Repair",
+  "确定重装 / 修复 ClawX 吗？会关闭正在运行的 ClawX，并重新下载约 400MB 安装包，期间请勿关闭。":
+    "Reinstall / repair ClawX? This closes the running ClawX and downloads the ~400 MB installer again — don't close this window while it runs.",
   "{name} 还没装好，请先在工具中心安装": "{name} isn't ready yet — please install it from the tool center first",
   "该工具从开始菜单 / 应用列表打开": "Open this tool from the Start menu or app list",
   "已为 {name} 打开独立终端": "Opened a standalone terminal for {name}",
