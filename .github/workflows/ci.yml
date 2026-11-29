@@ -47,6 +47,14 @@ jobs:
           grep -q 'persist_python_scripts_path' src-tauri/src/installer.rs \
             || { echo "✗ Hermes PATH 持久化修复丢失(installer.rs)"; exit 1; }
           echo "✓ Hermes PATH 修复在"
+          # run_command 收尾必须有截止时间：命令本身早退了，可它拉起的常驻进程继承着
+          # 管道写端，EOF 永远不来 —— 裸 join() 会让整轮对话卡在「收尾」，连停止也点不动
+          # （chat_interrupt 只杀 PID，杀不掉「等 EOF」这件事）。
+          grep -q 'CMD_DRAIN_GRACE_MS' src-tauri/src/agent/chat.rs \
+            || { echo "✗ run_command 收尾截止时间被回退(chat.rs)"; exit 1; }
+          grep -q 'fn drain_readers' src-tauri/src/agent/chat.rs \
+            || { echo "✗ drain_readers 有界收尾被回退(chat.rs)"; exit 1; }
+          echo "✓ run_command 收尾有截止时间"
           grep -q 'u-claw.org.cn/uking/version.json' src-tauri/src/installer.rs \
             || { echo "✗ version 首选源不是 cn 镜像"; exit 1; }
           echo "✓ version 首选源是 cn 镜像"
