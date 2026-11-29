@@ -466,14 +466,12 @@ pub fn set_wallet_consumer_hook(f: Box<WalletConsumerHook>) {
 fn apply_wallet_to_consumers(key: Option<&str>) -> Result<(), String> {
     // 记账槽位只在本地先算，**不在跑 hook 期间持锁** —— hook 要挨个改写 6 个工具的配置
     // 文件（磁盘 IO + 可能拉起 curl 探活），持锁期间别的线程来查余额就被堵住了。
+    let hook = WALLET_CONSUMER_HOOK.get().map(|f| &**f);
     let mut synced = None;
-    let result = apply_wallet_with(
-        WALLET_CONSUMER_HOOK.get().map(|f| &**f),
-        key,
-        &mut synced,
-        &cache_path(),
-    );
-    if result.is_ok() {
+    let result = apply_wallet_with(hook, key, &mut synced, &cache_path());
+    // 真的调过 hook 且成功才记账。hook 还没注册（`lib.rs` 启动时注入）不算一次同步，
+    // 不能顺手把上一轮记下的槽位抹成 None。
+    if hook.is_some() && result.is_ok() {
         *WALLET_CONSUMER_SYNC.lock().unwrap_or_else(|e| e.into_inner()) = synced;
     }
     result
