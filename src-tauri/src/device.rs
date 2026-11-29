@@ -464,13 +464,41 @@ pub fn set_wallet_consumer_hook(f: Box<WalletConsumerHook>) {
 }
 
 fn apply_wallet_to_consumers(key: Option<&str>) -> Result<(), String> {
-    match WALLET_CONSUMER_HOOK.get() {
+    // 记账槽位只在本地先算，**不在跑 hook 期间持锁** —— hook 要挨个改写 6 个工具的配置
+    // 文件（磁盘 IO + 可能拉起 curl 探活），持锁期间别的线程来查余额就被堵住了。
+    let mut synced = None;
+    let result = apply_wallet_with(
+        WALLET_CONSUMER_HOOK.get().map(|f| &**f),
+        key,
+        &mut synced,
+        &cache_path(),
+    );
+    if result.is_ok() {
+        *WALLET_CONSUMER_SYNC.lock().unwrap_or_else(|e| e.into_inner()) = synced;
+    }
+    result
+}
+
+/// `apply_wallet_to_consumers` 的本体：写回 + 记账，`last` 由调用方传进来（便于单测）。
+///
+/// **只有真写进去了才记账。** 记的是「本进程最后同步到的 (设备目录, Key)」，
+/// 而 `reconcile_identity` 第 ② 步正是拿它决定要不要自愈。若把失败也记成「已同步」，
+/// 那么一次瞬时写失败（Windows 上工具配置文件被正在跑的 CLI 占着，很常见）之后，
+/// 本进程里的自愈就永远跳过 —— 客户机停在「服务端已换成新 Key、工具配置还是旧 Key」，
+/// 每次调用 401，而 new-api 对作废 token 报的就是通用的「Invalid token」，
+/// 跟「余额烧光」一字不差。重启能救回来，但用户不知道要重启。
+fn apply_wallet_with(
+    hook: Option<&(dyn Fn(Option<&str>) -> Result<(), String> + Send + Sync)>,
+    key: Option<&str>,
+    last: &mut Option<(PathBuf, String)>,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    match hook {
         Some(f) => {
             let result = f(key);
-            // 失败已记账，当前进程的余额轮询仍保持只读。新进程会再次收敛。
-            if key.is_some() || result.is_ok() {
-                *WALLET_CONSUMER_SYNC.lock().unwrap_or_else(|e| e.into_inner()) =
-                    key.map(|key| (cache_path(), key.to_string()));
+            // 失败时保持原样：上次留下的还是旧 Key，`needs_consumer_sync` 下次仍会要求重试。
+            if result.is_ok() {
+                *last = key.map(|key| (path.to_path_buf(), key.to_string()));
             }
             result
         }
@@ -998,6 +1026,38 @@ mod tests {
         assert!(!super::needs_consumer_sync(last, path, "sk-test-old", false));
         assert!(super::needs_consumer_sync(last, path, "sk-test-new", false));
         assert!(super::needs_consumer_sync(last, path, "sk-test-old", true));
+    }
+
+    /// 写回失败**不能**记成「已同步」。记了，`reconcile_identity` 第 ② 步就会以为
+    /// 落点已经收敛而跳过，本进程从此再不自愈 —— 客户机拿着服务端已吊销的旧 Key
+    /// 一直 401 到下次重启，而报错文案是「Invalid token」，跟余额烧光一字不差。
+    #[test]
+    fn failed_consumer_write_back_keeps_retrying() {
+        use std::path::{Path, PathBuf};
+        let path = Path::new("demo/device.json");
+        let mut last: Option<(PathBuf, String)> = None;
+        let broken = |_: Option<&str>| Err::<(), String>("写不进去".into());
+        assert!(super::apply_wallet_with(Some(&broken), Some("sk-demo-new"), &mut last, path).is_err());
+        assert_eq!(last, None, "写回失败却记成了已同步");
+        assert!(
+            super::needs_consumer_sync(
+                last.as_ref().map(|(p, k)| (p.as_path(), k.as_str())),
+                path,
+                "sk-demo-new",
+                false,
+            ),
+            "写回失败后本进程不再重试，客户机会带着旧 Key 一路 401"
+        );
+
+        // 写成功才记账，且记账后同一把 Key 不再重复写（避免每次查余额都改一遍配置）。
+        let fine = |_: Option<&str>| Ok::<(), String>(());
+        assert!(super::apply_wallet_with(Some(&fine), Some("sk-demo-new"), &mut last, path).is_ok());
+        assert!(!super::needs_consumer_sync(
+            last.as_ref().map(|(p, k)| (p.as_path(), k.as_str())),
+            path,
+            "sk-demo-new",
+            false,
+        ));
     }
 
     #[cfg(unix)]
