@@ -540,6 +540,12 @@ pub struct UpdateInfo {
     pub fail_reason: String,
     /// 安装包（覆盖安装）地址 —— 自动升级走不通时的兜底路。
     pub installer_url: String,
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    pub(crate) mac_zip_sha256: Option<String>,
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    pub(crate) mac_manifest_sig: Option<String>,
 }
 
 /// 一条历史版本记录。
@@ -669,6 +675,10 @@ fn empty_update_info(current: &str) -> UpdateInfo {
         history: Vec::new(),
         failed_attempts: 0,
         fail_reason: String::new(),
+        #[cfg(target_os = "macos")]
+        mac_zip_sha256: None,
+        #[cfg(target_os = "macos")]
+        mac_manifest_sig: None,
         installer_url: if cfg!(target_os = "macos") {
             "https://u-claw.org.cn/uking/".into()
         } else {
@@ -690,6 +700,13 @@ pub(crate) fn pick_update_from_responses(current: &str, responses: &[(String, St
         candidate.notes = v.get("notes").and_then(|x| x.as_str()).unwrap_or("").to_string();
         if let Some(download_url) = v.get("download_url").and_then(|x| x.as_str()) {
             candidate.download_url = download_url.to_string();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            candidate.mac_zip_sha256 = v.get("mac_sha256")
+                .map(|value| value.as_str().unwrap_or("invalid").to_string());
+            candidate.mac_manifest_sig = v.get("mac_manifest_sig")
+                .and_then(serde_json::Value::as_str).map(str::to_owned);
         }
         candidate.history = v
             .get("history")
@@ -733,7 +750,18 @@ pub fn check_update() -> UpdateInfo {
     let mut responses = Vec::new();
 
     for url in VERSION_URLS {
-        if let Ok(out) = curl(&["-sL", "-m", "6", url]) {
+        #[cfg(target_os = "macos")]
+        let result = {
+            let mut command = base_command("/usr/bin/curl");
+            command.args(["-q", "--proto", "=https", "--proto-redir", "=https",
+                "-fsSL", "--max-filesize", "1048576", "-m", "6", url]);
+            output_with_timeout(command, 6)
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+        };
+        #[cfg(not(target_os = "macos"))]
+        let result = curl(&["-sL", "-m", "6", url]).ok();
+        if let Some(out) = result {
             responses.push(((*url).to_string(), out));
         }
     }
@@ -1249,12 +1277,6 @@ pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_count: Option<usize
 }
 
 #[cfg(target_os = "macos")]
-fn shell_quote_path(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-#[cfg(target_os = "macos")]
 fn mac_app_bundle() -> Result<(PathBuf, PathBuf), String> {
     let exe = std::env::current_exe().map_err(|e| format!("定位当前程序失败: {e}"))?;
     let app = exe
@@ -1268,206 +1290,1036 @@ fn mac_app_bundle() -> Result<(PathBuf, PathBuf), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn ensure_parent_writable(parent: &Path) -> Result<(), String> {
-    let probe = parent.join(format!(".uking-write-test-{}", std::process::id()));
-    std::fs::write(&probe, b"ok").map_err(|e| {
-        format!(
-            "应用所在目录不可写，无法静默替换 .app（{}）。请手动下载新版安装，或把 U-King.app 放到当前用户可写目录。",
-            e
-        )
-    })?;
-    let _ = std::fs::remove_file(probe);
-    Ok(())
-}
+const MAC_STAGE_PREFIX: &str = ".U-King.update.";
 
 #[cfg(target_os = "macos")]
-fn find_staged_app(root: &Path) -> Option<PathBuf> {
-    let direct = root.join("U-King.app");
-    if direct.join("Contents/MacOS/u-king-mini").exists() {
-        return Some(direct);
+fn mac_update_state(app: &Path, suffix: &str) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    if let Some(filename) = app.file_name() {
+        name.push(filename);
     }
-    for entry in std::fs::read_dir(root).ok()? {
-        let p = entry.ok()?.path();
-        if p.extension().and_then(|x| x.to_str()) == Some("app")
-            && p.join("Contents/MacOS/u-king-mini").exists()
-        {
-            return Some(p);
-        }
+    name.push(format!(".uking-update{suffix}"));
+    app.with_file_name(name)
+}
+
+#[cfg(target_os = "macos")]
+fn mac_stage_root(parent: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("确定暂存目录失败：{e}"))?.as_nanos();
+    let root = parent.join(format!("{MAC_STAGE_PREFIX}{}.{stamp}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&root)
+        .map_err(|e| format!("不能在应用旁创建升级暂存目录：{e}。请手动下载新版安装。"))?;
+    Ok(root)
+}
+
+#[cfg(target_os = "macos")]
+fn check_mac_zip_hash(zip: &Path, expected: Option<&str>, deadline: std::time::Instant) -> Result<bool, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let Some(expected) = expected else { return Ok(false) };
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Mac 更新清单的 ZIP SHA-256 无效".into());
     }
-    None
-}
-
-/// 读 .app 包的 CFBundleShortVersionString（tauri 产物 Info.plist 是 XML，朴素解析够用）。
-#[cfg(target_os = "macos")]
-fn app_bundle_version(app: &Path) -> Option<String> {
-    let plist = std::fs::read_to_string(app.join("Contents/Info.plist")).ok()?;
-    let key = "<key>CFBundleShortVersionString</key>";
-    let after = &plist[plist.find(key)? + key.len()..];
-    let start = after.find("<string>")? + "<string>".len();
-    let end = after[start..].find("</string>")? + start;
-    Some(after[start..end].trim().to_string())
-}
-
-#[cfg(target_os = "macos")]
-fn download_new_mac_app(progress: &dyn Fn(&str, u8)) -> Result<(PathBuf, PathBuf), String> {
-    let (_app, parent) = mac_app_bundle()?;
-    ensure_parent_writable(&parent)?;
-    let root = parent.join(format!(".U-King.update.{}", std::process::id()));
-    let zip = root.join("U-King-Mac.zip");
-    let unpack = root.join("unpack");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&unpack).map_err(|e| format!("创建升级暂存目录失败: {e}"))?;
-
-    progress("download", 0);
-    let mut last_err = String::new();
-    for url in SELF_MAC_ZIP_URLS {
-        let total = head_content_length(url).unwrap_or(30_000_000);
-        let child = base_command("curl")
-            .args([
-                "-fL",
-                "-sS",
-                "-A",
-                "Mozilla/5.0 U-King",
-                "-m",
-                // 更新包只有几 MB，300s 足够覆盖很慢的网络；原先 1800s(30分钟) 会让「地址被墙/
-                // 卡住不通」的情况在切下一个镜像前枯等半小时，用户体感就是「点了升级没反应」
-                // （对齐 Windows 版 download_new_exe 的 180s，Mac 包稍大给多一点余量）。
-                "300",
-                "-o",
-                &zip.to_string_lossy(),
-                url,
-            ])
-            .spawn();
-        let mut child = match child {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = format!("启动下载失败: {e}");
-                continue;
-            }
-        };
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break Some(s),
-                Ok(None) => {
-                    let cur = std::fs::metadata(&zip).map(|m| m.len()).unwrap_or(0);
-                    let pct = (cur.saturating_mul(100) / total.max(1)).min(95) as u8;
-                    progress("download", pct);
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                }
-                Err(_) => break None,
-            }
-        };
-        if !matches!(status, Some(s) if s.success()) {
-            last_err = "下载 Mac 更新包失败".into();
-            let _ = std::fs::remove_file(&zip);
-            continue;
+    let mut zip = std::fs::File::open(zip).map_err(|e| format!("读取更新包失败：{e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err("校验 Mac 更新包超时".into());
         }
-
-        let _ = std::fs::remove_dir_all(&unpack);
-        std::fs::create_dir_all(&unpack).map_err(|e| format!("创建解压目录失败: {e}"))?;
-        let unzip = base_command("ditto")
-            .args(["-x", "-k", &zip.to_string_lossy(), &unpack.to_string_lossy()])
-            .status()
-            .map_err(|e| format!("解压更新包失败: {e}"))?;
-        if !unzip.success() {
-            last_err = "解压 Mac 更新包失败".into();
-            continue;
-        }
-        if let Some(app) = find_staged_app(&unpack) {
-            // 陈旧包防护：线上 Mac zip 可能落后 version.json（0.9.42 事故实锤：服务器版本号
-            // 0.9.42 但四个镜像的 U-King-Mac.zip 里都还是 0.9.39 —— 客户点「一键升级」等于
-            // 原地换同版，体感「升级了还是老版本」）。解包后核实真实版本，不比当前新就换下一个
-            // 镜像；全部陈旧则明确报错，绝不静默空转。
-            let staged = app_bundle_version(&app).unwrap_or_default();
-            if semver_gt(&staged, env!("CARGO_PKG_VERSION")) {
-                progress("download", 100);
-                return Ok((root, app));
-            }
-            last_err = format!(
-                "服务器上的 Mac 更新包还是 v{}（当前已是 v{}）—— 新版 Mac 包尚未上线，请稍后再试",
-                if staged.is_empty() { "未知".to_string() } else { staged },
-                env!("CARGO_PKG_VERSION")
-            );
-            continue;
-        }
-        last_err = "更新包里没有可用的 U-King.app".into();
+        let n = zip.read(&mut buffer).map_err(|e| format!("读取更新包失败：{e}"))?;
+        if n == 0 { break; }
+        hasher.update(&buffer[..n]);
     }
-    let _ = std::fs::remove_dir_all(&root);
-    Err(if last_err.is_empty() { "下载 Mac 更新包失败".into() } else { last_err })
+    if format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected) {
+        Ok(true)
+    } else {
+        Err("Mac 更新包 SHA-256 和版本清单不一致".into())
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_mac_swap(app: &Path, root: &Path, staged_app: &Path) -> Result<(), String> {
-    let parent = app.parent().ok_or("无法定位 .app 所在目录")?;
-    let script = parent.join(".uking-update-mac.sh");
-    let log = parent.join(".uking-update-mac.log");
-    let bak = parent.join(".U-King.previous.app");
-    let pid = std::process::id();
-    let body = format!(
-        r#"#!/bin/bash
-set -u
-PID={pid}
-APP={app}
-NEW={new}
-BAK={bak}
-ROOT={root}
-LOG={log}
-echo "[$(date)] mac update start pid=$PID" > "$LOG"
-n=0
-while kill -0 "$PID" >/dev/null 2>&1; do
-  n=$((n+1))
-  if [ "$n" -ge 80 ]; then break; fi
-  sleep 0.5
-done
-if [ ! -d "$NEW" ]; then
-  echo "[$(date)] missing staged app" >> "$LOG"
-  open "$APP" >/dev/null 2>&1 || true
-  exit 1
-fi
-rm -rf "$BAK"
-# 刚解压好的 .app 可能被 Spotlight/Gatekeeper 短暂占用；重试几次再判失败（对齐 Windows 版
-# 同款教训：一次性 mv 失败就放弃 = 永久卡旧版）。
-try_mv() {{
-  n=0
-  while [ "$n" -lt 10 ]; do
-    if mv "$1" "$2" 2>/dev/null; then return 0; fi
-    n=$((n+1))
-    sleep 0.3
-  done
-  return 1
-}}
-if ! try_mv "$APP" "$BAK"; then
-  echo "[$(date)] backup old app failed" >> "$LOG"
-  open "$APP" >/dev/null 2>&1 || true
-  exit 1
-fi
-if ! try_mv "$NEW" "$APP"; then
-  echo "[$(date)] move new app failed, rollback" >> "$LOG"
-  rm -rf "$APP"
-  mv "$BAK" "$APP" >/dev/null 2>&1 || true
-  open "$APP" >/dev/null 2>&1 || true
-  exit 1
-fi
-xattr -rd com.apple.quarantine "$APP" >/dev/null 2>&1 || true
-touch "$APP/Contents/MacOS/.uking-updated" >/dev/null 2>&1 || true
-open "$APP" >/dev/null 2>&1 || true
-rm -rf "$BAK" "$ROOT"
-rm -f "$0"
-"#,
-        pid = pid,
-        app = shell_quote_path(app),
-        new = shell_quote_path(staged_app),
-        bak = shell_quote_path(&bak),
-        root = shell_quote_path(root),
-        log = shell_quote_path(&log),
+fn mac_update_command(
+    command: std::process::Command,
+    deadline: std::time::Instant,
+    limit: std::time::Duration,
+    phase: &str,
+) -> Result<std::process::Output, String> {
+    let out = command_output_before(command, deadline.min(std::time::Instant::now() + limit))
+        .ok_or_else(|| format!("{phase}超时或无法运行"))?;
+    if out.status.success() {
+        Ok(out)
+    } else {
+        Err(format!("{phase}失败（{}）：{}", out.status, tail(&String::from_utf8_lossy(&out.stderr), 400)))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_signature_details(app: &Path, deadline: std::time::Instant) -> Result<String, String> {
+    let mut command = base_command("/usr/bin/codesign");
+    command.args(["--display", "--verbose=4"]).arg(app);
+    let out = mac_update_command(command, deadline, std::time::Duration::from_secs(5), "读取 Mac 应用签名")?;
+    Ok(String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn mac_signing_team(details: &str) -> Option<&str> {
+    details.lines().find_map(|line| line.strip_prefix("TeamIdentifier="))
+        .filter(|team| team.len() == 10 && team.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+}
+
+#[cfg(target_os = "macos")]
+fn verify_mac_developer_id(app: &Path, team: &str, deadline: std::time::Instant) -> Result<(), String> {
+    const APPLE_CODE_SIGNING_OID: &str = "1.2.840.113635.100.6";
+    let requirement = format!(
+        "identifier \"org.uking.mini\" and anchor apple generic \
+         and certificate 1[field.{APPLE_CODE_SIGNING_OID}.2.6] exists \
+         and certificate leaf[field.{APPLE_CODE_SIGNING_OID}.1.13] exists \
+         and certificate leaf[subject.OU] = \"{team}\""
     );
-    std::fs::write(&script, body).map_err(|e| format!("写 Mac 升级脚本失败: {e}"))?;
-    let _ = base_command("chmod").args(["700", &script.to_string_lossy()]).status();
-    base_command("sh")
-        .arg(&script)
-        .spawn()
-        .map_err(|e| format!("启动 Mac 升级脚本失败: {e}"))?;
+    let mut command = base_command("/usr/bin/codesign");
+    command.args(["--verify", "--deep", "--strict", "-R", &requirement]).arg(app);
+    mac_update_command(command, deadline, std::time::Duration::from_secs(25), "校验 Mac 发布者")?;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn trusted_mac_signing_team(installed: &Path, deadline: std::time::Instant) -> Result<Option<String>, String> {
+    let details = mac_signature_details(installed, deadline)?;
+    if details.lines().any(|line| line == "Signature=adhoc") {
+        return Ok(None);
+    }
+    let team = mac_signing_team(&details).ok_or(MAC_PUBLISHER_UNVERIFIED)?;
+    verify_mac_developer_id(installed, team, deadline)?;
+    Ok(Some(team.to_owned()))
+}
+
+#[cfg(target_os = "macos")]
+const MAC_PUBLISHER_UNVERIFIED: &str = "无法独立验证 Mac 更新包的发布者，请前往 U-King 官网手动下载并验证安装包。";
+
+#[cfg(target_os = "macos")]
+fn verify_mac_manifest_signature(
+    dir: &Path, target: &str, digest: &str, signature: &str, pubkey: &str, deadline: std::time::Instant,
+) -> Result<(), String> {
+    use std::time::Duration;
+
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || target.contains(['\r', '\n'])
+        || signature.is_empty() || signature.len() > 4096 || signature.len() % 4 != 0
+        || !signature.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return Err(MAC_PUBLISHER_UNVERIFIED.into());
+    }
+
+    // These inputs live in the private staging directory, separate from the unpacked bundle.
+    let key = dir.join("manifest-public.pem");
+    let payload = dir.join("manifest-payload");
+    let encoded = dir.join("manifest-signature.b64");
+    let decoded = dir.join("manifest-signature");
+    let write = |path, data: &[u8]| {
+        use std::io::Write;
+        std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+            .and_then(|mut file| file.write_all(data))
+            .map_err(|e| format!("准备验证 Mac 更新清单失败：{e}"))
+    };
+    write(&key, pubkey.as_bytes())?;
+    write(&payload, format!("v1\n{target}\n{}\n", digest.to_ascii_lowercase()).as_bytes())?;
+    write(&encoded, signature.as_bytes())?;
+
+    let mut decode = base_command("/usr/bin/openssl");
+    decode.args(["base64", "-d", "-A", "-in"]).arg(encoded).arg("-out").arg(&decoded);
+    mac_update_command(decode, deadline, Duration::from_secs(5), "读取 Mac 更新清单签名")?;
+    let mut verify = base_command("/usr/bin/openssl");
+    verify.args(["dgst", "-sha256", "-verify"]).arg(key).arg("-signature").arg(decoded).arg(payload);
+    mac_update_command(verify, deadline, Duration::from_secs(5), "验证 Mac 更新清单签名")?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_mac_bundle(
+    app: &Path,
+    target: &str,
+    manifest_verified: bool,
+    trusted_team: Option<&str>,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    use std::time::Duration;
+
+    // 正式发布包的 Info.plist 和入口都在包内。直接拒绝替换路径上的符号链接。
+    let plist = app.join("Contents/Info.plist");
+    let exe = app.join("Contents/MacOS/u-king-mini");
+    for path in [app.to_path_buf(), app.join("Contents"), app.join("Contents/MacOS"), plist.clone(), exe.clone()] {
+        if path.symlink_metadata().map_or(true, |meta| meta.file_type().is_symlink()) {
+            return Err("Mac 更新包缺少完整的应用结构".into());
+        }
+    }
+    if !is_executable_file(&exe) || !plist.is_file() {
+        return Err("Mac 更新包缺少主可执行文件或 Info.plist".into());
+    }
+    let plist_value = |key: &str| -> Result<String, String> {
+        let mut command = base_command("/usr/libexec/PlistBuddy");
+        command.args(["-c", &format!("Print :{key}")]).arg(&plist);
+        let out = mac_update_command(command, deadline, Duration::from_secs(5), "读取更新包 Info.plist")?;
+        String::from_utf8(out.stdout).map(|value| value.trim().to_string()).map_err(|e| e.to_string())
+    };
+    if plist_value("CFBundleIdentifier")? != "org.uking.mini"
+        || plist_value("CFBundleExecutable")? != "u-king-mini" {
+        return Err("Mac 更新包应用标识或入口不匹配".into());
+    }
+    let staged = plist_value("CFBundleShortVersionString")?;
+    if staged != target {
+        return Err(format!("Mac 镜像提供 v{staged}，本次更新要求 v{target}"));
+    }
+    let mut command = base_command("/usr/bin/codesign");
+    command.args(["--verify", "--deep", "--strict"]).arg(app);
+    mac_update_command(command, deadline, Duration::from_secs(25), "校验 Mac 应用签名")?;
+    let details = mac_signature_details(app, deadline)?;
+    if details.lines().any(|line| line == "Signature=adhoc") {
+        if trusted_team.is_some() {
+            return Err("当前应用使用 Developer ID 签名，更新包必须保留同一发布者的 Developer ID 签名。".into());
+        }
+        return if manifest_verified { Ok(()) } else { Err(MAC_PUBLISHER_UNVERIFIED.into()) };
+    }
+    let team = mac_signing_team(&details).filter(|team| match trusted_team {
+        Some(expected) => *team == expected,
+        None => option_env!("UKING_MAC_TRUSTED_TEAM_ID") == Some(*team) || manifest_verified,
+    }).ok_or(MAC_PUBLISHER_UNVERIFIED)?;
+    verify_mac_developer_id(app, team, deadline)
+}
+
+#[cfg(target_os = "macos")]
+fn download_new_mac_app(
+    root: &Path,
+    info: &UpdateInfo,
+    trusted_team: Option<&str>,
+    deadline: std::time::Instant,
+    progress: &dyn Fn(&str, u8),
+) -> Result<PathBuf, String> {
+    use std::time::{Duration, Instant};
+
+    let mut last_error = "下载 Mac 更新包失败".into();
+    for (index, url) in SELF_MAC_ZIP_URLS.iter().enumerate() {
+        if Instant::now() >= deadline {
+            return Err(format!("Mac 更新超时：{last_error}"));
+        }
+        let attempt = root.join(format!("mirror-{index}"));
+        let zip = attempt.join("U-King-Mac.zip");
+        let unpack = attempt.join("unpack");
+        std::fs::create_dir_all(&unpack).map_err(|e| format!("创建解压目录失败：{e}"))?;
+        progress("download", 0);
+        let result = (|| {
+            let mut download = base_command("/usr/bin/curl");
+            download.args(["-q", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
+                "--max-filesize", "134217728", "--connect-timeout", "10", "-m", "80",
+                "-A", "Mozilla/5.0 U-King", "-o"])
+                .arg(&zip).arg(url);
+            let mut child = download.spawn().map_err(|e| format!("启动 Mac 更新下载失败：{e}"))?;
+            let download_deadline = deadline.min(Instant::now() + Duration::from_secs(80));
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) if status.success() => break,
+                    Ok(Some(status)) => return Err(format!("下载 Mac 更新包失败（{status}）")),
+                    Ok(None) if Instant::now() < download_deadline => {
+                        let bytes = zip.metadata().map_or(0, |m| m.len());
+                        progress("download", (bytes / 320_000).min(89) as u8);
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        std::thread::spawn(move || { let _ = child.wait(); });
+                        return Err("Mac 更新下载超时或进程异常".into());
+                    }
+                }
+            }
+            let zip_hash_verified = check_mac_zip_hash(&zip, info.mac_zip_sha256.as_deref(), deadline)?;
+            let manifest_verified = if trusted_team.is_none() && zip_hash_verified {
+                match (option_env!("UKING_MAC_MANIFEST_PUBKEY_PEM"), info.mac_manifest_sig.as_deref(), info.mac_zip_sha256.as_deref()) {
+                    (Some(key), Some(signature), Some(digest)) => {
+                        verify_mac_manifest_signature(&attempt, &info.latest, digest, signature, key, deadline).is_ok()
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            progress("download", 90);
+            let mut unzip = base_command("/usr/bin/ditto");
+            unzip.args(["-x", "-k"]).arg(&zip).arg(&unpack);
+            mac_update_command(unzip, deadline, Duration::from_secs(30), "解压 Mac 更新包")?;
+            let app = unpack.join("U-King.app");
+            verify_mac_bundle(&app, &info.latest, manifest_verified, trusted_team, deadline)?;
+
+            let mut quarantine = base_command("/usr/bin/xattr");
+            quarantine.args(["-rd", "com.apple.quarantine"]).arg(&app);
+            if let Err(e) = mac_update_command(quarantine, deadline, Duration::from_secs(5), "清理更新包隔离属性") {
+                crate::ulog::write("update", &e);
+            }
+            progress("download", 100);
+            Ok(app)
+        })();
+        match result {
+            Ok(app) => return Ok(app),
+            Err(e) => {
+                crate::ulog::write("update", &format!("Mac 更新镜像 {}：{e}", index + 1));
+                last_error = e;
+            }
+        }
+    }
+    Err(last_error)
+}
+
+#[cfg(target_os = "macos")]
+const MAC_SWAP_SCRIPT: &str = include_str!("mac-update-swap.sh");
+
+#[cfg(target_os = "macos")]
+fn spawn_mac_swap(app: &Path, root: &Path, staged_app: &Path, target: &str) -> Result<(), String> {
+    use std::process::Stdio;
+    let script = root.join("swap.sh");
+    std::fs::write(&script, MAC_SWAP_SCRIPT).map_err(|e| format!("写 Mac 升级脚本失败：{e}"))?;
+    let child = base_command("/bin/bash")
+        .arg(&script).arg(root).arg(std::process::id().to_string())
+        .arg(app).arg(staged_app).arg(target).arg(mac_update_state(app, ""))
+        // The script probes the verified staged executable. No production helper override.
+        .args(["/usr/bin/open", "60", "150"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动 Mac 升级脚本失败：{e}"))?;
+    std::thread::spawn(move || { let mut child = child; let _ = child.wait(); });
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn mac_update_parent(app: &Path) -> Option<crate::fs::confined::Directory> {
+    use crate::fs::confined::Directory;
+
+    let parent = app.parent()?;
+    // Accept Darwin's system aliases without resolving arbitrary symlink ancestors.
+    let mut path = parent.to_path_buf();
+    for alias in ["/var", "/tmp"] {
+        if let Ok(rest) = parent.strip_prefix(alias) {
+            path = Path::new("/private").join(alias.trim_start_matches('/')).join(rest);
+            break;
+        }
+    }
+    Directory::absolute(&path).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn mac_update_owned(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    unsafe extern "C" { fn geteuid() -> u32; }
+    meta.uid() == unsafe { geteuid() } && meta.mode() & 0o022 == 0
+}
+
+#[cfg(target_os = "macos")]
+fn mac_update_marker_owned(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    mac_update_owned(meta) && meta.nlink() == 1
+}
+
+#[cfg(target_os = "macos")]
+fn read_mac_update_marker(parent: &crate::fs::confined::Directory, name: &std::ffi::OsStr) -> Option<String> {
+    use std::io::Read;
+
+    let file = parent.open_file(name).ok()?;
+    let meta = file.metadata().ok()?;
+    if !mac_update_marker_owned(&meta) || meta.len() > 4096 {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(4097).read_to_string(&mut text).ok()?;
+    (text.len() <= 4096).then_some(text)
+}
+
+#[cfg(target_os = "macos")]
+fn take_mac_swap_failure(app: &Path) -> Option<(String, String)> {
+    let parent = mac_update_parent(app)?;
+    let flag = mac_update_state(app, ".failed");
+    let name = flag.file_name()?;
+    let text = read_mac_update_marker(&parent, name)?;
+    let (version, reason) = text.split_once('\n')?;
+    parent.remove(name).ok()?;
+    Some((version.to_string(), reason.trim_end().to_string()))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn inspect_mac_update_startup() {
+    let Ok((app, _)) = mac_app_bundle() else { return };
+    inspect_mac_update_at(&app);
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_mac_update_at(app: &Path) {
+    if let Some(stage) = app.ancestors().skip(1).find(|p| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(valid_mac_stage_token)
+    }) {
+        match recover_missing_mac_bundle(stage) {
+            Ok(Some(restored)) => crate::ulog::write("update", &format!("已从 previous.app 恢复应用：{}", restored.display())),
+            Ok(None) => {}
+            Err(e) => crate::ulog::write("update", &format!("恢复 Mac 应用失败：{e}")),
+        }
+    }
+    if let Some((version, reason)) = take_mac_swap_failure(app) {
+        record_update_failure(&version, &reason);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn valid_mac_stage_token(token: &str) -> bool {
+    let Some((pid, stamp)) = token.strip_prefix(MAC_STAGE_PREFIX).and_then(|s| s.split_once('.')) else {
+        return false;
+    };
+    !pid.is_empty()
+        && !stamp.is_empty()
+        && pid.bytes().chain(stamp.bytes()).all(|b| b.is_ascii_digit())
+}
+
+#[cfg(target_os = "macos")]
+fn write_mac_update_state_marker(app: &Path, suffix: &str, target: &str, payload: &str) -> bool {
+    if !matches!(suffix, ".ready" | ".failed") || target.is_empty() || target.contains(['\r', '\n']) {
+        return false;
+    }
+    let Some(parent) = mac_update_parent(app) else { return false };
+    let flag = mac_update_state(app, suffix);
+    let Some(name) = flag.file_name() else { return false };
+    let clean_payload = payload.replace(['\r', '\n'], " ");
+    let data = format!("{target}\n{clean_payload}\n");
+    parent.write_file(name, data.as_bytes(), false, || {
+        match parent.open_file(name) {
+            Ok(file) if mac_update_marker_owned(&file.metadata()?) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(std::io::Error::other("Mac 更新状态文件不安全")),
+        }
+    }).is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn remove_mac_update_state_marker(app: &Path, suffix: &str) -> bool {
+    if !matches!(suffix, ".ready" | ".failed") {
+        return false;
+    }
+    let Some(parent) = mac_update_parent(app) else { return false };
+    let flag = mac_update_state(app, suffix);
+    let Some(name) = flag.file_name() else { return false };
+    match parent.open_file(name) {
+        Ok(file) => file.metadata().map_or(false, |m| mac_update_marker_owned(&m)) && parent.remove(name).is_ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn check_mac_update_confirmed_marker(app: &Path, target: &str, token: &str) -> bool {
+    if target.is_empty() || !valid_mac_stage_token(token) {
+        return false;
+    }
+    let Some(parent) = mac_update_parent(app) else { return false };
+    let ready_flag = mac_update_state(app, ".ready");
+    let Some(ready_name) = ready_flag.file_name() else { return false };
+    let expected = format!("{target}\n{token}");
+    let Some(ready_text) = read_mac_update_marker(&parent, ready_name) else { return false };
+    if ready_text.trim_end() != expected {
+        return false;
+    }
+    let Ok(stage) = parent.child(std::ffi::OsStr::new(token), false) else { return false };
+    if !stage.metadata().map_or(false, |m| mac_update_owned(&m)) {
+        return false;
+    }
+    let Some(confirmed_text) = read_mac_update_marker(&stage, std::ffi::OsStr::new("confirmed")) else {
+        return false;
+    };
+    confirmed_text.trim_end() == expected
+}
+
+#[cfg(target_os = "macos")]
+const MAC_SWAPPING: &str = ".swapping";
+
+#[cfg(target_os = "macos")]
+fn mac_swap_bundles(app: &Path, token: &str, candidate: &str) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::io::Error;
+    use std::os::unix::fs::MetadataExt;
+
+    if !valid_mac_stage_token(token) || !matches!(candidate, "previous.app" | "restore.app") {
+        return Err(Error::other("无效的 Mac 更新暂存路径"));
+    }
+    let parent = mac_update_parent(app).ok_or_else(|| Error::other("无法打开应用所在目录"))?;
+    let leaf = app.file_name().and_then(|name| name.to_str())
+        .filter(|_| app.extension() == Some(OsStr::new("app")))
+        .ok_or_else(|| Error::other("无效的 Mac 应用名称"))?;
+    let stage = parent.child(OsStr::new(token), false)?;
+    if !mac_update_owned(&stage.metadata()?) {
+        return Err(Error::other("Mac 更新暂存目录不安全"));
+    }
+    let leaf_name = OsStr::new(leaf);
+    let installed = parent.child(leaf_name, false)?.metadata()?;
+    let candidate_name = OsStr::new(candidate);
+    stage.child(candidate_name, false)?;
+    let installing = candidate == "previous.app";
+    if installing {
+        // Record the old inode so recovery can distinguish an exchanged backup from
+        // the copy of the new bundle at this path before the exchange.
+        let journal = serde_json::to_vec(&(leaf, installed.dev(), installed.ino()))?;
+        stage.write_file(OsStr::new(MAC_SWAPPING), &journal, true, || Ok(()))?;
+        stage.sync()?;
+        parent.sync()?;
+    }
+    let result = parent.rename_bundle(leaf_name, &stage, candidate_name, true);
+    if result.is_err() && installing {
+        let _ = stage.remove(OsStr::new(MAC_SWAPPING));
+    }
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn recover_missing_mac_bundle(stage_path: &Path) -> std::io::Result<Option<PathBuf>> {
+    use std::ffi::OsStr;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::MetadataExt;
+
+    let root = stage_path.parent().ok_or_else(|| Error::other("缺少更新暂存父目录"))?;
+    let parent = mac_update_parent(stage_path).ok_or_else(|| Error::other("无法打开应用所在目录"))?;
+    let stage_name = stage_path.file_name().and_then(|n| n.to_str())
+        .filter(|s| valid_mac_stage_token(s)).ok_or_else(|| Error::other("无效的更新暂存目录名"))?;
+    let stage = parent.child(OsStr::new(stage_name), false)?;
+    if !mac_update_owned(&stage.metadata()?) {
+        return Err(Error::other("Mac 更新暂存目录不安全"));
+    }
+    let Some(journal) = read_mac_update_marker(&stage, OsStr::new(MAC_SWAPPING)) else { return Ok(None) };
+    let (leaf, dev, ino): (String, u64, u64) = serde_json::from_str(&journal)?;
+    let name = OsStr::new(&leaf);
+    if Path::new(name).extension() != Some(OsStr::new("app")) {
+        return Err(Error::other("无效的恢复目标"));
+    }
+    match parent.child(name, false) {
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let backup = OsStr::new("previous.app");
+    let meta = stage.child(backup, false)?.metadata()?;
+    if (meta.dev(), meta.ino()) != (dev, ino) {
+        return Err(Error::other("previous.app 与升级前的应用不匹配"));
+    }
+    // Exclusive rename leaves any app installed concurrently in place.
+    stage.rename_bundle(backup, &parent, name, false)?;
+    Ok(Some(root.join(name)))
+}
+
+/// Dir-fd-confined marker CLI used by `mac-update-swap.sh` so shell swap/rollback and Rust
+/// first-start confirmation share the exact same `O_DIRECTORY | O_NOFOLLOW` + ownership checks.
+#[cfg(target_os = "macos")]
+pub(crate) fn run_mac_update_marker_cli(args: &[String]) -> i32 {
+    let ok = match args.first().map(String::as_str) {
+        Some("probe") if args.len() == 1 => {
+            println!("uking-mac-update-marker-v1");
+            true
+        }
+        Some("swap-bundles") if args.len() == 4 => {
+            mac_swap_bundles(Path::new(&args[1]), &args[2], &args[3])
+                .inspect_err(|e| eprintln!("atomic bundle exchange: {e}")).is_ok()
+        }
+        Some("write-state") if args.len() == 5 => {
+            write_mac_update_state_marker(Path::new(&args[1]), &args[2], &args[3], &args[4])
+        }
+        Some("remove-state") if args.len() == 3 => {
+            remove_mac_update_state_marker(Path::new(&args[1]), &args[2])
+        }
+        Some("check-confirmed") if args.len() == 4 => {
+            check_mac_update_confirmed_marker(Path::new(&args[1]), &args[2], &args[3])
+        }
+        _ => false,
+    };
+    if ok { 0 } else { 1 }
+}
+
+#[cfg(target_os = "macos")]
+fn pending_mac_update_stage(app: &Path, current: &str) -> Option<(crate::fs::confined::Directory, String)> {
+    let parent = mac_update_parent(app)?;
+    let flag = mac_update_state(app, ".ready");
+    let text = read_mac_update_marker(&parent, flag.file_name()?)?;
+    let (target, name) = text.trim_end().split_once('\n')?;
+    if target != current || !valid_mac_stage_token(name) {
+        return None;
+    }
+    let stage = parent.child(std::ffi::OsStr::new(name), false).ok()?;
+    if !mac_update_owned(&stage.metadata().ok()?) {
+        return None;
+    }
+    Some((stage, name.to_string()))
+}
+
+#[cfg(target_os = "macos")]
+fn take_mac_update_flag(app: &Path, current: &str) -> bool {
+    let Some((stage, token)) = pending_mac_update_stage(app, current) else { return false };
+    let name = std::ffi::OsStr::new("confirmed");
+    let data = format!("{current}\n{token}\n");
+    stage.write_file(name, data.as_bytes(), false, || {
+        match stage.open_file(name) {
+            Ok(file) if mac_update_marker_owned(&file.metadata()?) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(std::io::Error::other("Mac 更新确认文件不安全")),
+        }
+    }).is_ok()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_update_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn mac_zip_hash_comes_from_the_selected_version_manifest() {
+        let selected = pick_update_from_responses("1.4.15", &[
+            (VERSION_URLS[0].into(), r#"{"version":"1.4.16","mac_sha256":"old"}"#.into()),
+            (VERSION_URLS[1].into(), r#"{"version":"1.4.17","mac_sha256":"new","sha256":"exe","mac_manifest_sig":"demo"}"#.into()),
+        ]);
+        assert_eq!(selected.latest, "1.4.17");
+        assert_eq!(selected.mac_zip_sha256.as_deref(), Some("new"));
+        assert_eq!(selected.mac_manifest_sig.as_deref(), Some("demo"));
+        crate::testsandbox::with_sandbox("mac-update-zip-hash", &[], |root| {
+            let zip = root.join("demo.zip");
+            std::fs::write(&zip, b"demo").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let expected = sha256_hex_bytes(b"demo");
+            assert_eq!(check_mac_zip_hash(&zip, Some(&expected), deadline), Ok(true));
+            assert!(check_mac_zip_hash(&zip, Some(&sha256_hex_bytes(b"other")), deadline).is_err());
+            assert!(check_mac_zip_hash(&zip, Some("invalid"), deadline).is_err());
+            assert_eq!(check_mac_zip_hash(&zip, None, deadline), Ok(false));
+        });
+    }
+
+    #[test]
+    fn mac_bundle_requires_the_target_version_identity_and_intact_signature() {
+        crate::testsandbox::with_sandbox("mac-update-bundle", &["U-King.app/Contents/MacOS"], |root| {
+            let app = root.join("U-King.app");
+            let executable = app.join("Contents/MacOS/u-king-mini");
+            let plist = app.join("Contents/Info.plist");
+            let sample = |identifier: &str| {
+                format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{identifier}</string>
+<key>CFBundleExecutable</key><string>u-king-mini</string>
+<key>CFBundleShortVersionString</key><string>1.4.16</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>"#)
+            };
+            std::fs::copy("/usr/bin/true", &executable).unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            std::fs::write(&plist, sample("com.example.demo")).unwrap();
+            assert!(verify_mac_bundle(&app, "1.4.16", true, None, deadline).unwrap_err().contains("应用标识"));
+
+            std::fs::write(&plist, sample("org.uking.mini")).unwrap();
+            let mut sign = base_command("/usr/bin/codesign");
+            sign.args(["--force", "--sign", "-"]).arg(&app);
+            mac_update_command(sign, deadline, Duration::from_secs(10), "test signing").unwrap();
+            assert!(verify_mac_bundle(&app, "1.4.17", true, None, deadline).unwrap_err().contains("1.4.17"));
+            assert_eq!(verify_mac_bundle(&app, "1.4.16", false, None, deadline).unwrap_err(), MAC_PUBLISHER_UNVERIFIED);
+            let pinned = verify_mac_bundle(&app, "1.4.16", true, Some("DEMO123456"), deadline).unwrap_err();
+            assert!(pinned.contains("Developer ID"));
+            let zip = root.join("demo.zip");
+            let mut ditto = base_command("/usr/bin/ditto");
+            ditto.args(["-c", "-k", "--keepParent"]).arg(&app).arg(&zip);
+            mac_update_command(ditto, deadline, Duration::from_secs(10), "test archive").unwrap();
+            let digest = sha256_hex_bytes(&std::fs::read(&zip).unwrap());
+            assert!(check_mac_zip_hash(&zip, Some(&digest), deadline).unwrap());
+            assert!(check_mac_zip_hash(&zip, Some(&sha256_hex_bytes(b"wrong")), deadline).is_err());
+            let private_key = root.join("test-private.pem");
+            let payload = root.join("test-payload");
+            let signature = root.join("test-sig");
+            let openssl = |args: &[&str]| {
+                let mut cmd = base_command("/usr/bin/openssl");
+                cmd.current_dir(root).args(args);
+                mac_update_command(cmd, deadline, Duration::from_secs(5), "test openssl").unwrap().stdout
+            };
+            openssl(&["ecparam", "-genkey", "-name", "prime256v1", "-noout", "-out", "test-private.pem"]);
+            assert!(private_key.is_file());
+            let key = String::from_utf8(openssl(&["ec", "-in", "test-private.pem", "-pubout"])).unwrap();
+            std::fs::write(&payload, format!("v1\n1.4.16\n{digest}\n")).unwrap();
+            openssl(&["dgst", "-sha256", "-sign", "test-private.pem", "-out", "test-sig", "test-payload"]);
+            assert!(signature.is_file());
+            let sig = String::from_utf8(openssl(&["base64", "-A", "-in", "test-sig"])).unwrap();
+            let authorized = |attempt: &str, version: &str, hash: &str| {
+                let dir = root.join(attempt);
+                std::fs::create_dir(&dir).unwrap();
+                verify_mac_manifest_signature(&dir, version, hash, &sig, &key, deadline).is_ok()
+            };
+            let valid = authorized("valid", "1.4.16", &digest.to_ascii_uppercase());
+            assert!(valid);
+            verify_mac_bundle(&app, "1.4.16", valid, None, deadline).unwrap();
+            assert!(!authorized("other-version", "1.4.17", &digest));
+            assert!(!authorized("other-digest", "1.4.16", &sha256_hex_bytes(b"wrong")));
+
+            std::fs::copy("/bin/echo", &executable).unwrap();
+            assert!(verify_mac_bundle(&app, "1.4.16", true, None, deadline).unwrap_err().contains("签名"));
+            std::fs::remove_file(&executable).unwrap();
+            assert!(verify_mac_bundle(&app, "1.4.16", true, None, deadline).is_err());
+        });
+    }
+
+    #[test]
+    fn mac_update_marker_helper_entry() {
+        if std::env::var_os("UKING_TEST_MARKER_CLI").is_none() {
+            return;
+        }
+        let mut args = Vec::new();
+        for key in [
+            "UKING_TEST_MARKER_OP",
+            "UKING_TEST_MARKER_A1",
+            "UKING_TEST_MARKER_A2",
+            "UKING_TEST_MARKER_A3",
+            "UKING_TEST_MARKER_A4",
+        ] {
+            if let Ok(v) = std::env::var(key) {
+                if !v.is_empty() {
+                    args.push(v);
+                }
+            }
+        }
+        std::process::exit(run_mac_update_marker_cli(&args));
+    }
+
+    fn scripted_swap(app: &Path, stage: &Path, old_pid: u32, open_script: &str) -> std::process::Command {
+        let script = stage.join("swap.sh");
+        let open = stage.join("open-fixture");
+        let helper = stage.join("marker-helper");
+        let test_bin = std::env::current_exe().unwrap();
+        std::fs::write(&script, MAC_SWAP_SCRIPT).unwrap();
+        std::fs::write(&open, format!("#!/bin/sh\n{open_script}\n")).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/bash\n[ \"$1\" = mac-update-marker ] || exit 1\nshift\nexec env UKING_TEST_MARKER_CLI=1 UKING_TEST_MARKER_OP=\"${{1:-}}\" \
+                 UKING_TEST_MARKER_A1=\"${{2:-}}\" UKING_TEST_MARKER_A2=\"${{3:-}}\" \
+                 UKING_TEST_MARKER_A3=\"${{4:-}}\" UKING_TEST_MARKER_A4=\"${{5:-}}\" \
+                 \"{}\" --exact installer::mac_update_tests::mac_update_marker_helper_entry --quiet --nocapture\n",
+                test_bin.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cmd = base_command("/bin/bash");
+        cmd.arg(script).arg(stage).arg(old_pid.to_string())
+            .arg(app).arg(stage.join("staged.app")).arg("1.4.16")
+            .arg(mac_update_state(app, "")).arg(open).args(["0", "10"]).arg(helper);
+        cmd
+    }
+
+    #[test]
+    fn mac_update_rejects_symlink_markers_stage_and_writable_stage() {
+        use std::os::unix::fs::symlink;
+        crate::testsandbox::with_sandbox("mac-update-marker-safety", &["U-King.app"], |root| {
+            let app = root.join("U-King.app");
+            let ready = mac_update_state(&app, ".ready");
+            let failed = mac_update_state(&app, ".failed");
+            let stage = mac_stage_root(root).unwrap();
+            let token = stage.file_name().unwrap().to_str().unwrap();
+            let marker = root.join("marker");
+            let payload = format!("1.4.16\n{token}\n");
+            std::fs::write(&marker, &payload).unwrap();
+
+            symlink(&marker, &ready).unwrap();
+            symlink(&marker, &failed).unwrap();
+            assert!(!take_mac_update_flag(&app, "1.4.16"));
+            assert!(take_mac_swap_failure(&app).is_none());
+            assert!(failed.is_symlink());
+            // The confined marker CLI used by mac-update-swap.sh must also reject symlink markers.
+            assert_eq!(
+                run_mac_update_marker_cli(&[
+                    "write-state".into(),
+                    app.to_string_lossy().into_owned(),
+                    ".ready".into(),
+                    "1.4.16".into(),
+                    token.into(),
+                ]),
+                1
+            );
+            assert_eq!(
+                run_mac_update_marker_cli(&[
+                    "remove-state".into(),
+                    app.to_string_lossy().into_owned(),
+                    ".ready".into(),
+                ]),
+                1
+            );
+            assert!(ready.is_symlink());
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), payload);
+            std::fs::remove_file(&ready).unwrap();
+            assert_eq!(
+                run_mac_update_marker_cli(&[
+                    "write-state".into(),
+                    app.to_string_lossy().into_owned(),
+                    ".ready".into(),
+                    "1.4.16".into(),
+                    token.into(),
+                ]),
+                0
+            );
+            let moved = root.join("moved");
+            std::fs::rename(&stage, &moved).unwrap();
+            symlink(&moved, &stage).unwrap();
+            assert!(!take_mac_update_flag(&app, "1.4.16"));
+            assert_eq!(
+                run_mac_update_marker_cli(&[
+                    "check-confirmed".into(),
+                    app.to_string_lossy().into_owned(),
+                    "1.4.16".into(),
+                    token.into(),
+                ]),
+                1
+            );
+            std::fs::remove_file(&stage).unwrap();
+            std::fs::rename(&moved, &stage).unwrap();
+            std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o720)).unwrap();
+            assert!(!take_mac_update_flag(&app, "1.4.16"));
+            std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let confirmed = stage.join("confirmed");
+            symlink(&marker, &confirmed).unwrap();
+            assert!(!take_mac_update_flag(&app, "1.4.16"));
+            assert_eq!(
+                run_mac_update_marker_cli(&[
+                    "check-confirmed".into(),
+                    app.to_string_lossy().into_owned(),
+                    "1.4.16".into(),
+                    token.into(),
+                ]),
+                1
+            );
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), payload);
+            assert!(confirmed.is_symlink());
+            std::fs::remove_file(confirmed).unwrap();
+            assert!(take_mac_update_flag(&app, "1.4.16"));
+            assert_eq!(
+                run_mac_update_marker_cli(&[
+                    "check-confirmed".into(),
+                    app.to_string_lossy().into_owned(),
+                    "1.4.16".into(),
+                    token.into(),
+                ]),
+                0
+            );
+            assert_eq!(
+                run_mac_update_marker_cli(&[
+                    "remove-state".into(),
+                    app.to_string_lossy().into_owned(),
+                    ".ready".into(),
+                ]),
+                0
+            );
+            assert!(!ready.exists());
+        });
+    }
+
+    fn swap_without_override(app: &Path, stage: &Path, open: &str) -> std::process::Command {
+        let mut exited = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        exited.wait().unwrap();
+        let fixture = scripted_swap(app, stage, exited.id(), open);
+        let mut cmd = base_command("/bin/bash");
+        cmd.args(fixture.get_args().take(10));
+        cmd
+    }
+
+    fn fixture_bundle(bundle: &Path, edition: &str, helper: &str) {
+        let bin = bundle.join("Contents/MacOS/u-king-mini");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(bundle.join("edition"), edition).unwrap();
+        std::fs::write(&bin, format!("#!/bin/bash\n{helper}\n")).unwrap();
+        std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn mac_swap_writes_ready_with_new_helper_when_old_lacks_marker_cli() {
+        crate::testsandbox::with_sandbox("mac-update-cross-version", &[], |root| {
+            let app = root.join("U King.app");
+            let stage = mac_stage_root(root).unwrap();
+            let cmd = swap_without_override(&app, &stage, r#"
+state="${2%/*}/.${2##*/}.uking-update.ready"
+test -f "$state" || exit 1
+cp "$state" "${2%/*}/observed-ready"
+IFS= read -r version < "$state"
+token=$(tail -1 "$state")
+printf '%s\n' "$version" "$token" > "${2%/*}/$token/confirmed"
+"#);
+            // A legacy executable may even return success after printing generic usage.
+            fixture_bundle(&app, "old", "echo legacy-usage; exit 0");
+            fixture_bundle(&stage.join("staged.app"), "new",
+                &format!("exec \"{}\" \"$@\"", stage.join("marker-helper").display()));
+            let out = output_with_timeout(cmd, 15).unwrap();
+            let log = std::fs::read_to_string(mac_update_state(&app, ".log")).unwrap();
+            assert!(out.status.success(), "{log}");
+            assert_eq!(std::fs::read_to_string(app.join("edition")).unwrap(), "new");
+            assert!(std::fs::read_to_string(root.join("observed-ready")).unwrap().starts_with("1.4.16\n"));
+            assert!(log.contains("first start confirmed"));
+        });
+    }
+
+    #[test]
+    fn mac_swap_sigkill_leaves_app_at_both_exchange_boundaries_and_backup_can_recover() {
+        use std::os::unix::process::ExitStatusExt;
+        crate::testsandbox::with_sandbox("mac-update-interrupted-exchange", &[], |root| {
+            for boundary in ["before", "after"] {
+                let case = root.join(boundary);
+                std::fs::create_dir(&case).unwrap();
+                let app = case.join("U King.app");
+                let stage = mac_stage_root(&case).unwrap();
+                let cmd = swap_without_override(&app, &stage, "exit 99");
+                fixture_bundle(&app, "old", "exit 1");
+                fixture_bundle(&stage.join("staged.app"), "new", &format!(r#"
+if [ "$2" = swap-bundles ]; then
+  if [ "{boundary}" = after ]; then
+    "{}" "$@" || exit 1
+  fi
+  kill -KILL "$PPID"
+  exit 0
+fi
+exec "{}" "$@"
+"#, stage.join("marker-helper").display(), stage.join("marker-helper").display()));
+                let out = output_with_timeout(cmd, 15).unwrap();
+                assert_eq!(out.status.signal(), Some(9), "{}", std::fs::read_to_string(mac_update_state(&app, ".log")).unwrap());
+                let edition = if boundary == "after" { "new" } else { "old" };
+                assert_eq!(std::fs::read_to_string(app.join("edition")).unwrap(), edition);
+                if boundary == "after" {
+                    assert!(stage.join(MAC_SWAPPING).exists());
+                    assert!(recover_missing_mac_bundle(&stage).unwrap().is_none());
+                    std::fs::rename(&app, case.join("displaced.app")).unwrap();
+                    inspect_mac_update_at(&stage.join("staged.app"));
+                    assert!(crate::ulog::tail("update", 4096).unwrap().contains("已从 previous.app 恢复应用"));
+                    assert_eq!(std::fs::read_to_string(app.join("edition")).unwrap(), "old");
+                    assert!(recover_missing_mac_bundle(&stage).unwrap().is_none());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn mac_update_rejects_multicomponent_paths_and_hardlinked_markers() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::symlink;
+        crate::testsandbox::with_sandbox("mac-update-marker-links", &["real/nested", "U-King.app"], |root| {
+            let app = root.join("U-King.app");
+            let parent = mac_update_parent(&app).unwrap();
+            for name in ["..", "../real", "real/nested"] {
+                assert!(parent.child(OsStr::new(name), false).is_err(), "{name}");
+            }
+            symlink(root.join("real"), root.join("alias")).unwrap();
+            assert!(mac_update_parent(&root.join("alias/nested/U-King.app")).is_none());
+            let stage = mac_stage_root(root).unwrap();
+            let token = stage.file_name().unwrap().to_str().unwrap();
+            let source = root.join("real/marker");
+            let payload = format!("1.4.16\n{token}\n");
+            std::fs::write(&source, &payload).unwrap();
+            for suffix in [".ready", ".failed"] {
+                let flag = mac_update_state(&app, suffix);
+                std::fs::hard_link(&source, &flag).unwrap();
+                assert!(read_mac_update_marker(&parent, flag.file_name().unwrap()).is_none());
+                assert!(!write_mac_update_state_marker(&app, suffix, "1.4.16", token));
+                assert!(!remove_mac_update_state_marker(&app, suffix));
+                std::fs::remove_file(flag).unwrap();
+            }
+            assert!(write_mac_update_state_marker(&app, ".ready", "1.4.16", token));
+            std::fs::hard_link(&source, stage.join("confirmed")).unwrap();
+            assert!(!take_mac_update_flag(&app, "1.4.16"));
+            assert!(!check_mac_update_confirmed_marker(&app, "1.4.16", token));
+            assert_eq!(std::fs::read_to_string(source).unwrap(), payload);
+        });
+    }
+
+    #[test]
+    fn mac_swap_kills_stuck_new_process_before_relaunching_previous_bundle() {
+        crate::testsandbox::with_sandbox("mac-update-kill-before-rollback", &["U King.app"], |root| {
+            let app = root.join("U King.app");
+            std::fs::write(app.join("edition"), "old").unwrap();
+            let stage = mac_stage_root(root).unwrap();
+            let staged_mac = stage.join("staged.app/Contents/MacOS");
+            std::fs::create_dir_all(&staged_mac).unwrap();
+            std::fs::copy("/bin/sleep", staged_mac.join("u-king-mini")).unwrap();
+            std::fs::write(stage.join("staged.app/edition"), "new").unwrap();
+            let mut exited = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+            exited.wait().unwrap();
+            // Inherit SIGTERM ignored across exec and keep the app's exact executable path.
+            let out = output_with_timeout(scripted_swap(&app, &stage, exited.id(), r#"
+state="$2.pid"
+if [ "$(cat "$2/edition")" = new ]; then
+  (trap '' TERM; exec "$2/Contents/MacOS/u-king-mini" 120) &
+  echo "$!" > "$state"
+elif ! kill -0 "$(cat "$state")" 2>/dev/null; then
+  touch "$2/relaunched"
+fi
+exit 0"#), 20).unwrap();
+            assert!(!out.status.success());
+            assert_eq!(std::fs::read_to_string(app.join("edition")).unwrap(), "old");
+            assert!(app.join("relaunched").exists(), "{}", std::fs::read_to_string(mac_update_state(&app, ".log")).unwrap());
+            assert!(stage.join("rejected.app/Contents/MacOS/u-king-mini").is_file());
+        });
+    }
+
+    #[test]
+    fn mac_swap_waits_and_keeps_backup_until_confirmation_or_after_rollback() {
+        crate::testsandbox::with_sandbox("mac-update-swap", &["U King.app"], |root| {
+            let app = root.join("U King.app");
+            std::fs::write(app.join("edition"), "old").unwrap();
+            let prepare = || {
+                let stage = mac_stage_root(root).unwrap();
+                std::fs::create_dir(stage.join("staged.app")).unwrap();
+                std::fs::write(stage.join("staged.app/edition"), "new").unwrap();
+                stage
+            };
+
+            let succeeded = |cmd| output_with_timeout(cmd, 15).unwrap().status.success();
+            let stage = prepare();
+            assert!(!succeeded(scripted_swap(&app, &stage, std::process::id(), "exit 0")));
+            assert_eq!(std::fs::read_to_string(app.join("edition")).unwrap(), "old");
+            assert!(!stage.join("previous.app").exists());
+            let (target, reason) = take_mac_swap_failure(&app).unwrap();
+            assert_eq!(target, "1.4.16");
+            assert!(reason.contains("did not exit"));
+            assert!(take_mac_swap_failure(&app).is_none());
+
+            let mut exited = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+            let old_pid = exited.id();
+            exited.wait().unwrap();
+            let stage = prepare();
+            assert!(!succeeded(scripted_swap(&app, &stage, old_pid, r#"test "$(cat "$2/edition")" = old"#)));
+            assert_eq!(std::fs::read_to_string(app.join("edition")).unwrap(), "old");
+            assert_eq!(std::fs::read_to_string(stage.join("previous.app/edition")).unwrap(), "old");
+            assert!(take_mac_swap_failure(&app).unwrap().1.contains("could not launch"),
+                "{}", std::fs::read_to_string(mac_update_state(&app, ".log")).unwrap());
+            assert!(std::fs::read_to_string(mac_update_state(&app, ".log")).unwrap().contains("swap exit=1"));
+
+            let stage = prepare();
+            assert!(!succeeded(scripted_swap(&app, &stage, old_pid, r#"
+if [ "$(cat "$2/edition")" = old ]; then
+  touch "$2/relaunched"
+fi
+exit 0"#)));
+            assert_eq!(std::fs::read_to_string(app.join("edition")).unwrap(), "old");
+            assert!(app.join("relaunched").exists());
+            assert_eq!(std::fs::read_to_string(stage.join("rejected.app/edition")).unwrap(), "new");
+            assert!(take_mac_swap_failure(&app).unwrap().1.contains("did not confirm first start"));
+
+            let stage = prepare();
+            let mut swap = scripted_swap(&app, &stage, old_pid, "exit 0").spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pending_mac_update_stage(&app, "1.4.16").is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(std::fs::read_to_string(app.join("edition")).unwrap(), "new");
+            assert_eq!(std::fs::read_to_string(stage.join("previous.app/edition")).unwrap(), "old");
+            assert!(!take_mac_update_flag(&app, "1.4.15"));
+            std::fs::write(stage.join("confirmed"), "1.4.16\nwrong-stage\n").unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(stage.exists());
+            assert!(take_mac_update_flag(&app, "1.4.16"));
+            assert!(swap.wait().unwrap().success());
+            assert!(!stage.exists());
+            assert!(!mac_update_state(&app, ".ready").exists());
+        });
+    }
 }
 
 /// macOS 应用内一键升级：下载 U-King-Mac.zip → 解包 U-King.app → 退出后替换 .app 并重启。
@@ -1475,20 +2327,34 @@ rm -f "$0"
 pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_count: Option<usize>) -> Result<(), String> {
     reject_sidecar_self_update()?;
     let mut terminal_update = crate::term::TermUpdatingGuard::begin()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
     let info = check_update();
-    let fail = |e: &String| record_update_failure(&info.latest, e);
-    let (app, _parent) = mac_app_bundle().inspect_err(&fail)?;
-    let (root, staged_app) = download_new_mac_app(progress).inspect_err(&fail)?;
-    reject_new_terminal_sessions(ack_terminal_count)?;
-    progress("swap", 0);
-    let snapshot_written = crate::term::snapshot_sessions(&uking_home().join("term-snapshot.json"));
-    let applied = spawn_mac_swap(&app, &root, &staged_app);
-    if applied.is_ok() {
-        keep_terminal_update_until_exit_or_unfreeze(&mut terminal_update);
-    } else if snapshot_written {
-        let _ = crate::term::term_snapshot_consume();
+    if !info.has_update {
+        return Err(if info.checked_ok { "当前没有可用的 Mac 更新" } else { "无法确认 Mac 更新的目标版本" }.into());
     }
-    applied.inspect_err(&fail)
+    let fail = |e: &String| record_update_failure(&info.latest, e);
+    let (app, parent) = mac_app_bundle().inspect_err(&fail)?;
+    let root = mac_stage_root(&parent).inspect_err(&fail)?;
+    let result = (|| {
+        let trusted_team = trusted_mac_signing_team(&app, deadline)?;
+        let staged_app = download_new_mac_app(&root, &info, trusted_team.as_deref(), deadline, progress)?;
+        if std::time::Instant::now() >= deadline { return Err("Mac 更新超时".into()); }
+        reject_new_terminal_sessions(ack_terminal_count)?;
+        progress("swap", 0);
+        let snapshot_written = crate::term::snapshot_sessions(&uking_home().join("term-snapshot.json"));
+        let applied = spawn_mac_swap(&app, &root, &staged_app, &info.latest);
+        if applied.is_ok() {
+            keep_terminal_update_until_exit_or_unfreeze(&mut terminal_update);
+        } else if snapshot_written {
+            let _ = crate::term::term_snapshot_consume();
+        }
+        applied
+    })();
+    if result.is_err() {
+        // 已启动脚本时，脚本收到新版的首启确认后才清理。
+        std::thread::spawn(move || { let _ = std::fs::remove_dir_all(root); });
+    }
+    result.inspect_err(&fail)
 }
 
 /// 其它非 Windows/macOS 平台暂不支持软件内自升级，引导去下载页。
@@ -1588,7 +2454,7 @@ pub fn launch_installer(setup: &Path) -> Result<(), String> {
 }
 
 /// HEAD 取 Content-Length，作下载进度的分母；重定向链里取最终那个有效值，拿不到返回 None。
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 fn head_content_length(url: &str) -> Option<u64> {
     let out = curl(&["-sIL", "-A", "Mozilla/5.0 U-King", "-m", "12", url]).ok()?;
     let mut last = None;
@@ -1608,6 +2474,13 @@ fn head_content_length(url: &str) -> Option<u64> {
 /// 取出并清除「自升级成功」标记（替换脚本在覆盖成功后于 exe 同目录建 `.uking-updated`）。
 /// 返回 true ⇒ 本次启动是自升级替换后的首启，前端据此弹「已升级到新版」。顺手清理升级残留。
 pub fn take_update_flag() -> bool {
+    #[cfg(target_os = "macos")]
+    if let Ok((app, _)) = mac_app_bundle() {
+        if take_mac_update_flag(&app, env!("CARGO_PKG_VERSION")) {
+            clear_update_failures();
+            return true;
+        }
+    }
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -1726,6 +2599,17 @@ static TOOL_PROBE_MISSES: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 > = std::sync::OnceLock::new();
 
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    meta.is_file()
+}
+
 pub fn tool_installed(cmd: &str) -> bool {
     // ★ 顺序是 ②→① 而不是 ①→②，这不是风格问题，是性能问题（测试报告 #011）。
     //
@@ -1747,7 +2631,7 @@ pub fn tool_installed(cmd: &str) -> bool {
     if let Some(path) = std::env::var_os("PATH") { paths.extend(std::env::split_paths(&path)); }
     for dir in paths {
         for ext in exts {
-            if dir.join(format!("{cmd}{ext}")).exists() {
+            if is_executable_file(&dir.join(format!("{cmd}{ext}"))) {
                 return true;
             }
         }
@@ -3319,8 +4203,13 @@ fn write_openclaw_xiapan() -> Result<String, String> {
     }
 
     let text = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化配置失败: {e}"))?;
-    std::fs::write(&path, text).map_err(|e| format!("写 openclaw.json 失败: {e}"))?;
+    write_openclaw_config(&path, text.as_bytes())?;
     Ok(path.display().to_string())
+}
+
+pub(crate) fn write_openclaw_config(path: &PathBuf, data: &[u8]) -> Result<(), String> {
+    crate::providers::backup_once(path);
+    crate::providers::atomic_write(path, data).map_err(|e| format!("写 openclaw.json 失败: {e}"))
 }
 
 /// 给 Hermes 写一份默认接虾盘云的配置。真正写法集中在 providers.rs，和“AI 设置”
@@ -4106,10 +4995,7 @@ fn utc_stamp() -> String {
 /// `~/.uking`。**公共层的唯一口径** —— 别在自己模块里再拼一次 `home.join(".uking")`
 /// （已经有过几份，`UKING_TEST_HOME` 一改就漏掉几份）。
 pub fn uking_home() -> PathBuf {
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .unwrap_or_else(|_| ".".into());
-    Path::new(&home).join(".uking")
+    user_home_dir().join(".uking")
 }
 
 /// 便携 Node 的可执行目录（已存在才返回）。npm 全局包的启动器也落在这里。
@@ -5920,11 +6806,36 @@ fn running_security_products() -> Vec<String> {
 /// std 的 `Command::output()` 没有超时，而本文件里几个探测助手跑在启动路径上 ——
 /// `tasklist` 被杀软钩住卡死过（客户机 pc-*** 那次查了半天），一卡就是「界面起不来」，
 /// 而它们全都是**可有可无的诊断**：宁可探不到，不许卡（宪法第 9 条）。
-pub(crate) fn output_with_timeout(mut cmd: std::process::Command, secs: u64) -> Option<std::process::Output> {
+pub(crate) fn output_with_timeout(cmd: std::process::Command, secs: u64) -> Option<std::process::Output> {
+    command_output_before(cmd, std::time::Instant::now() + std::time::Duration::from_secs(secs))
+}
+
+pub(crate) fn command_output_before(
+    mut cmd: std::process::Command,
+    deadline: std::time::Instant,
+) -> Option<std::process::Output> {
     use std::io::Read;
     use std::process::Stdio;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let terminate = |mut child: std::process::Child| {
+        #[cfg(unix)]
+        {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{}", child.id())])
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .status();
+        }
+        let _ = child.kill();
+        std::thread::spawn(move || { let _ = child.wait(); });
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     for (is_err, pipe) in [(false, child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>)),
         (true, child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>))] {
@@ -5939,12 +6850,15 @@ pub(crate) fn output_with_timeout(mut cmd: std::process::Command, secs: u64) -> 
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(25)),
-            _ => { let _ = child.kill(); let _ = child.wait(); return None; }
+            _ => { terminate(child); return None; }
         }
     };
     let mut out = std::process::Output { status, stdout: Vec::new(), stderr: Vec::new() };
     for _ in 0..2 {
-        let (is_err, bytes) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).ok()?;
+        let Ok((is_err, bytes)) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) else {
+            terminate(child);
+            return None;
+        };
         if is_err { out.stderr = bytes; } else { out.stdout = bytes; }
     }
     Some(out)
@@ -6729,6 +7643,8 @@ pub fn search_paths(extra: Option<&Path>) -> Vec<PathBuf> {
             }
         }
     }
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|dir| seen.insert(dir.clone()));
     v
 }
 
@@ -7080,7 +7996,7 @@ pub(crate) fn decode_console(bytes: &[u8]) -> String {
 /// 会交替出现。整条流只判一次的话，一行 GBK 就让整段判成「非 UTF-8」，其余行里的 UTF-8 中文被当 GBK
 /// 一起解成乱码。GBK 的后继字节范围是 0x40–0xFE，不含 0x0A，所以在 `\n` 处切行不会切坏双字节字符。
 /// 与 `read_lines_lossy`（流式，逐行读）同一个粒度，两条读输出的路径就此对齐。
-fn decode_console_by_line(bytes: &[u8]) -> String {
+pub(crate) fn decode_console_by_line(bytes: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
     }
@@ -7838,6 +8754,8 @@ mod tests {
     #[test]
     fn sandbox_never_touches_real_user_path() {
         let sentinel = std::path::PathBuf::from("Z:\\uking-sandbox-sentinel-never-persist");
+        // 全程在 SANDBOX_LOCK 内读 before / after，避免并行测试改 HOME 导致假红。
+        let sb = crate::testsandbox::enter_raw("addpath");
         let before = read_user_path_for_test();
         // 🔴 先证明**判据本身有内容**：读不出用户 PATH 时下面两条断言会双双空对空恒绿，
         // 那就成了本仓库点过名的「恒绿考题」—— 护栏被拆掉它照样绿。
@@ -7847,11 +8765,10 @@ mod tests {
             "读不到真实用户 PATH —— 判据是空的，这条用例证明不了任何事"
         );
 
-        crate::testsandbox::with_sandbox("addpath", &[], |_root| {
-            assert!(sandboxed(), "进了沙箱 UKING_TEST_HOME 却没生效，这条用例就白跑了");
-            // 沙箱里：必须**成功返回**（装机流程不该因为护栏而失败），但什么都没写。
-            add_user_path(&sentinel).expect("沙箱里写 PATH 应当是无害的空操作，不该报错");
-        });
+        std::env::set_var("UKING_TEST_HOME", sb.root());
+        assert!(sandboxed(), "进了沙箱 UKING_TEST_HOME 却没生效，这条用例就白跑了");
+        // 沙箱里：必须**成功返回**（装机流程不该因为护栏而失败），但什么都没写。
+        add_user_path(&sentinel).expect("沙箱里写 PATH 应当是无害的空操作，不该报错");
 
         let after = read_user_path_for_test();
         assert!(
@@ -8109,6 +9026,49 @@ mod tests {
     ///
     /// 只对「文件确实躺在 search_paths 里」的工具断言 —— 没装的本来就该走 probe，慢是应该的。
     /// 所以这条用例在没装任何工具的干净机上会自动跳过，不会假红。
+    #[cfg(unix)]
+    #[test]
+    fn unix_tool_inventory_requires_an_executable_file_and_deduplicates_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::testsandbox::with_sandbox("tool-executable-paths", &[".uking/runtime/python/bin"], |root| {
+            let bin = root.join(".uking/runtime/python/bin");
+            std::fs::write(bin.join("python3"), "demo").unwrap();
+            assert_eq!(search_paths(Some(&bin)).iter().filter(|p| **p == bin).count(), 1);
+            assert_eq!(search_paths(Some(&bin)).first(), Some(&bin));
+
+            let tool = bin.join("uking-test-tool");
+            std::fs::create_dir(&tool).unwrap();
+            assert!(!is_executable_file(&tool));
+            assert!(!tool_installed("uking-test-tool"));
+            std::fs::remove_dir(&tool).unwrap();
+            std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+            assert!(!is_executable_file(&tool));
+            assert!(!tool_installed("uking-test-tool"));
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(is_executable_file(&tool));
+            assert!(tool_installed("uking-test-tool"));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_deadline_covers_stdout_held_by_a_descendant() {
+        use std::time::{Duration, Instant};
+        crate::testsandbox::with_sandbox("shell-pipe-deadline", &[], |root| {
+            let pending = root.join("pending");
+            let survived = root.join("survived");
+            let mut shell = std::process::Command::new("/bin/sh");
+            shell.args(["-c", "touch \"$1\"; (sleep 1; touch \"$2\") & exit 0", "demo"])
+                .arg(&pending).arg(&survived);
+            let started = Instant::now();
+            assert!(command_output_before(shell, started + Duration::from_millis(250)).is_none());
+            assert!(started.elapsed() < Duration::from_millis(900));
+            assert!(pending.exists());
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!survived.exists(), "the child process group survived the deadline");
+        });
+    }
+
     #[test]
     fn tool_installed_looks_at_files_before_spawning_processes() {
         let exts: &[&str] = if cfg!(windows) {
