@@ -13,7 +13,7 @@
  * 顺带发现：后端从没有 `git_create_worktree` / `git_is_repo` 这两个命令，那颗按钮本来就是死链。
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArchiveRestore, ChevronsLeft, ChevronsRight, ChevronDown, ChevronUp, ClipboardList, FolderPlus, GripVertical, MessageSquarePlus, Plus, Trash2, X, Zap } from "lucide-react";
+import { Archive, ArchiveRestore, ChevronsLeft, ChevronsRight, ChevronDown, ChevronUp, ClipboardList, FolderPlus, GripVertical, MessageSquarePlus, Plus, Search, Trash2, X, Zap } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { Task, WorkView } from "./types";
@@ -23,6 +23,7 @@ import { useI18n } from "../i18n";
 import { askConfirm } from "../lib/confirm";
 import { overrideYield, useYieldLevel, YIELD_SESSION_BAR } from "../lib/yieldChain";
 import { useWorkbenchOffer } from "./useWorkbenchOffer";
+import { clearSessionMemory, clearSessionUiState, flushSessionBeforeArchive, isSessionBusy, releaseSessionArchiveLock } from "./sessionSaveBus";
 
 /**
  * 「这个会话此刻真的有 AI 在干活」。
@@ -183,9 +184,10 @@ function sessionLabel(t: { name?: string; tool?: string | null; dir?: string }, 
  * `view`/`onView` 可选：老的 OpenCodex 工作台（`workbench` tab）没有护照面板，
  * 不传就整块不渲染 —— 别为了共用组件，硬给一个点了没反应的入口。
  */
-export function SessionList({ view = "chat", onView }: {
+export function SessionList({ view = "chat", onView, onToast }: {
   view?: WorkView;
   onView?: (v: WorkView) => void;
+  onToast?: (m: string) => void;
 } = {}) {
   const { t: tr } = useI18n();
   const { state, addTask, addSession, removeTask, removeProject, reorderTasks, renameTask, activate, restoreTask } =
@@ -199,6 +201,8 @@ export function SessionList({ view = "chat", onView }: {
   // 「更多」折叠（2026-08-25，学 OpenClaw 的渐进式披露）：护照这个低频
   // 入口默认收起，省出半栏给会话列表。正开着某个视图时收起态亮蓝点，防「状态丢了」的感觉。
   const [moreOpen, setMoreOpen] = useState(false);
+  // 实时搜索过滤（会话多了以后必须一秒搜到，不翻几十屏）
+  const [query, setQuery] = useState("");
 
   // Standby 灯的依据：哪些会话有对话历史。存档是边聊边写的，所以除了 tasks 变化，
   // 还挂在 activeId 上重算 —— 从某个会话切走时它多半刚聊过，切回列表就得亮起来。
@@ -243,22 +247,38 @@ export function SessionList({ view = "chat", onView }: {
   }, [liveKey]);
   const now = Date.now();
 
-  /** 归档单个会话。返回 true = 卡片可以移除（归档成功；或确实没聊过、没东西可归）。 */
-  const archiveOne = async (id: string): Promise<boolean> => {
+  /** 归档单个会话。返回 "ok" 表示卡片可移除；"busy" 表示会话仍在回复中已拒绝；"failed" 表示落盘/归档出错。 */
+  const archiveOne = async (id: string, opts?: { silentBusy?: boolean }): Promise<"ok" | "busy" | "failed"> => {
     const task = state.tasks.find((x) => x.id === id);
+    if ((task && isLive(task)) || isSessionBusy(id)) {
+      if (!opts?.silentBusy) onToast?.(tr("该会话正在回复中，请先停止或等待本轮完成后再归档"));
+      return "busy";
+    }
+    // 先挂起 closing 阻断新发送，把挂载组件里尚未落盘的去抖消息冲刷并等在途写盘完成，再挂 archiving 栅栏。
+    const prep = await flushSessionBeforeArchive(id);
+    if (prep === "busy") {
+      if (!opts?.silentBusy) onToast?.(tr("该会话正在回复中，请先停止或等待本轮完成后再归档"));
+      return "busy";
+    }
+    if (prep === "save_failed") {
+      onToast?.(tr("保存最新消息失败，已保留该会话以免丢失记录"));
+      console.error("[archive] 待保存消息落盘失败，保留会话卡片:", id);
+      return "failed";
+    }
     try {
       await invoke("chat_session_archive", {
         sessionId: id,
         name: task?.name ?? "",
         dir: task?.dir || null,
       });
-      return true;
+      return "ok";
     } catch (e) {
-      if (String(e).includes("还没有聊天记录")) return true; // 空会话：没档可归不算失败
-      // 真失败（磁盘满/权限/占用）：卡片**留在列表里** —— 历史还在活跃区，
+      if (String(e).includes("还没有聊天记录")) return "ok"; // 空会话：没档可归不算失败
+      // 真失败（磁盘满/权限/占用）：解除保存栅栏并把卡片**留在列表里** —— 历史还在活跃区，
       // 从 UI 上抹掉等于让用户以为已经归档了，实际哪都找不着。
+      releaseSessionArchiveLock(id);
       console.error("[archive] 归档失败，保留会话卡片:", e);
-      return false;
+      return "failed";
     }
   };
 
@@ -267,16 +287,28 @@ export function SessionList({ view = "chat", onView }: {
   //   · 消息档挪进 ~/.uking/chats/archived/，随时可从侧栏底部归档区恢复；
   //   · 非破坏动作，**不再弹确认** —— 弹窗只留给真正找不回来的事。
   const onDelClick = async (id: string) => {
-    if (!(await archiveOne(id))) return;
-    void removeTask(id);
+    if ((await archiveOne(id)) !== "ok") return;
+    await removeTask(id);
+    clearSessionUiState(id);
     refreshArchived();
   };
 
-  // 整组关闭：逐个归档，只移除归档成功的卡片。
+  // 整组关闭：逐个归档，只移除归档成功的卡片；仍在回复中的会话保留在列表里并提醒。
   const onDelGroupClick = async (_projKey: string, ids: string[]) => {
     const removable: string[] = [];
-    for (const id of ids) if (await archiveOne(id)) removable.push(id);
-    if (removable.length > 0) void removeProject(removable);
+    let skippedBusy = 0;
+    for (const id of ids) {
+      const r = await archiveOne(id, { silentBusy: true });
+      if (r === "ok") removable.push(id);
+      else if (r === "busy") skippedBusy += 1;
+    }
+    if (skippedBusy > 0) {
+      onToast?.(tr("有 {n} 个会话正在回复中，已保留未归档", { n: skippedBusy }));
+    }
+    if (removable.length > 0) {
+      await removeProject(removable);
+      for (const id of removable) clearSessionUiState(id);
+    }
     refreshArchived();
   };
 
@@ -302,6 +334,7 @@ export function SessionList({ view = "chat", onView }: {
       refreshArchived();
       return;
     }
+    releaseSessionArchiveLock(a.session_id);
     await restoreTask({ id: a.session_id, name: a.name, dir: a.dir });
     onView?.("chat");
     refreshArchived();
@@ -316,6 +349,7 @@ export function SessionList({ view = "chat", onView }: {
     if (!okd) return;
     try {
       await invoke("chat_session_purge", { sessionId: a.session_id });
+      clearSessionMemory(a.session_id);
     } catch (e) {
       console.error("[archive] 彻底删除失败:", e);
     }
@@ -363,20 +397,29 @@ export function SessionList({ view = "chat", onView }: {
   };
 
   // 按项目（规范化 dir）分组；无 dir 的工具会话归到 "" 组（散会话）
-  const groups = useMemo(() => {
+  const { groups, projectTotalCounts } = useMemo(() => {
+    const q = query.trim().toLowerCase();
     const m = new Map<string, Task[]>();
+    const totals = new Map<string, number>();
     for (const t of state.tasks) {
       const key = t.project ?? (t.dir ? normDir(t.dir) : "");
+      totals.set(key, (totals.get(key) ?? 0) + 1);
+      if (q) {
+        const name = (t.name || "").toLowerCase();
+        const dir = (t.dir || "").toLowerCase();
+        const base = dirBasename(t.dir || "").toLowerCase();
+        if (!name.includes(q) && !dir.includes(q) && !base.includes(q)) continue;
+      }
       const arr = m.get(key) ?? [];
       arr.push(t);
       m.set(key, arr);
     }
-    return Array.from(m.entries());
-  }, [state.tasks]);
+    return { groups: Array.from(m.entries()), projectTotalCounts: totals };
+  }, [state.tasks, query]);
 
-  // 把 from 组整体挪到 to 组之前，重建扁平 id 顺序后落盘。
+  // 把 from 组整体挪到 to 组之前，重建扁平 id 顺序后落盘。筛选中禁用排序，避免未匹配项被挤到末尾。
   const moveGroup = (fromKey: string, toKey: string) => {
-    if (fromKey === toKey) return;
+    if (query.trim() || fromKey === toKey) return;
     const keys = groups.map(([k]) => k).filter((k) => k !== fromKey);
     const at = keys.indexOf(toKey);
     if (at < 0) return;
@@ -387,9 +430,9 @@ export function SessionList({ view = "chat", onView }: {
     reorderTasks(ids);
   };
 
-  // 组内把 from 会话挪到 to 会话之前；其它组顺序原样保留。
+  // 组内把 from 会话挪到 to 会话之前；其它组顺序原样保留。筛选中禁用排序。
   const moveSession = (fromId: string, toId: string, projKey: string) => {
-    if (fromId === toId) return;
+    if (query.trim() || fromId === toId) return;
     const ids: string[] = [];
     for (const [k, tasks] of groups) {
       if (k !== projKey) {
@@ -409,6 +452,7 @@ export function SessionList({ view = "chat", onView }: {
   // 进来拿真实路径给作图/视频/终端用），HTML5 拖拽被 Tauri OS 层拦截失效 → 排序改用 pointer 事件实现。
   // 阈值 5px 才算拖动，小位移当点击（会话行的 activate 不受影响）。落点靠 data-drop-* 属性 + elementFromPoint。
   const beginDrag = (e: React.PointerEvent, kind: "group" | "session", key: string, group?: string) => {
+    if (query.trim()) return;
     const sx = e.clientX, sy = e.clientY;
     let active = false;
     const move = (ev: PointerEvent) => {
@@ -597,23 +641,45 @@ export function SessionList({ view = "chat", onView }: {
         </button>
       </div>
 
-      {/* 新建对话（主）+ 新建项目（次）—— Codex 式入口 */}
+      {/* 新建对话（主）+ 新建项目（次）—— 成熟桌面端风格入口 */}
       <div className="px-2.5 pb-2 shrink-0 flex items-center gap-1.5">
         <button
           onClick={newChat}
-          className="flex-1 inline-flex items-center gap-2 h-8 px-2.5 rounded-card bg-accent/[0.14] text-accent-400 hover:bg-accent/[0.20] text-[12.5px] font-medium"
+          className="flex-1 inline-flex items-center justify-center gap-2 h-8.5 py-1.5 px-3 rounded-xl bg-accent text-white shadow-sm hover:bg-accent-600 active:scale-[0.98] transition-all text-[12.5px] font-medium"
         >
           <MessageSquarePlus size={14} />
           {tr("新建对话")}
         </button>
         <button
           onClick={pickFolder}
-          className="inline-flex items-center justify-center w-8 h-8 rounded-card border border-white/[0.08] text-ink-3 hover:text-ink-1 hover:bg-white/[0.04]"
+          className="inline-flex items-center justify-center w-8 h-8 rounded-xl border border-white/[0.08] bg-bg-2/70 text-ink-2 hover:text-ink-0 hover:border-accent/40 hover:bg-bg-2 transition-colors"
           title={tr("选择文件夹新建项目")}
         >
-          <FolderPlus size={13} />
+          <FolderPlus size={14} />
         </button>
       </div>
+      {state.tasks.length > 0 && (
+        <div className="px-2.5 pb-2 shrink-0">
+          <div className="relative flex items-center">
+            <Search size={12} className="pointer-events-none absolute left-2.5 text-ink-4" />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={tr("搜索会话或项目…")}
+              className="w-full h-7 pl-7 pr-6 rounded-lg border border-white/[0.08] bg-bg-0/70 text-[11.5px] text-ink-1 placeholder:text-ink-4 outline-none focus:border-accent/40 focus:bg-bg-2 transition-colors"
+            />
+            {query && (
+              <button
+                onClick={() => setQuery("")}
+                title={tr("清除搜索")}
+                className="absolute right-1.5 inline-flex items-center justify-center w-4 h-4 rounded text-ink-4 hover:text-ink-1"
+              >
+                <X size={11} />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       {/* 护照 —— 和会话同一根左栏（WorkBuddy 式） */}
       {onView && (
       <div className="px-2.5 pt-1 pb-2 shrink-0 space-y-0.5 border-t border-b border-white/[0.06] mt-1 mb-1">
@@ -662,12 +728,16 @@ export function SessionList({ view = "chat", onView }: {
 
       <div className="flex-1 overflow-y-auto py-1.5 min-h-0">
         {state.tasks.length === 0 ? (
-          <div className="px-3 py-6 text-center text-ink-4 text-[12px] leading-relaxed">
+          <div className="px-3 py-6 text-center text-ink-3 text-[12px] leading-relaxed">
             {tr("还没有项目。")}
             <br />
             {tr("点「新建」选一个文件夹，")}
             <br />
             {tr("在里面让多个 AI 一起干活。")}
+          </div>
+        ) : groups.length === 0 ? (
+          <div className="px-3 py-6 text-center text-ink-3 text-[12px]">
+            {tr("没有匹配的会话")}
           </div>
         ) : (
           groups.map(([projKey, tasks]) => {
@@ -724,6 +794,11 @@ export function SessionList({ view = "chat", onView }: {
                   <span className="flex-1 min-w-0 truncate font-medium" title={projDisplayDir}>
                     {projName}
                   </span>
+                  {query.trim() && (projectTotalCounts.get(projKey) ?? tasks.length) > tasks.length && (
+                    <span className="shrink-0 text-[10px] text-ink-3 tabular-nums">
+                      {tasks.length}/{projectTotalCounts.get(projKey)}
+                    </span>
+                  )}
                   {/* 文件夹级活动指示。**常显**（不跟着 group-hover 走）—— 它是要在余光里被看到的，
                       藏在 hover 后面就等于没有。放在名字和那排操作按钮之间，按钮出现时不挤它。 */}
                   {liveInGroup > 0 ? (
@@ -752,7 +827,11 @@ export function SessionList({ view = "chat", onView }: {
                       );
                     }}
                     className="inline-flex items-center justify-center w-5 h-5 rounded shrink-0 transition-all opacity-0 group-hover:opacity-100 text-ink-4 hover:text-ink-1 hover:bg-white/[0.08]"
-                    title={tr("归档整个项目下的会话（记录保留，可从底部归档区恢复）")}
+                    title={
+                      query.trim() && (projectTotalCounts.get(projKey) ?? tasks.length) > tasks.length
+                        ? tr("归档此项目下当前匹配的 {n} 个会话（记录保留，可从底部归档区恢复）", { n: tasks.length })
+                        : tr("归档整个项目下的会话（记录保留，可从底部归档区恢复）")
+                    }
                   >
                     <Trash2 size={12} />
                   </button>

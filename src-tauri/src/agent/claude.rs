@@ -235,11 +235,13 @@ fn decide_resume(
     resume: Option<String>,
     stored_model: Option<String>,
     cur_model: Option<String>,
+    xiapan: bool,
 ) -> (Option<String>, Option<&'static str>) {
     match (resume, stored_model, cur_model) {
         (None, _, _) => (None, None),
-        // 这里 `_` 不绑定 sid：这一支的结果就是 None，绑了只会换来一条 unused_variables。
-        (Some(_), Some(stored), Some(cur)) if stored != cur => (None, Some(MODEL_SWITCH_NOTE)),
+        (Some(_), Some(stored), Some(cur))
+            if stored != cur && !(xiapan && crate::providers::same_xiapan_model(&cur, &stored)) =>
+                (None, Some(MODEL_SWITCH_NOTE)),
         (Some(_), Some(_), None) => (None, Some(MODEL_UNKNOWN_NOTE)),
         (r, _, _) => (r, None),
     }
@@ -302,6 +304,22 @@ fn settle_event(
     }
 }
 
+struct TurnSession {
+    _slot: super::TurnSlotGuard,
+    epoch: u64,
+    stored: Option<(String, Option<String>)>,
+}
+
+fn turn_session(task_id: &str) -> Result<TurnSession, String> {
+    let slot = super::try_begin_turn(AGENT, task_id)
+        .map_err(|_| "这个任务的上一轮还在跑 —— 等它说完（或点「停止」）再发下一条。".to_string())?;
+    Ok(TurnSession {
+        _slot: slot,
+        epoch: super::threads::reset_epoch(task_id),
+        stored: super::threads::recall_with_model(AGENT, task_id),
+    })
+}
+
 fn run_turn(
     task_id: String,
     prompt: String,
@@ -310,14 +328,10 @@ fn run_turn(
     system: Option<String>,
     on_event: Channel<Value>,
 ) -> Result<(), String> {
-    // 取上一轮 session_id（有则 --resume 续接）。**从盘上取** —— 关掉 U-King 再打开、
-    // 甚至重启电脑，这个会话依旧接着上文说。以前记在进程内存里，界面上会话和聊天记录
-    // 都还在、只有模型不知道「刚才」是什么，看起来像 AI 变笨了。见 `threads.rs`。
-    // 「清空对话」计数快照：收尾写账本时由 `threads` 在同一把锁里比对（见 `File::resets`）。
-    let epoch_at_start = super::threads::reset_epoch(&task_id);
-    let stored = super::threads::recall_with_model(AGENT, &task_id);
-    let resume = stored.as_ref().map(|(sid, _)| sid.clone());
-    let stored_model = stored.as_ref().and_then(|(_, m)| m.clone());
+    // 持槽后再读会话账本。上一轮持槽直到写完 sid，因此本轮只能看到已经提交的快照。
+    let session = turn_session(&task_id)?;
+    let resume = session.stored.as_ref().map(|(sid, _)| sid.clone());
+    let stored_model = session.stored.as_ref().and_then(|(_, model)| model.clone());
     // 本轮顶栏"换模型"的值 —— **归一化一次，argv、账本、比对三处同源**
     //（以前 argv 用原值、比对用 trim 值：手填里多打一个空格，两边就会各说各话）。
     let explicit_model = super::threads::norm_model(model.as_deref());
@@ -337,6 +351,8 @@ fn run_turn(
     //   跟随驱动 → **这一轮实际注入了什么**（`injected_model`）；没注入就是未知，不猜。
     // 实测依据（2026-11-23 本机）：settings.json 的 `model` 是 `sonnet[1m]`，不带 `--model` 跑一轮，
     // transcript 里落的是 `deepseek-flash` ⇒ 注入的 `ANTHROPIC_MODEL` 确实压过 settings.json 的 model。
+    let xiapan = delegation_env.iter()
+        .any(|(name, value)| name == "ANTHROPIC_BASE_URL" && crate::providers::is_xiapan_endpoint(value));
     let cur_model = explicit_model.clone().or(injected_model);
 
     // 🔴 **续接前先看这个会话在不在这个目录下**（2026-08-18 客户实拍：
@@ -368,23 +384,13 @@ fn run_turn(
     // 而是明说一句开新轮 —— 静默断等于上下文归零还不告诉人（Opus 评审 B）。
     // 只认"两边都已知且不一样"：老数据没记过模型（stored None）不断，避免发版后全员无辜掉一次上文；
     // 本轮模型无法确知（客户自持配置）时断但不撒谎说「换了模型」，见 `decide_resume`。
-    let (resume, model_note) = decide_resume(resume, stored_model, cur_model.clone());
+    let (resume, model_note) = decide_resume(resume, stored_model, cur_model.clone(), xiapan);
     let thread_note = thread_note.or(model_note.map(str::to_string));
     if let Some(n) = &thread_note {
         let _ = on_event.send(serde_json::json!({ "kind": "text", "text": n }));
     }
 
     let mut tlog = TurnLog::start("chat", "claude", &task_id, explicit_model.as_deref(), resume.is_some());
-
-    // 并发闸：同一任务已有一轮在跑时，这条消息响亮地失败（根因与取舍见 mod.rs::TurnSlot）。
-    // 放在 TurnLog 之后（账本先记下「来过一轮」，再拦），拦的是真正的进程竞态，不是日志。
-    let _slot = match super::try_begin_turn(AGENT, &task_id) {
-        Ok(s) => s,
-        Err(_) => {
-            tlog.finish("busy", None);
-            return Err("这个任务的上一轮还在跑 —— 等它说完（或点「停止」）再发下一条。".to_string());
-        }
-    };
 
     let l = launcher::resolve("claude");
     let mut c = base_command(&l);
@@ -558,7 +564,7 @@ fn run_turn(
                 &task_id,
                 sid,
                 cur_model.as_deref(),
-                Some(epoch_at_start),
+                Some(session.epoch),
             );
         }
     }
@@ -1037,11 +1043,35 @@ mod thread_identity_tests {
         Some(v.to_string())
     }
 
+    #[test]
+    fn xiapan_aliases_resume_the_same_session() {
+        let (resume, note) = decide_resume(s("sid-demo"), s("deepseek-v4-flash"), s("deepseek-flash"), true);
+        assert_eq!(resume.as_deref(), Some("sid-demo"));
+        assert_eq!(note, None);
+        let (resume, note) = decide_resume(s("sid-demo"), s("deepseek-v4-flash"), s("deepseek-flash"), false);
+        assert_eq!(resume, None);
+        assert_eq!(note, Some(MODEL_SWITCH_NOTE));
+    }
+
     /// ★ 客户现场那条：显式 `deepseek-flash` 与「跟随驱动设置」实际是同一个模型，
     /// 以前被判成换模型 —— 上文白丢，还弹一句误导人的提示。
     #[test]
+    fn next_turn_reads_session_after_previous_turn_commits() {
+        crate::testsandbox::with_sandbox("claude-turn-snapshot", &[], |_| {
+            let task = "demo-claude-task";
+            let old = turn_session(task).unwrap();
+            assert!(turn_session(task).is_err());
+            super::super::threads::remember_with_model_at_epoch(
+                AGENT, task, "sid-demo-new", Some("deepseek-flash"), Some(old.epoch),
+            );
+            drop(old);
+            assert_eq!(turn_session(task).unwrap().stored.unwrap().0, "sid-demo-new");
+        });
+    }
+
+    #[test]
     fn follow_driver_matching_stored_model_keeps_context() {
-        let (resume, note) = decide_resume(s("sid-1"), s("deepseek-flash"), s("deepseek-flash"));
+        let (resume, note) = decide_resume(s("sid-1"), s("deepseek-flash"), s("deepseek-flash"), false);
         assert_eq!(resume.as_deref(), Some("sid-1"), "同一个模型不许断上文");
         assert!(note.is_none(), "同一个模型不许报「换了模型」");
     }
@@ -1049,7 +1079,7 @@ mod thread_identity_tests {
     /// 真换模型（kimi → deepseek）必须断，并**明说**是换模型（thinking-400 那条红线）。
     #[test]
     fn real_model_switch_drops_resume_and_says_so() {
-        let (resume, note) = decide_resume(s("sid-1"), s("kimi-k3"), s("deepseek-flash"));
+        let (resume, note) = decide_resume(s("sid-1"), s("kimi-k3"), s("deepseek-flash"), false);
         assert!(resume.is_none());
         assert_eq!(note, Some(MODEL_SWITCH_NOTE));
     }
@@ -1057,7 +1087,7 @@ mod thread_identity_tests {
     /// 客户自持 Claude 配置时我们不知道本轮用哪个模型：断（安全方向），但**不许谎称换了模型**。
     #[test]
     fn unknown_current_model_drops_without_claiming_a_switch() {
-        let (resume, note) = decide_resume(s("sid-1"), s("deepseek-flash"), None);
+        let (resume, note) = decide_resume(s("sid-1"), s("deepseek-flash"), None, false);
         assert!(resume.is_none());
         assert_eq!(note, Some(MODEL_UNKNOWN_NOTE));
         assert_ne!(note, Some(MODEL_SWITCH_NOTE));
@@ -1066,7 +1096,7 @@ mod thread_identity_tests {
     /// 老盘数据没记过模型（`model: null`）→ 保持老行为照常续接，不许发版后让存量客户无辜掉一次上文。
     #[test]
     fn legacy_unknown_stored_model_still_resumes() {
-        let (resume, note) = decide_resume(s("sid-1"), None, s("deepseek-flash"));
+        let (resume, note) = decide_resume(s("sid-1"), None, s("deepseek-flash"), false);
         assert_eq!(resume.as_deref(), Some("sid-1"));
         assert!(note.is_none());
     }
@@ -1074,7 +1104,7 @@ mod thread_identity_tests {
     /// 前面几道闸已经把 resume 摘掉时（换过文件夹 / 陈旧 sid），不再叠加「换模型」的提示。
     #[test]
     fn no_model_note_when_resume_already_dropped() {
-        let (resume, note) = decide_resume(None, s("kimi-k3"), s("deepseek-flash"));
+        let (resume, note) = decide_resume(None, s("kimi-k3"), s("deepseek-flash"), false);
         assert!(resume.is_none());
         assert!(note.is_none(), "一条失败轮只该有一句原因");
     }

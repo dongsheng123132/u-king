@@ -8,7 +8,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke, convertFileSrc, Channel } from "@tauri-apps/api/core";
-import { FileEdit, Terminal as TermIcon, Eye, Globe, Wrench, RotateCcw, AlertTriangle, Copy, Check, X, ChevronDown, ChevronRight, Info, Play, Loader2, FolderOpen, Cpu, File as FileIcon } from "lucide-react";
+import { Bot, FileEdit, Terminal as TermIcon, Eye, Globe, Wrench, RotateCcw, AlertTriangle, Copy, Check, X, ChevronDown, ChevronRight, Info, Play, Loader2, FolderOpen, Cpu, File as FileIcon, Sparkles } from "lucide-react";
 import { DiffView } from "./DiffView";
 import { copyToClipboard } from "../../lib/clipboard";
 import { useDropZone, pathsToText } from "../../lib/fileDrop";
@@ -26,6 +26,7 @@ import { REDLINE_EXTS } from "../../vendor/redline-core";
 import { useI18n } from "../../i18n";
 import { cn } from "../../lib/cn";
 import { useViewport } from "../../lib/useViewport";
+import { getSessionUiState, patchSessionUiState } from "../sessionSaveBus";
 
 /* ---- 输入框工具条上的「模型」和「权限」---------------------------------------
  * 两样都必须说这台机器上**真发生的事**，不能照着别家 UI 摆好看的：
@@ -362,11 +363,20 @@ export function ChatPanel({
   onPreview,
   seedPrompt,
   onSeedSent,
+  onSwitchToLight,
+  onBusyChange,
+  isClosing,
 }: {
   taskId: string;
   cwd: string;
   active: boolean;
   onGoManage?: () => void;
+  /** 没装 Claude Code 时允许小白一键切到内置轻助手，充完值马上就能聊 */
+  onSwitchToLight?: () => void;
+  /** 通知宿主当前面板是否处于流式回复或识图忙碌态，避免被 LRU 淘汰或在回复中被归档截断 */
+  onBusyChange?: (busy: boolean) => void;
+  /** 宿主会话是否已进入归档关闭栅栏（返回 true 时拦下新发送） */
+  isClosing?: () => boolean;
   /** 对话大脑 CLI：claude（agent/claude.rs）或 codex（agent/codex.rs）。命令走 `${agent}_send` 等。 */
   agent?: "claude" | "codex";
   /** 系统提示：claude 走 --append-system-prompt，codex 首轮 prepend。（原给专家 persona 用，专家 2026-10-04 删除后暂无调用方传入。） */
@@ -414,7 +424,10 @@ export function ChatPanel({
   }, [taskId, items]);
   // 单条移除（报错/无用消息可单独关，不必清空整段——治「报错只能靠刷新/清空消除」）
   const removeItem = useCallback((i: number) => setItems((prev) => prev.filter((_, j) => j !== i)), []);
-  const [input, setInput] = useState("");
+  const [input, setInput] = useState(() => getSessionUiState(taskId).panelDraft ?? "");
+  useEffect(() => {
+    patchSessionUiState(taskId, { panelDraft: input });
+  }, [taskId, input]);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   // 模型覆盖（空 = 跟着驱动配置走）。按大脑各记各的：claude 和 codex 认的模型名根本不是一套。
   /** 本会话累计 token 用量。客户原话「10 元很快就用完了」——他缺的不是省钱手段，
@@ -500,6 +513,26 @@ export function ChatPanel({
   }, [addImages]);
   const { ref: dropRef, over: dragOver } = useDropZone<HTMLDivElement>(insertPaths);
   const [busy, setBusy] = useState(false);
+  const [describing, setDescribing] = useState(false);
+  const describingCountRef = useRef(0);
+  /**
+   * 同步占槽。`busy` 是 state：同一帧里两次调用都读到 false，跨过 await 的那次更是铁定陈旧
+   * —— 识图 `await describeImages(...)` 期间 `busy` 一直是 false，第二次发送会照常放行，
+   * 等识图回来再各起一轮 `${agent}_send`，后端槽位拒掉其中一条，`catch` 里把还在流式回复的
+   * 那一轮的 `busy` 抹成 false，LRU 就把它当空闲放去归档了。
+   * 宿主那条路径（`Chat.tsx` 的 `submitTurn`）早就有 `inFlightRef`，这里当初漏了。
+   */
+  const inFlightRef = useRef(false);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
+  const isClosingRef = useRef(isClosing);
+  isClosingRef.current = isClosing;
+  useEffect(() => {
+    onBusyChangeRef.current?.(busy || describing);
+  }, [busy, describing]);
+  useEffect(() => () => {
+    onBusyChangeRef.current?.(false);
+  }, []);
   const [ready, setReady] = useState<ReadyState>(null);
   /** `ready` 的现值，给挂在 Channel 上的回调读（见 applyEvent 里那条注释）。 */
   const readyRef = useRef<ReadyState>(null);
@@ -661,6 +694,7 @@ export function ChatPanel({
       });
       if (kind === "done") {
         streamingIdx.current = null;
+        inFlightRef.current = false; // 这一轮真结束了才放槽（不放的话下一句永远发不出去）
         setBusy(false);
         setNotice(null); // 这一轮结束，瞬时状态清掉
         // 左侧小圆点的真相源：这一轮到底成没成。以前只在对话里贴一句「⚠️ 对话失败」，
@@ -721,7 +755,9 @@ export function ChatPanel({
    * 抽出来而不是复制一份：复制的那份迟早跟这份漂开，而漂开的那次正好是出事那次。
    */
   const runTurn = useCallback(async (text: string) => {
-    if (!text || busy) return;
+    if (!text || inFlightRef.current || describingCountRef.current > 0 || isClosingRef.current?.()) return;
+    inFlightRef.current = true;
+    onBusyChangeRef.current?.(true);
     setItems((prev) => [...prev, { kind: "text", role: "user", text }]);
     setBusy(true);
     onStatus?.("running");
@@ -742,19 +778,26 @@ export function ChatPanel({
       await invoke(`${agent}_send`, { taskId, prompt: text, cwd, model: sendModel || null, system: system ?? null, onEvent: ch });
     } catch (e) {
       applyEvent({ kind: "text_done", text: t("\n[启动 {agent} 失败: {err}]", { agent, err: String(e) }) });
+      inFlightRef.current = false;
       setBusy(false);
       onStatus?.("error"); // 连起都没起来，同样是「跑挂了」
     }
-  }, [busy, taskId, cwd, applyEvent, scrollToEnd, agent, system, model, modelPicker, t, onStatus]);
+  }, [taskId, cwd, applyEvent, scrollToEnd, agent, system, model, modelPicker, t, onStatus]);
 
   const send = useCallback(async () => {
+    if (isClosingRef.current?.()) return;
     const text = input.trim();
-    if (!text || busy) return;
+    // 识图那段是 await，`busy` 在这期间仍是 false —— 必须用同步计数挡，否则第二次发送
+    // 会和识图回来后的 `runTurn` 各起一轮，后端拒掉一条并抹掉还在流式那一轮的 busy。
+    if (!text || inFlightRef.current || describingCountRef.current > 0) return;
     const images = takeImages();
     setInput("");
     let prepared = text;
-    try {
-      if (images.length) {
+    if (images.length) {
+      describingCountRef.current += 1;
+      setDescribing(true);
+      onBusyChangeRef.current?.(true);
+      try {
         const described = await describeImages(images.map((i) => i.path), text);
         // 🔴 **原生多模态优先**（2026-11-02，老板口径：360 软件管家装的必须是全功能原版）。
         // 以前只把图片转成一段文字再喂模型 —— 那是把它自带的多模态降级成了"我们替它看图"。
@@ -764,21 +807,25 @@ export function ChatPanel({
         // 两样都给，谁有用谁生效。
         const paths = images.map((i) => `- ${i.path}`).join("\n");
         prepared += `\n\n【附件图片的真实路径】\n${paths}\n（如果你是能读图的模型：请直接用 Read 工具打开这些文件看原图，比我下面转述的文字准。）\n\n${described}`;
+      } catch (e) {
+        const say = (msg: string) => setItems((prev) => [...prev, { kind: "text", role: "assistant", text: msg }]);
+        if (e instanceof ImageDescribeError && e.code === "image_missing") {
+          // 这张图已经没了：把它从附件和文字里摘掉再放回其余内容，不然用户只会对着同一张坏图一遍遍失败。
+          restoreImages(text, images, e.image);
+          say(t("⚠️ 图片「{name}」已经不在原来的位置了（被移走或删除），已从附件里去掉。重新拖入这张图再发送就行。", { name: fileLabel(e.image) }));
+        } else {
+          restoreImages(text, images);
+          say(t("⚠️ 图片识别失败：{e}。图片没有交给当前对话模型。", { e: visionErrorText(e) }));
+        }
+        return;
+      } finally {
+        describingCountRef.current = Math.max(0, describingCountRef.current - 1);
+        if (describingCountRef.current === 0) setDescribing(false);
       }
-    } catch (e) {
-      const say = (msg: string) => setItems((prev) => [...prev, { kind: "text", role: "assistant", text: msg }]);
-      if (e instanceof ImageDescribeError && e.code === "image_missing") {
-        // 这张图已经没了：把它从附件和文字里摘掉再放回其余内容，不然用户只会对着同一张坏图一遍遍失败。
-        restoreImages(text, images, e.image);
-        say(t("⚠️ 图片「{name}」已经不在原来的位置了（被移走或删除），已从附件里去掉。重新拖入这张图再发送就行。", { name: fileLabel(e.image) }));
-      } else {
-        restoreImages(text, images);
-        say(t("⚠️ 图片识别失败：{e}。图片没有交给当前对话模型。", { e: visionErrorText(e) }));
-      }
-      return;
     }
+    if (isClosingRef.current?.()) return;
     await runTurn(prepared);
-  }, [input, busy, runTurn, takeImages, restoreImages, t]);
+  }, [input, runTurn, takeImages, restoreImages, t]);
 
   /**
    * 护照交接的第一轮：宿主投进来一段状态，这里发一次就够。
@@ -797,6 +844,7 @@ export function ChatPanel({
 
   const interrupt = useCallback(() => {
     invoke(`${agent}_interrupt`, { taskId }).catch(() => {});
+    inFlightRef.current = false; // 人自己按的停必须立刻放槽，否则下一句发不出去
     setBusy(false);
     onStatus?.("idle"); // 人自己按的停，不是出错 —— 别拿红点吓他
   }, [taskId, agent, onStatus]);
@@ -846,17 +894,27 @@ export function ChatPanel({
         </div>
       )}
       {notReady && (
-        <div className="shrink-0 flex items-center gap-2.5 px-4 py-2 border-b border-amber-500/20 bg-amber-500/[0.08] text-[12.5px]">
-          <AlertTriangle size={14} className="text-amber-400 shrink-0" />
-          <span className="flex-1 text-ink-1">{notReadyMsg}</span>
-          {onGoManage && (
-            <button
-              onClick={onGoManage}
-              className="px-2.5 h-7 rounded-md bg-accent text-white text-[12px] font-medium hover:bg-accent-600 shrink-0"
-            >
-              {t("去装机")}
-            </button>
-          )}
+        <div className="shrink-0 mx-4 mt-3 flex flex-wrap items-center gap-2.5 rounded-xl border border-warning-500/35 bg-warning-500/[0.08] px-3.5 py-2.5 text-[12.5px]">
+          <AlertTriangle size={15} className="text-warning-700 dark:text-warning-400 shrink-0" />
+          <span className="flex-1 min-w-[200px] text-ink-1">{notReadyMsg}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            {onSwitchToLight && (
+              <button
+                onClick={onSwitchToLight}
+                className="px-3 h-7 rounded-lg border border-white/[0.12] bg-bg-2 text-ink-1 text-[12px] font-medium hover:border-accent/40 hover:text-ink-0 transition-colors"
+              >
+                {t("先用内置轻助手直接聊")}
+              </button>
+            )}
+            {onGoManage && (
+              <button
+                onClick={onGoManage}
+                className="px-3 h-7 rounded-lg bg-accent text-white text-[12px] font-medium hover:bg-accent-600 shadow-sm transition-colors"
+              >
+                {t("一键安装 Claude Code")}
+              </button>
+            )}
+          </div>
         </div>
       )}
       {/* 消息流 —— Codex 式：居中单列文档流（不左右气泡）。select-text 覆盖全局 user-select:none，
@@ -888,13 +946,28 @@ export function ChatPanel({
                那条路径是**上下文**不是**欢迎语**，它在 `+` 菜单的「在哪干活」和输入框
                下面那条轻行里都有，摆在这块最大的空白正中间等于让人先读一遍机器细节。
                这块地方该回答的是「这是什么、我能拿它干嘛」。 */
-            <div className={cn("flex flex-col items-center justify-center text-center", short ? "py-1" : "py-2")}>
+            <div className={cn("flex flex-col items-center justify-center text-center", short ? "py-1" : "py-3")}>
+              <div className="inline-flex items-center justify-center w-11 h-11 rounded-2xl bg-accent/[0.12] border border-accent/20 text-accent shadow-sm mb-3">
+                <Sparkles size={20} />
+              </div>
               <div className="min-w-0 max-w-full px-4">
-                <div className={cn("font-bold text-ink-0 tracking-tight", short ? "text-[22px]" : "text-[30px]")}>
+                <div className={cn("font-bold text-ink-0 tracking-tight", short ? "text-[21px]" : "text-[28px]")}>
                   {t("U-King")}
                 </div>
-                <div className={cn("font-bold text-ink-1 tracking-tight mt-0.5", short ? "text-[16px]" : "text-[22px]")}>
+                <div className={cn("font-medium text-ink-2 mt-1", short ? "text-[13.5px]" : "text-[15.5px]")}>
                   {t("更多 AI，你来指挥")}
+                </div>
+                <div className="mt-2.5 inline-flex items-center gap-2 flex-wrap justify-center">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-bg-2 border border-white/[0.08] text-[11px] text-ink-3 shadow-sm">
+                    <Bot size={11} className="text-accent" />
+                    <span>{agentName}</span>
+                  </span>
+                  {cwd && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-bg-2 border border-white/[0.08] text-[11px] text-ink-3 max-w-[260px] shadow-sm" title={cwd}>
+                      <FolderOpen size={11} className="shrink-0 text-ink-4" />
+                      <span className="truncate">{cwd.split(/[\\/]/).filter(Boolean).pop() || cwd}</span>
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
@@ -983,7 +1056,7 @@ export function ChatPanel({
             onSend={() => void send()}
             onStop={interrupt}
             busy={busy}
-            disabled={busy}
+            disabled={busy || describing}
             textareaRef={inputRef}
             menu={composer.menu}
             onKeyDown={composer.onKeyDown}
@@ -1237,11 +1310,11 @@ function CommandStrip({ cmd, onRunInTerminal }: { cmd: CmdInfo; onRunInTerminal?
 }
 
 /* ---- 悬停操作条：复制这段 + 移除这条（健壮复制走 clipboard 兜底，避免 WebView2 静默失败） ---- */
-function MsgActions({ text, onDismiss }: { text: string; onDismiss?: () => void }) {
+function MsgActions({ text, onDismiss, inline = false }: { text: string; onDismiss?: () => void; inline?: boolean }) {
   const { t } = useI18n();
   const [done, setDone] = useState(false);
   return (
-    <div className="absolute top-0 right-0 opacity-0 group-hover:opacity-100 flex items-center gap-0.5 transition-opacity">
+    <div className={inline ? "flex items-center gap-0.5" : "absolute top-0 right-0 opacity-0 group-hover:opacity-100 flex items-center gap-0.5 transition-opacity"}>
       <button
         onClick={() =>
           void copyToClipboard(text).then((ok) => {
@@ -1269,30 +1342,31 @@ function MsgActions({ text, onDismiss }: { text: string; onDismiss?: () => void 
   );
 }
 
-/* ---- 单条消息渲染（Codex 式文档流，不左右气泡）---- */
+/* ---- 单条消息渲染（成熟桌面对话流：用户右柔和气泡 + AI 左精致标识文档流）---- */
 function Bubble({ item, onDismiss, onPreview, onRunInTerminal }: { item: Item; onDismiss?: () => void; onPreview?: (path: string) => void; onRunInTerminal?: (cmd: string) => void }) {
-  const { t } = useI18n();
   if (item.kind === "text") {
     const user = item.role === "user";
-    // 用户：左侧细竖条 + 略强背景的块；助手：纯文档正文（无气泡）。都带悬停复制/移除。
     if (user) {
       return (
-        <div className="group relative border-l-2 border-accent/60 pl-3 pr-12 py-0.5">
-          <div className="text-[10px] text-ink-5 mb-0.5 uppercase tracking-wide">{t("你")}</div>
-          <div className="text-[13.5px] leading-relaxed text-ink-0 whitespace-pre-wrap">{item.text}</div>
-          <MsgActions text={item.text} onDismiss={onDismiss} />
+        <div className="group flex justify-end">
+          <div className="relative max-w-[82%] rounded-2xl rounded-tr-md bg-accent/[0.10] border border-accent/20 px-4 py-2.5 text-[13.5px] leading-relaxed text-ink-0 whitespace-pre-wrap break-words">
+            {item.text}
+            <div className="absolute -left-14 top-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
+              <MsgActions text={item.text} onDismiss={onDismiss} inline />
+            </div>
+          </div>
         </div>
       );
     }
-    // AI 回复走 markdown 渲染（测试报告 #009「Markdown 渲染异常」）。
-    // 模型吐的本来就是 markdown，直出 whitespace-pre-wrap = 满屏 `##` 和 `**`，
-    // 客户读到的是一堆星号，看着像功能没做完。用的是 AutomationPanel 已经在用的那份
-    // MiniMd（一份实现多处用，不为这个再引 react-markdown —— 体积红线）。
-    // **只渲染 AI 的**：用户自己敲的字要一字不差地回显，替他解析星号是擅自改他的话。
     return (
-      <div className="group relative pr-12 text-[13.5px] leading-relaxed text-ink-1">
-        {/* resultTable：2026-09-06 Astra UI 规格 A4，只在聊天区域把表格排成结果表样式 */}
-        <MiniMd text={item.text} onRunInTerminal={onRunInTerminal} resultTable />
+      <div className="group relative flex items-start gap-3 pr-12 text-[13.5px] leading-[1.7] text-ink-1">
+        <span className="shrink-0 mt-0.5 grid place-items-center w-6 h-6 rounded-lg bg-accent/[0.12] text-accent">
+          <Sparkles size={13} />
+        </span>
+        <div className="min-w-0 flex-1">
+          {/* resultTable：2026-09-06 Astra UI 规格 A4，只在聊天区域把表格排成结果表样式 */}
+          <MiniMd text={item.text} onRunInTerminal={onRunInTerminal} resultTable />
+        </div>
         <MsgActions text={item.text} onDismiss={onDismiss} />
       </div>
     );

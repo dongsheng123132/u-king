@@ -479,7 +479,7 @@ pub(crate) fn resolve_on_path(prog: &str, path: &str) -> Option<String> {
     for dir in path.split(sep).filter(|dir| !dir.is_empty()) {
         for ext in exts {
             let candidate = Path::new(dir).join(format!("{prog}{ext}"));
-            if candidate.is_file() {
+            if crate::installer::is_executable_file(&candidate) {
                 return Some(candidate.display().to_string());
             }
         }
@@ -541,7 +541,7 @@ pub fn terminal_path_candidates(prog: &str) -> Vec<String> {
 /// Windows 返回 `None`（PowerShell profile 不在这条链路上，调用方退回原逻辑）。
 #[cfg(not(windows))]
 pub fn terminal_shell_env() -> Option<Vec<(String, String)>> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     type Cache = Option<(Instant, Option<Vec<(String, String)>>)>;
     static CACHE: Mutex<Cache> = Mutex::new(None);
     const TTL: Duration = Duration::from_secs(30);
@@ -557,39 +557,14 @@ pub fn terminal_shell_env() -> Option<Vec<(String, String)>> {
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     let script = format!("printf '\\n{MARK}\\n'; /usr/bin/env");
-    let child = Command::new(&shell)
-        .args(["-l", "-i", "-c", &script])
+    let mut command = Command::new(&shell);
+    command.args(["-l", "-i", "-c", &script])
         .env("PATH", build_path())
         .env("TERM", "dumb")
-        .current_dir(home_dir())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let result = child.ok().and_then(|mut child| {
-        let mut stdout = child.stdout.take()?;
-        let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        });
-        let start = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if start.elapsed() < TIMEOUT => {
-                    std::thread::sleep(Duration::from_millis(30))
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-        }
-        let out = String::from_utf8_lossy(&reader.join().ok()?).to_string();
-        parse_env_dump(&out, MARK)
-    });
+        .current_dir(home_dir());
+    let result = crate::installer::command_output_before(command, Instant::now() + TIMEOUT)
+        .filter(|out| out.status.success())
+        .and_then(|out| parse_env_dump(&String::from_utf8_lossy(&out.stdout), MARK));
     if let Ok(mut g) = CACHE.lock() {
         *g = Some((Instant::now(), result.clone()));
     }
@@ -745,7 +720,7 @@ fn sh_single_quote(path: &str) -> String {
 pub fn validate_cmd(cmd: &str) -> bool {
     const ALLOWED_PROGRAMS: &[&str] = &["mimo", "codebuddy", "qodercn", "kimi", "claude", "codex", "openclaw", "hermes", "dsh", "qwen", "crush", "gemini", "grok", "cline", "harness-doctor", "pi", "node", "npm", "git", "ollama"];
     const MAX_LEN: usize = 512;
-    if cmd.len() > MAX_LEN {
+    if cmd.len() > MAX_LEN || cmd.chars().any(char::is_control) {
         return false;
     }
     let mut tokens = cmd.split_whitespace();
@@ -761,6 +736,15 @@ pub fn validate_cmd(cmd: &str) -> bool {
                 !c.is_ascii() || c.is_ascii_alphanumeric() || "-_=./:".contains(c)
             })
     })
+}
+
+fn validated_initial_command(command: Option<String>) -> Result<Option<String>, String> {
+    match command {
+        None => Ok(None),
+        Some(cmd) if cmd.bytes().all(|b| b == b' ') => Ok(None),
+        Some(cmd) if validate_cmd(&cmd) => Ok(Some(cmd.trim().to_string())),
+        Some(_) => Err("不允许的终端初始命令".into()),
+    }
 }
 
 // Choose the domestic account service only for CodeBuddy launches with no explicit edition.
@@ -1077,13 +1061,7 @@ pub async fn headless_session_test() -> Result<String, String> {
 /// 后续 `runtime.tool.launch` 动作实现，不要漏掉。
 #[tauri::command]
 pub fn term_open_external(cmd: Option<String>, cwd: Option<String>) -> Result<(), String> {
-    let cmd = cmd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
-    if let Some(c) = &cmd {
-        if !validate_cmd(c) {
-            crate::ulog::write("launch", &format!("term_open_external 拒绝：命令未过白名单 {c}"));
-            return Err(format!("不允许的命令：{c}"));
-        }
-    }
+    let cmd = validated_initial_command(cmd)?;
 
     #[cfg(windows)]
     {
@@ -1161,17 +1139,19 @@ pub fn term_open_external(cmd: Option<String>, cwd: Option<String>) -> Result<()
     {
         use std::io::Write as _;
         use std::os::unix::fs::PermissionsExt;
-        let path = build_path();
         let home = openclaw_home();
         let _ = std::fs::create_dir_all(&home);
+        let path = sh_single_quote(&build_path());
+        let home = sh_single_quote(&home);
         // 单引号包裹 + `'` → `'\''`：目录名里的 `$` / 反引号 / `"` 不会被 zsh 当展开处理。
         let workdir = sh_single_quote(&resolve_cwd(cwd)?);
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
 
+        let shell = sh_single_quote(&shell);
         // run 行：有命令就先跑命令，跑完 exec 交互 shell 保活；纯开终端直接交互 shell。
         let run_line = match &cmd {
-            Some(c) => format!("{c}\nexec \"{shell}\" -il\n"),
-            None => format!("exec \"{shell}\" -il\n"),
+            Some(c) => format!("{c}\nexec {shell} -il\n"),
+            None => format!("exec {shell} -il\n"),
         };
 
         let tool_env = tool_launch_env(cmd.as_deref())?.into_iter()
@@ -1180,9 +1160,9 @@ pub fn term_open_external(cmd: Option<String>, cwd: Option<String>) -> Result<()
         let script = format!(
             "#!/bin/zsh\n\
              {tool_env}\
-             export PATH=\"{path}\"\n\
-             export OPENCLAW_HOME=\"{home}\"\n\
-             export OPENCLAW_STATE_DIR=\"{home}\"\n\
+             export PATH={path}\n\
+             export OPENCLAW_HOME={home}\n\
+             export OPENCLAW_STATE_DIR={home}\n\
              export OPENCLAW_DISABLE_BONJOUR=1\n\
              export PIP_INDEX_URL=\"https://mirrors.aliyun.com/pypi/simple/\"\n\
              export PIP_DISABLE_PIP_VERSION_CHECK=1\n\
@@ -1239,14 +1219,7 @@ pub async fn term_open_pty(
     // 付出 PS7 下载/PTY 分配的代价，也不能静默丢掉命令后仍然开一个空终端——那样调用方
     // 以为命令生效了，实际什么都没跑，是另一种静默失败（手敲进已打开终端的后续输入走
     // `term_write`，不在这里，也不受这条校验约束）。
-    let initial_cmd = match initial_cmd.map(|cmd| cmd.trim().to_string()) {
-        Some(cmd) if cmd.is_empty() => None,
-        Some(cmd) if !validate_cmd(&cmd) => {
-            crate::ulog::write("term", &format!("term_open_pty 拒绝：初始命令未过白名单 {cmd}"));
-            return Err(format!("不允许的命令：{cmd}"));
-        }
-        other => other,
-    };
+    let initial_cmd = validated_initial_command(initial_cmd)?;
 
     let resolved_cwd = resolve_cwd(cwd)?;
 
@@ -1818,7 +1791,7 @@ pub fn prepare_openclaw_home() -> Result<(), String> {
         .unwrap()
         .insert("token".into(), serde_json::json!(OPENCLAW_TOKEN));
     let text = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化配置失败: {e}"))?;
-    std::fs::write(&path, text).map_err(|e| format!("写 openclaw.json 失败: {e}"))
+    crate::installer::write_openclaw_config(&path, text.as_bytes())
 }
 
 /// 读我们自己 openclaw home 里 gateway 的**真实** token（读不到回退 uclaw）。
@@ -1936,6 +1909,15 @@ mod tests {
     }
 
     /// 非 ASCII 放行：中文提示词能通过，但 ASCII 层面的 shell 元字符依旧全部被挡。
+    #[test]
+    fn initial_command_rejects_controls_before_trimming() {
+        for cmd in ["pi\nclaude", "pi\r", "\npi", "pi\t--help", "pi\0", "\r\n", "pi \u{85}"] {
+            assert!(!validate_cmd(cmd), "{cmd:?}");
+            assert!(super::validated_initial_command(Some(cmd.into())).is_err());
+        }
+        assert_eq!(super::validated_initial_command(Some("  pi --help ".into())).unwrap().as_deref(), Some("pi --help"));
+    }
+
     #[test]
     fn allows_non_ascii_but_still_blocks_ascii_metacharacters() {
         let cases: &[(&str, bool)] = &[

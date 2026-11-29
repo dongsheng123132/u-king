@@ -15,7 +15,7 @@
 //! list_dir/read_file（读，自动）· write_file（写，按模式审批）·
 //! run_command（跑命令，按模式审批 + 硬黑名单；可用它跑 `claude -p`/`codex exec` 委派复杂编程给专业 agent）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -62,21 +62,83 @@ const MAX_CMD_OUTPUT: usize = 20_000;
 const CMD_OUTPUT_HARD_CAP: usize = 200_000; // 缓冲上限（>MAX_CMD_OUTPUT，好留尾部给 head_tail 首尾截断）
 const CMD_TIMEOUT_SECS: u64 = 60;
 
-fn cancelled() -> &'static Mutex<std::collections::HashSet<String>> {
-    static C: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+const MAX_PRE_CANCELLED_TURNS: usize = 64;
+
+#[derive(Default)]
+struct ActiveRun {
+    id: u64,
+    turn_id: Option<String>,
+    cancelled: bool,
+    curl: Option<Child>,
+    shell_pid: Option<u32>,
 }
+
+#[derive(Default)]
+struct RunRegistry {
+    active: HashMap<String, ActiveRun>,
+    /// Interrupts that arrived for a specific (task_id, turn_id) before chat_send registered.
+    pre_cancelled: VecDeque<(String, String)>,
+}
+
+fn runs() -> &'static Mutex<RunRegistry> {
+    static RUNS: OnceLock<Mutex<RunRegistry>> = OnceLock::new();
+    RUNS.get_or_init(|| Mutex::new(RunRegistry::default()))
+}
+
+enum BeginRun {
+    Started(ChatRun),
+    PreCancelled,
+}
+
+struct ChatRun {
+    task_id: String,
+    id: u64,
+}
+
+impl ChatRun {
+    fn begin(task_id: &str, turn_id: Option<String>) -> Result<BeginRun, String> {
+        let mut reg = runs().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref tid) = turn_id {
+            if let Some(pos) = reg.pre_cancelled.iter().position(|(t, k)| t == task_id && k == tid) {
+                reg.pre_cancelled.remove(pos);
+                return Ok(BeginRun::PreCancelled);
+            }
+        }
+        if reg.active.contains_key(task_id) {
+            return Err("这个任务的上一轮还在收尾，请稍后重试。".into());
+        }
+        let id = next_id();
+        reg.active.insert(task_id.to_string(), ActiveRun { id, turn_id, ..Default::default() });
+        Ok(BeginRun::Started(Self { task_id: task_id.to_string(), id }))
+    }
+
+    fn update<T>(&self, f: impl FnOnce(&mut ActiveRun) -> T) -> Option<T> {
+        let mut reg = runs().lock().unwrap_or_else(|e| e.into_inner());
+        reg.active.get_mut(&self.task_id).filter(|run| run.id == self.id).map(f)
+    }
+}
+
+impl Drop for ChatRun {
+    fn drop(&mut self) {
+        let mut reg = runs().lock().unwrap_or_else(|e| e.into_inner());
+        if reg.active.get(&self.task_id).is_some_and(|run| run.id == self.id) {
+            reg.active.remove(&self.task_id);
+        }
+    }
+}
+
 fn is_cancelled(task_id: &str) -> bool {
-    cancelled().lock().map(|ids| ids.contains(task_id)).unwrap_or(true)
+    runs().lock().unwrap_or_else(|e| e.into_inner())
+        .active.get(task_id).is_some_and(|run| run.cancelled)
 }
-fn running() -> &'static Mutex<HashMap<String, Child>> {
-    static R: OnceLock<Mutex<HashMap<String, Child>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
-}
-fn approvals() -> &'static Mutex<HashMap<String, Sender<bool>>> {
-    static A: OnceLock<Mutex<HashMap<String, Sender<bool>>>> = OnceLock::new();
+
+type PendingApproval = (String, Sender<bool>);
+
+fn approvals() -> &'static Mutex<HashMap<String, PendingApproval>> {
+    static A: OnceLock<Mutex<HashMap<String, PendingApproval>>> = OnceLock::new();
     A.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
 fn next_id() -> u64 {
     static N: AtomicU64 = AtomicU64::new(1);
     N.fetch_add(1, Ordering::Relaxed)
@@ -221,39 +283,6 @@ fn is_dangerous(cmd: &str) -> bool {
     BAD.iter().any(|b| c.contains(b))
 }
 
-/// 原子写：同目录 temp 文件写好 + rename 覆盖 —— 写一半崩也不会损坏客户已有文件（对齐宪法「写入原子」）。
-/// Windows 上刚落盘的文件常被杀软/编辑器/索引器瞬时锁（os error 32/33），rename 退避重试。
-fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".uking-write-{}.tmp", next_id()));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(content)?;
-        let _ = f.sync_all();
-    }
-    let mut last: Option<std::io::Error> = None;
-    for (i, wait) in [25u64, 50, 100, 200, 400].into_iter().enumerate() {
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last = Some(e);
-                if i < 4 {
-                    std::thread::sleep(Duration::from_millis(wait));
-                }
-            }
-        }
-    }
-    let _ = std::fs::remove_file(&tmp);
-    Err(last.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename 失败")))
-}
-
-/// 正在跑命令的子进程 PID（按 task_id）——给 kill 整棵进程树用。
-fn shell_pids() -> &'static Mutex<HashMap<String, u32>> {
-    static S: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// 杀整棵进程树（不漏子/孙进程）。Windows 用 `taskkill /F /T /PID`——`cmd /C claude -p` 会派生
 /// node 等孙进程，裸 `child.kill()` 只杀 cmd 会留孤儿；`/T` 连整棵树一起收。Unix 杀进程组兜底杀单进程。
 /// 这个 pid 现在还在不在。给 `chat_inspect` 判「那份在跑记录是活的还是尸体」用。
@@ -282,7 +311,7 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
     }
     #[cfg(not(windows))]
     {
-        std::process::Command::new("kill")
+        std::process::Command::new("/bin/kill").stdout(Stdio::null()).stderr(Stdio::null())
             .args(["-0", &pid.to_string()])
             .status()
             .map(|s| s.success())
@@ -294,19 +323,19 @@ pub(crate) fn kill_tree_by_pid(pid: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new(crate::installer::system_tool("taskkill"))
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .creation_flags(0x0800_0000)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let mut command = std::process::Command::new(crate::installer::system_tool("taskkill"));
+        command.args(["/F", "/T", "/PID", &pid.to_string()]).creation_flags(0x0800_0000);
+        let _ = crate::installer::output_with_timeout(command, 3);
     }
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &format!("-{pid}")])
-            .status();
-        let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+        unsafe extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
+        if let Ok(pid) = i32::try_from(pid) {
+            const SIGKILL: i32 = 9;
+            if pid > 0 && unsafe { kill(-pid, SIGKILL) } != 0 {
+                unsafe { kill(pid, SIGKILL) };
+            }
+        }
     }
 }
 
@@ -422,9 +451,9 @@ fn tools_spec(has_workspace: bool, allow_actions: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "uking_action",
-                "description": "操作/查询 U-King 自己（这台机器上装的管家）：体检、硬件、Ollama 本地大模型、Token 压缩机、用量花费、优化报告、驱动、定时任务、网站体检、远程协助、AI 作图/视频历史，以及改配置、装工具、备份、清理等管理操作。不知道有哪些可用动作时，把 action_id 传空字符串（\"\"）会返回全部动作清单和用途。写操作（改配置/删除/安装/卸载/备份/清理）会自动弹确认框，用户点了同意才执行，被拒绝就停下。",
+                "description": "操作/查询 U-King 自己（这台机器上装的管家）：体检、硬件、Ollama 本地大模型、Token 压缩机、用量花费、优化报告、驱动、定时任务、网站体检、远程协助、AI 作图/视频历史，以及改配置、装工具、清理等管理操作。不知道有哪些可用动作时，把 action_id 传空字符串（\"\"）会返回全部动作清单和用途。写操作（改配置/删除/安装/卸载/清理）会自动弹确认框，用户点了同意才执行，被拒绝就停下。",
                 "parameters": { "type": "object", "properties": {
-                    "action_id": { "type": "string", "description": "影核动作 id，一律 runtime.* 前缀，形如 runtime.stack.inspect / runtime.usage_local.inspect / runtime.provider.save / runtime.backup.create。不传或传空则列出全部可用动作" },
+                    "action_id": { "type": "string", "description": "影核动作 id，一律 runtime.* 前缀，形如 runtime.stack.inspect / runtime.usage_local.inspect / runtime.provider.save / runtime.aitool.install。不传或传空则列出全部可用动作" },
                     "input": { "type": "object", "description": "该动作的入参对象（可选）。绝大多数查询动作不需要；写动作按需传。写动作不需要自己带 confirm，确认由用户点击完成" }
                 }, "required": [] }
             }
@@ -465,13 +494,23 @@ pub async fn chat_send(
     base_url: Option<String>,
     workspace: Option<String>,
     approval_mode: Option<String>,
+    turn_id: Option<String>,
     on_event: Channel<Value>,
 ) -> Result<(), String> {
+    // Register the turn synchronously before spawn_blocking so an immediate chat_interrupt
+    // can never slip ahead of registration and be dropped.
+    let run = match ChatRun::begin(&task_id, turn_id)? {
+        BeginRun::Started(run) => run,
+        BeginRun::PreCancelled => {
+            let _ = on_event.send(json!({"kind": "done", "status": "cancelled"}));
+            return Ok(());
+        }
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let emit = |v: Value| {
             let _ = on_event.send(v);
         };
-        run_chat(task_id, messages, model, api_key, base_url, workspace, approval_mode, true, false, &emit)
+        run_chat_with_run(run, task_id, messages, model, api_key, base_url, workspace, approval_mode, true, false, &emit)
     })
     .await
     .map_err(|e| format!("对话调度失败: {e}"))?
@@ -490,7 +529,29 @@ fn run_chat(
     headless: bool,
     emit: &dyn Fn(Value),
 ) -> Result<(), String> {
-    if let Ok(mut ids) = cancelled().lock() { ids.remove(&task_id); }
+    let run = match ChatRun::begin(&task_id, None)? {
+        BeginRun::Started(run) => run,
+        BeginRun::PreCancelled => {
+            let _ = emit(json!({"kind": "done", "status": "cancelled"}));
+            return Ok(());
+        }
+    };
+    run_chat_with_run(run, task_id, messages, model, api_key, base_url, workspace, approval_mode, allow_actions, headless, emit)
+}
+
+fn run_chat_with_run(
+    run: ChatRun,
+    task_id: String,
+    messages: Value,
+    model: String,
+    api_key: String,
+    base_url: Option<String>,
+    workspace: Option<String>,
+    approval_mode: Option<String>,
+    allow_actions: bool,
+    headless: bool,
+    emit: &dyn Fn(Value),
+) -> Result<(), String> {
     let endpoint = chat_endpoint(base_url.as_deref());
     let mut msgs: Vec<Value> = messages.as_array().cloned().unwrap_or_default();
     // ★ **北桥：把任务本象编译进系统消息**（2Origin「状态 → Context」总线在轻助手这一侧的落点）。
@@ -552,7 +613,9 @@ fn run_chat(
     for _step in 0..MAX_STEPS {
         if is_cancelled(&task_id) { break; }
         tlog.enter("等模型回话");
-        let (tool_calls, api_err) = match stream_once(&Value::Array(msgs.clone()), &tools, &model, &api_key, &endpoint, &task_id, emit) {
+        let result = stream_once(&Value::Array(msgs.clone()), &tools, &model, &api_key, &endpoint, &run, emit);
+        if is_cancelled(&task_id) { break; }
+        let (tool_calls, api_err) = match result {
             Ok(x) => x,
             Err(e) => { tlog.finish("error", None); let _ = emit(json!({ "kind": "done", "status": "error", "message": e })); return Ok(()); }
         };
@@ -570,12 +633,17 @@ fn run_chat(
             msgs.push(json!({ "role": "tool", "tool_call_id": t.id, "content": result }));
         }
     }
-    tlog.finish("ok", None);
-    let _ = emit(json!({ "kind": "done", "status": "ok", "note": "达到工具步数上限" }));
+    if is_cancelled(&task_id) {
+        tlog.finish("interrupted", None);
+        emit(json!({ "kind": "done", "status": "interrupted" }));
+    } else {
+        tlog.finish("ok", None);
+        emit(json!({ "kind": "done", "status": "ok", "note": "达到工具步数上限" }));
+    }
     Ok(())
 }
 
-fn stream_once(msgs: &Value, tools: &Value, model: &str, api_key: &str, endpoint: &str, task_id: &str, emit: &dyn Fn(Value)) -> Result<(Vec<ToolCallAcc>, Option<String>), String> {
+fn stream_once(msgs: &Value, tools: &Value, model: &str, api_key: &str, endpoint: &str, run: &ChatRun, emit: &dyn Fn(Value)) -> Result<(Vec<ToolCallAcc>, Option<String>), String> {
     let body = json!({ "model": model, "messages": msgs, "tools": tools, "stream": true });
     let body_str = serde_json::to_vec(&body).map_err(|e| format!("请求体序列化失败: {e}"))?;
     let body_file = write_request_body(&body_str)?;
@@ -593,9 +661,14 @@ fn stream_once(msgs: &Value, tools: &Value, model: &str, api_key: &str, endpoint
     }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    if let Ok(mut m) = running().lock() {
-        if is_cancelled(task_id) { let _ = child.kill(); }
-        m.insert(task_id.to_string(), child);
+    let mut child = Some(child);
+    run.update(|state| {
+        if !state.cancelled { state.curl = child.take(); }
+    });
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        std::thread::spawn(move || { let _ = child.wait(); });
+        return Ok((Vec::new(), None));
     }
     let err_buf = Arc::new(Mutex::new(String::new()));
     let err_store = err_buf.clone();
@@ -628,7 +701,7 @@ fn stream_once(msgs: &Value, tools: &Value, model: &str, api_key: &str, endpoint
         }
     }
     if let Some(h) = err_h { let _ = h.join(); }
-    if let Some(mut ch) = running().lock().ok().and_then(|mut m| m.remove(task_id)) { let _ = ch.wait(); }
+    if let Some(mut ch) = run.update(|state| state.curl.take()).flatten() { let _ = ch.wait(); }
     if api_err.is_none() {
         let error = err_buf.lock().map(|g| g.trim().to_string()).unwrap_or_default();
         if tools_acc.is_empty() && !error.is_empty() {
@@ -638,19 +711,166 @@ fn stream_once(msgs: &Value, tools: &Value, model: &str, api_key: &str, endpoint
     Ok((tools_acc.into_iter().filter(|t| !t.name.is_empty()).collect(), api_err))
 }
 
-fn resolve_in_workspace(workspace: &str, rel: &str) -> Result<PathBuf, String> {
-    let rel = rel.trim().trim_start_matches(['/', '\\']);
-    let root = Path::new(workspace).canonicalize().map_err(|_| "工作文件夹无效".to_string())?;
-    let mut p = root.clone();
-    for comp in Path::new(rel).components() {
-        match comp {
-            std::path::Component::Normal(seg) => p.push(seg),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => return Err("路径越界（不允许 .. 或绝对路径）".into()),
-        }
+// Keep the selected root open while a tool runs, including while it waits for approval.
+use crate::fs::confined as workspace_fs;
+
+struct Workspace(workspace_fs::Directory);
+
+impl Workspace {
+    fn open(path: &str) -> Result<Self, String> {
+        workspace_fs::Directory::root(Path::new(path)).map(Self)
+            .map_err(|e| format!("工作文件夹无效：{e}"))
     }
-    if !p.starts_with(&root) { return Err("路径越界".into()); }
-    Ok(p)
+
+    fn components(rel: &str) -> Result<Vec<&std::ffi::OsStr>, String> {
+        Path::new(rel.trim()).components().filter_map(|part| match part {
+            std::path::Component::Normal(name) if workspace_fs::valid_name(name) => Some(Ok(name)),
+            std::path::Component::CurDir => None,
+            _ => Some(Err("路径越界（不允许 ..、绝对路径或特殊路径段）".into())),
+        }).collect()
+    }
+
+    fn traverse(&self, parts: &[&std::ffi::OsStr], create: bool) -> std::io::Result<workspace_fs::Directory> {
+        let mut dir = self.0.duplicate()?;
+        for part in parts {
+            dir = dir.child(part, create)?;
+        }
+        Ok(dir)
+    }
+
+    fn file(&self, rel: &str, create_parents: bool) -> Result<(workspace_fs::Directory, std::ffi::OsString), String> {
+        let parts = Self::components(rel)?;
+        let (leaf, parents) = parts.split_last().ok_or("需要工作区内的文件名")?;
+        let dir = self.traverse(parents, create_parents).map_err(Self::path_error)?;
+        Ok((dir, leaf.to_os_string()))
+    }
+
+    fn path_error(e: std::io::Error) -> String {
+        format!("路径越界或工作区路径无法访问：{e}")
+    }
+
+    fn open_file(&self, rel: &str) -> Result<std::fs::File, String> {
+        let (dir, leaf) = self.file(rel, false)?;
+        dir.open_file(&leaf).map_err(Self::path_error)
+    }
+
+    fn prepare_write(&self, rel: &str, allow_new: bool) -> Result<(PreparedWrite, Vec<u8>), String> {
+        let parts = Self::components(rel)?;
+        let (leaf, parents) = parts.split_last().ok_or("需要工作区内的文件名")?;
+        let mut dir = self.0.duplicate().map_err(Self::path_error)?;
+        for (index, part) in parents.iter().enumerate() {
+            match dir.child(part, false) {
+                Ok(child) => dir = child,
+                Err(e) if allow_new && e.kind() == std::io::ErrorKind::NotFound => {
+                    // Defer creating missing directories until approval. Pin the nearest
+                    // existing ancestor and require the missing components to stay absent.
+                    let missing_parents = parents[index..].iter().map(|p| p.to_os_string()).collect();
+                    return Ok((PreparedWrite {
+                        dir, missing_parents, leaf: leaf.to_os_string(), snapshot: FileSnapshot::Absent,
+                    }, Vec::new()));
+                }
+                Err(e) => return Err(Self::path_error(e)),
+            }
+        }
+        let (snapshot, bytes) = match dir.open_file(leaf) {
+            Ok(mut file) => {
+                let identity = workspace_fs::Directory::identity(&file).map_err(Self::path_error)?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).map_err(Self::path_error)?;
+                let digest = sha2::Sha256::digest(&bytes).into();
+                (
+                    FileSnapshot::Present {
+                        #[cfg(not(windows))]
+                        _file: file,
+                        identity,
+                        digest,
+                    },
+                    bytes,
+                )
+            }
+            Err(e) if allow_new && e.kind() == std::io::ErrorKind::NotFound => (FileSnapshot::Absent, Vec::new()),
+            Err(e) => return Err(Self::path_error(e)),
+        };
+        Ok((PreparedWrite { dir, missing_parents: Vec::new(), leaf: leaf.to_os_string(), snapshot }, bytes))
+    }
+
+    fn list(&self, rel: &str) -> Result<Vec<String>, String> {
+        self.traverse(&Self::components(rel)?, false)
+            .and_then(|dir| dir.entries()).map_err(Self::path_error)
+    }
+}
+
+use sha2::Digest;
+
+const WORKSPACE_WRITE_CONFLICT: &str = "文件在审批期间被外部改动，请重新检查并审批。";
+
+enum FileSnapshot {
+    Absent,
+    Present {
+        // Keep the open inode pinned on Unix so inode numbers cannot be reused during approval.
+        // On Windows, NTFS MoveFileExW(MOVEFILE_REPLACE_EXISTING) fails with ERROR_ACCESS_DENIED
+        // if any handle to the target file stays open; GetFileInformationByHandle already includes
+        // the MFT reuse sequence number and we re-verify SHA-256 inside the target lock.
+        #[cfg(not(windows))]
+        _file: std::fs::File,
+        identity: (u64, u64),
+        digest: [u8; 32],
+    },
+}
+
+struct PreparedWrite {
+    dir: workspace_fs::Directory,
+    missing_parents: Vec<std::ffi::OsString>,
+    leaf: std::ffi::OsString,
+    snapshot: FileSnapshot,
+}
+
+impl PreparedWrite {
+    fn is_new(&self) -> bool {
+        matches!(self.snapshot, FileSnapshot::Absent)
+    }
+
+    fn write(mut self, data: &[u8]) -> Result<(), String> {
+        let changed = || std::io::Error::new(std::io::ErrorKind::AlreadyExists, WORKSPACE_WRITE_CONFLICT);
+        for part in &self.missing_parents {
+            self.dir = self.dir.create_child(part).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    WORKSPACE_WRITE_CONFLICT.to_string()
+                } else {
+                    Workspace::path_error(e)
+                }
+            })?;
+        }
+        // Serialize verify + commit for the same directory inside this process so two
+        // concurrent approved turns cannot both pass the snapshot check and clobber each other.
+        let _target_lock = self.dir.lock_write_target(&self.leaf).map_err(Workspace::path_error)?;
+        let check = || {
+            match (&self.snapshot, self.dir.open_file(&self.leaf)) {
+                (FileSnapshot::Absent, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                (FileSnapshot::Present { identity, digest, .. }, Ok(mut file)) => {
+                    if workspace_fs::Directory::identity(&file)? != *identity {
+                        return Err(changed());
+                    }
+                    let mut current = sha2::Sha256::new();
+                    let mut buffer = [0; 32 * 1024];
+                    loop {
+                        let read = file.read(&mut buffer)?;
+                        if read == 0 { break; }
+                        current.update(&buffer[..read]);
+                    }
+                    if <[u8; 32]>::from(current.finalize()) == *digest { Ok(()) } else { Err(changed()) }
+                }
+                _ => Err(changed()),
+            }
+        };
+        self.dir.write_file(&self.leaf, data, self.is_new(), check).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                WORKSPACE_WRITE_CONFLICT.to_string()
+            } else {
+                Workspace::path_error(e)
+            }
+        })
+    }
 }
 
 /// 弹审批 → 阻塞等前端 chat_approve（180s 超时默认拒）。
@@ -658,7 +878,7 @@ fn ask_approval(task_id: &str, detail: Value, emit: &dyn Fn(Value)) ->bool {
     if is_cancelled(task_id) { return false; }
     let approval_id = format!("{task_id}-{}", next_id());
     let (tx, rx) = std::sync::mpsc::channel::<bool>();
-    if let Ok(mut m) = approvals().lock() { m.insert(approval_id.clone(), tx); }
+    if let Ok(mut m) = approvals().lock() { m.insert(approval_id.clone(), (task_id.to_string(), tx)); }
     let mut ev = detail;
     ev["kind"] = json!("approval");
     ev["id"] = json!(approval_id);
@@ -777,8 +997,9 @@ fn run_shell(command: &str, cwd: &str, task_id: &str, api_key: &str, emit: &dyn 
     };
     #[cfg(not(windows))]
     let mut c = {
+        use std::os::unix::process::CommandExt;
         let mut c = std::process::Command::new("sh");
-        c.args(["-c", command]);
+        c.args(["-c", command]).process_group(0);
         c
     };
     c.current_dir(cwd).env("PATH", path_env()).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
@@ -795,7 +1016,22 @@ fn run_shell(command: &str, cwd: &str, task_id: &str, api_key: &str, emit: &dyn 
     let mut child = match c.spawn() { Ok(c) => c, Err(e) => return format!("启动命令失败：{e}") };
     let pid = child.id();
     // 登记 PID：chat_interrupt 能停正在跑的命令（含 claude -p 派生的整棵进程树）
-    if let Ok(mut m) = shell_pids().lock() { m.insert(task_id.to_string(), pid); }
+    let cancelled = {
+        let mut reg = runs().lock().unwrap_or_else(|e| e.into_inner());
+        match reg.active.get_mut(task_id) {
+            Some(run) if !run.cancelled => {
+                run.shell_pid = Some(pid);
+                false
+            }
+            _ => true,
+        }
+    };
+    if cancelled {
+        kill_tree_by_pid(pid);
+        let _ = child.kill();
+        std::thread::spawn(move || { let _ = child.wait(); });
+        return "命令已取消".into();
+    }
     let buf = Arc::new(Mutex::new(String::new()));
     let mut hs = Vec::new();
     for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)] {
@@ -853,8 +1089,11 @@ fn run_shell(command: &str, cwd: &str, task_id: &str, api_key: &str, emit: &dyn 
         if start.elapsed() > Duration::from_secs(timeout_secs) { kill_tree_by_pid(pid); let _ = child.kill(); timed_out = true; break; }
         std::thread::sleep(Duration::from_millis(150));
     }
+    let _ = child.wait();
     for h in hs { let _ = h.join(); }
-    if let Ok(mut m) = shell_pids().lock() { m.remove(task_id); }
+    if let Some(run) = runs().lock().unwrap_or_else(|e| e.into_inner()).active.get_mut(task_id) {
+        run.shell_pid = None;
+    }
     // 收尾：进程退出后 reader 线程可能又写了最后一段，补推
     if let Ok(g) = buf.lock() {
         if g.len() > streamed {
@@ -892,33 +1131,39 @@ fn exec_tool(name: &str, args_json: &str, task_id: &str, workspace: Option<&str>
             let Some(ws) = workspace else { return "请用户先在对话页选一个「工作文件夹」，才能操作文件 / 跑命令。".into(); };
             match name {
                 "list_dir" => {
-                    let dir = match resolve_in_workspace(ws, args.get("path").and_then(|p| p.as_str()).unwrap_or("")) { Ok(p) => p, Err(e) => return e };
                     let rel = args.get("path").and_then(|p| p.as_str()).unwrap_or("");
+                    let entries = Workspace::open(ws).and_then(|workspace| workspace.list(rel));
                     let _ = emit(json!({ "kind": "tool", "name": "list_dir", "phase": "result", "path": rel }));
-                    match std::fs::read_dir(&dir) {
-                        Ok(rd) => { let mut n: Vec<String> = rd.flatten().map(|e| { let s = e.file_name().to_string_lossy().to_string(); if e.path().is_dir() { format!("{s}/") } else { s } }).collect(); n.sort(); if n.is_empty() { "（空目录）".into() } else { n.join("\n") } }
+                    match entries {
+                        Ok(mut n) => { n.sort(); if n.is_empty() { "（空目录）".into() } else { n.join("\n") } }
                         Err(e) => format!("列目录失败：{e}"),
                     }
                 }
                 "read_file" => {
                     let rel = args.get("path").and_then(|p| p.as_str()).unwrap_or("");
-                    let file = match resolve_in_workspace(ws, rel) { Ok(p) => p, Err(e) => return e };
+                    let mut contents = Vec::new();
+                    let result = Workspace::open(ws).and_then(|workspace| workspace.open_file(rel))
+                        .and_then(|file| file.take(MAX_READ_BYTES as u64 + 1).read_to_end(&mut contents).map_err(|e| e.to_string()));
                     let _ = emit(json!({ "kind": "tool", "name": "read_file", "phase": "result", "path": rel }));
-                    match std::fs::read(&file) { Ok(b) => { let t = b.len() > MAX_READ_BYTES; let mut s = String::from_utf8_lossy(&b[..b.len().min(MAX_READ_BYTES)]).to_string(); if t { s.push_str("\n…（文件过大，已截断）"); } s } Err(e) => format!("读文件失败：{e}") }
+                    match result { Ok(_) => { let b = contents; let t = b.len() > MAX_READ_BYTES; let mut s = String::from_utf8_lossy(&b[..b.len().min(MAX_READ_BYTES)]).to_string(); if t { s.push_str("\n…（文件过大，已截断）"); } s } Err(e) => format!("读文件失败：{e}") }
                 }
                 "write_file" => {
                     let rel = args.get("path").and_then(|p| p.as_str()).unwrap_or("");
                     let content = args.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
-                    let file = match resolve_in_workspace(ws, rel) { Ok(p) => p, Err(e) => return e };
-                    let old = std::fs::read_to_string(&file).ok();
-                    let is_new = old.is_none();
+                    let workspace = match Workspace::open(ws) { Ok(workspace) => workspace, Err(e) => return e };
+                    let (prepared, old) = match workspace.prepare_write(rel, true) {
+                        Ok(result) => result,
+                        Err(e) => return e,
+                    };
+                    let is_new = prepared.is_new();
+                    let old = String::from_utf8_lossy(&old[..old.len().min(MAX_READ_BYTES)]);
                     // 写：ask 模式要审批（带 diff 预览：old/new 让前端出 Codex 式 +/- 视图）；auto/full 自动
-                    if mode == "ask" && !ask_approval(task_id, json!({ "tool": "write_file", "path": rel, "is_new": is_new, "old": diff_cap(old.as_deref().unwrap_or("")), "new": diff_cap(&content) }), emit) {
+                    if mode == "ask" && !ask_approval(task_id, json!({ "tool": "write_file", "path": rel, "is_new": is_new, "old": diff_cap(&old), "new": diff_cap(&content) }), emit) {
                         let _ = emit(json!({ "kind": "tool", "name": "write_file", "phase": "error", "path": rel, "message": "用户拒绝或超时" }));
                         return "用户拒绝了这次写入。".into();
                     }
-                    match atomic_write(&file, content.as_bytes()) {
-                        Ok(_) => { let _ = emit(json!({ "kind": "tool", "name": "write_file", "phase": "result", "path": rel, "bytes": content.len(), "is_new": is_new, "old": diff_cap(old.as_deref().unwrap_or("")), "new": diff_cap(&content) })); format!("已写入 {rel}（{} 字节）", content.len()) }
+                    match prepared.write(content.as_bytes()) {
+                        Ok(_) => { let _ = emit(json!({ "kind": "tool", "name": "write_file", "phase": "result", "path": rel, "bytes": content.len(), "is_new": is_new, "old": diff_cap(&old), "new": diff_cap(&content) })); format!("已写入 {rel}（{} 字节）", content.len()) }
                         Err(e) => { let _ = emit(json!({ "kind": "tool", "name": "write_file", "phase": "error", "path": rel, "message": e.to_string() })); format!("写文件失败：{e}") }
                     }
                 }
@@ -927,8 +1172,14 @@ fn exec_tool(name: &str, args_json: &str, task_id: &str, workspace: Option<&str>
                     let old_string = args.get("old_string").and_then(|s| s.as_str()).unwrap_or("");
                     let new_string = args.get("new_string").and_then(|s| s.as_str()).unwrap_or("");
                     let replace_all = args.get("replace_all").and_then(|b| b.as_bool()).unwrap_or(false);
-                    let file = match resolve_in_workspace(ws, rel) { Ok(p) => p, Err(e) => return e };
-                    let old_content = match std::fs::read_to_string(&file) { Ok(c) => c, Err(e) => return format!("读文件失败（edit_file 只能改已有文本文件，新建请用 write_file）：{e}") };
+                    let workspace = match Workspace::open(ws) { Ok(workspace) => workspace, Err(e) => return e };
+                    let (prepared, old_content) = match workspace.prepare_write(rel, false)
+                        .and_then(|(prepared, bytes)| String::from_utf8(bytes)
+                            .map(|text| (prepared, text)).map_err(|e| e.to_string()))
+                    {
+                        Ok(result) => result,
+                        Err(e) => return format!("读文件失败（edit_file 只能改已有文本文件，新建请用 write_file）：{e}"),
+                    };
                     if old_string.is_empty() { return "edit_file 需要 old_string（要被替换的原文），不能为空。".into(); }
                     // 唯一性契约（对齐 Codex/grok search_replace）：命中 0 或多都拒，逼模型带准上下文
                     let count = old_content.matches(old_string).count();
@@ -941,7 +1192,7 @@ fn exec_tool(name: &str, args_json: &str, task_id: &str, workspace: Option<&str>
                         let _ = emit(json!({ "kind": "tool", "name": "edit_file", "phase": "error", "path": rel, "message": "用户拒绝或超时" }));
                         return "用户拒绝了这次改动。".into();
                     }
-                    match atomic_write(&file, new_content.as_bytes()) {
+                    match prepared.write(new_content.as_bytes()) {
                         Ok(_) => { let _ = emit(json!({ "kind": "tool", "name": "edit_file", "phase": "result", "path": rel, "replaced": replaced, "old": diff_cap(old_string), "new": diff_cap(new_string) })); format!("已改 {rel}（替换 {replaced} 处）") }
                         Err(e) => { let _ = emit(json!({ "kind": "tool", "name": "edit_file", "phase": "error", "path": rel, "message": e.to_string() })); format!("写文件失败：{e}") }
                     }
@@ -1076,23 +1327,56 @@ fn uking_action_result(action_id: &str, v: Value, emit: &dyn Fn(Value)) -> Strin
 
 #[tauri::command]
 pub fn chat_approve(approval_id: String, approved: bool) -> Result<(), String> {
-    if let Some(tx) = approvals().lock().ok().and_then(|mut m| m.remove(&approval_id)) { let _ = tx.send(approved); }
+    if let Some((_, tx)) = approvals().lock().ok().and_then(|mut m| m.remove(&approval_id)) { let _ = tx.send(approved); }
     Ok(())
 }
 
 #[tauri::command]
-pub fn chat_interrupt(task_id: String) -> Result<(), String> {
-    if let Ok(mut ids) = cancelled().lock() { ids.insert(task_id.clone()); }
-    // 审批键是 <sessionId>-<单调编号>，拒绝本会话的等待项，不碰其它会话。
-    if let Ok(mut pending) = approvals().lock() {
-        let prefix = format!("{task_id}-");
-        let keys: Vec<String> = pending.keys().filter(|key| key.starts_with(&prefix)).cloned().collect();
-        for key in keys { if let Some(tx) = pending.remove(&key) { let _ = tx.send(false); } }
+pub fn chat_interrupt(task_id: String, turn_id: Option<String>) -> Result<(), String> {
+    let (curl, shell_pid) = {
+        // Keep cancellation and pending approvals tied to the targeted turn; if the stop
+        // arrives before chat_send registers this turn_id, record a bounded pre-cancellation.
+        let mut reg = runs().lock().unwrap_or_else(|e| e.into_inner());
+        let mut should_cancel_approvals = turn_id.is_none();
+        let processes = if let Some(run) = reg.active.get_mut(&task_id) {
+            let matches_turn = turn_id.is_none() || run.turn_id.as_deref() == turn_id.as_deref();
+            if matches_turn {
+                run.cancelled = true;
+                should_cancel_approvals = true;
+                (run.curl.take(), run.shell_pid.take())
+            } else {
+                (None, None)
+            }
+        } else {
+            if let Some(tid) = turn_id {
+                if !reg.pre_cancelled.iter().any(|(t, k)| t == &task_id && k == &tid) {
+                    while reg.pre_cancelled.len() >= MAX_PRE_CANCELLED_TURNS {
+                        reg.pre_cancelled.pop_front();
+                    }
+                    reg.pre_cancelled.push_back((task_id.clone(), tid));
+                }
+                should_cancel_approvals = true;
+            }
+            (None, None)
+        };
+        if should_cancel_approvals {
+            if let Ok(mut pending) = approvals().lock() {
+                pending.retain(|_, (owner, tx)| {
+                    if owner != &task_id { return true; }
+                    let _ = tx.send(false);
+                    false
+                });
+            }
+        }
+        processes
+    };
+    if let Some(mut child) = curl {
+        let _ = child.kill();
+        std::thread::spawn(move || { let _ = child.wait(); });
     }
-    // 停流式请求（curl 子进程）
-    if let Ok(mut m) = running().lock() { if let Some(mut ch) = m.remove(&task_id) { let _ = ch.kill(); } }
-    // 停正在跑的命令（含 claude -p / codex exec 派生的整棵进程树，不留孤儿）
-    if let Some(pid) = shell_pids().lock().ok().and_then(|mut m| m.remove(&task_id)) { kill_tree_by_pid(pid); }
+    if let Some(pid) = shell_pid {
+        kill_tree_by_pid(pid);
+    }
     Ok(())
 }
 
@@ -1152,6 +1436,173 @@ pub fn chat_test_headless(prompt: &str, workspace: Option<String>, system: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn file_tools_confine_symlinks_and_nonexistent_descendants() {
+        use std::os::unix::fs::symlink;
+        crate::testsandbox::with_sandbox("assistant-paths", &["workspace/inside", "outside"], |root| {
+            let workspace = root.join("workspace");
+            let outside = root.join("outside");
+            let ws = workspace.to_str().unwrap();
+            std::fs::write(outside.join("demo.txt"), "outside").unwrap();
+            symlink(&outside, workspace.join("escape")).unwrap();
+            symlink(outside.join("demo.txt"), workspace.join("external.txt")).unwrap();
+            symlink(outside.join("absent"), workspace.join("dangling")).unwrap();
+            symlink(workspace.join("inside"), workspace.join("kept")).unwrap();
+            for (tool, args) in [
+                ("read_file", json!({"path":"external.txt"})),
+                ("read_file", json!({"path":"../outside/demo.txt"})),
+                ("list_dir", json!({"path":"escape"})),
+                ("write_file", json!({"path":"external.txt","content":"demo"})),
+                ("write_file", json!({"path":"dangling","content":"demo"})),
+                ("write_file", json!({"path":"kept/new/demo.txt","content":"demo"})),
+                ("write_file", json!({"path":"escape/new/child","content":"demo"})),
+                ("edit_file", json!({"path":"escape/demo.txt","old_string":"outside","new_string":"demo"})),
+            ] {
+                let result = exec_tool(tool, &args.to_string(), "demo", Some(ws), "full", "", true, &|_| {});
+                assert!(result.contains("路径越界"), "{result}");
+            }
+            assert_eq!(std::fs::read_to_string(outside.join("demo.txt")).unwrap(), "outside");
+            assert!(!outside.join("new").exists());
+            assert!(!outside.join("absent").exists());
+            let run = |tool, args: Value| exec_tool(tool, &args.to_string(), "demo", Some(ws), "full", "", true, &|_| {});
+            let rel = "inside/new/demo.txt";
+            assert!(run("write_file", json!({"path":rel,"content":"inside"})).contains("已写入"));
+            assert_eq!(run("read_file", json!({"path":rel})), "inside");
+            assert_eq!(run("list_dir", json!({"path":"inside"})), "new/");
+            assert!(run("edit_file", json!({"path":rel,"old_string":"inside","new_string":"changed"})).contains("已改"));
+            assert_eq!(run("read_file", json!({"path":rel})), "changed");
+
+            let opened = Workspace::open(ws).unwrap();
+            let (prepared, _) = opened.prepare_write(rel, false).unwrap();
+            std::fs::rename(workspace.join("inside/new"), workspace.join("retained")).unwrap();
+            symlink(&outside, workspace.join("inside/new")).unwrap();
+            assert!(opened.prepare_write(rel, true).is_err());
+            prepared.write(b"anchored").unwrap();
+            assert_eq!(std::fs::read(workspace.join("retained/demo.txt")).unwrap(), b"anchored");
+            assert_eq!(std::fs::read(outside.join("demo.txt")).unwrap(), b"outside");
+        });
+    }
+
+    #[test]
+    fn workspace_writes_reject_changes_during_approval() {
+        crate::testsandbox::with_sandbox("workspace-approval-conflict", &[], |root| {
+            let existing = root.join("existing.txt");
+            let new = root.join("new.txt");
+            std::fs::write(&existing, "original").unwrap();
+            let ws = root.to_str().unwrap();
+            let attempt = |tool, args: Value, change: &dyn Fn()| {
+                exec_tool(tool, &args.to_string(), "demo-approval", Some(ws), "ask", "", false, &|event| {
+                    if event["kind"] == "approval" {
+                        change();
+                        chat_approve(event["id"].as_str().unwrap().into(), true).unwrap();
+                    }
+                })
+            };
+
+            // Replacing the file with identical text must still fail the identity check.
+            let result = attempt("write_file", json!({"path":"existing.txt","content":"approved"}), &|| {
+                std::fs::rename(&existing, root.join("moved.txt")).unwrap();
+                std::fs::write(&existing, "original").unwrap();
+            });
+            assert!(result.contains(WORKSPACE_WRITE_CONFLICT), "{result}");
+            assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original");
+
+            let result = attempt("edit_file", json!({"path":"existing.txt","old_string":"original","new_string":"approved"}), &|| {
+                std::fs::write(&existing, "changed").unwrap();
+            });
+            assert!(result.contains(WORKSPACE_WRITE_CONFLICT), "{result}");
+            assert_eq!(std::fs::read_to_string(&existing).unwrap(), "changed");
+
+            let result = attempt("write_file", json!({"path":"new.txt","content":"approved"}), &|| {
+                std::fs::write(&new, "created concurrently").unwrap();
+            });
+            assert!(result.contains(WORKSPACE_WRITE_CONFLICT), "{result}");
+            assert_eq!(std::fs::read_to_string(&new).unwrap(), "created concurrently");
+        });
+    }
+
+    #[test]
+    fn concurrent_approved_writes_to_same_file_serialize_and_reject_second() {
+        crate::testsandbox::with_sandbox("workspace-concurrent-approval", &[], |root| {
+            let target = root.join("shared.txt");
+            std::fs::write(&target, "v0").unwrap();
+            let ws = root.to_str().unwrap().to_string();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let opened1 = Workspace::open(&ws).unwrap();
+            let opened2 = Workspace::open(&ws).unwrap();
+            let (prep1, _) = opened1.prepare_write("shared.txt", false).unwrap();
+            let (prep2, _) = opened2.prepare_write("shared.txt", false).unwrap();
+
+            let b1 = barrier.clone();
+            let h1 = std::thread::spawn(move || {
+                b1.wait();
+                prep1.write(b"winner-one")
+            });
+            let b2 = barrier.clone();
+            let h2 = std::thread::spawn(move || {
+                b2.wait();
+                prep2.write(b"winner-two")
+            });
+            let r1 = h1.join().unwrap();
+            let r2 = h2.join().unwrap();
+            assert!(r1.is_ok() ^ r2.is_ok(), "exactly one writer must succeed: r1={r1:?}, r2={r2:?}");
+            let err = r1.as_ref().err().or(r2.as_ref().err()).unwrap();
+            assert!(err.contains(WORKSPACE_WRITE_CONFLICT), "{err}");
+            let final_content = std::fs::read_to_string(&target).unwrap();
+            let expected = if r1.is_ok() { "winner-one" } else { "winner-two" };
+            assert_eq!(final_content, expected);
+        });
+    }
+
+    #[test]
+    fn cancelled_run_holds_the_slot_until_its_own_cleanup() {
+        let BeginRun::Started(old) = ChatRun::begin("demo-run", Some("turn-1".into())).unwrap() else {
+            panic!("expected started run");
+        };
+        let old_id = old.id;
+        // Stale turn_id must not cancel a newer active turn.
+        chat_interrupt("demo-run".into(), Some("turn-0".into())).unwrap();
+        assert!(!is_cancelled("demo-run"));
+        // Matching turn_id cancels the active turn.
+        chat_interrupt("demo-run".into(), Some("turn-1".into())).unwrap();
+        assert!(is_cancelled("demo-run"));
+        assert!(ChatRun::begin("demo-run", Some("turn-2".into())).is_err());
+        assert!(ChatRun::begin("demo-other", None).is_ok());
+        drop(old);
+
+        let BeginRun::Started(next) = ChatRun::begin("demo-run", Some("turn-2".into())).unwrap() else {
+            panic!("expected started run");
+        };
+        assert!(!is_cancelled("demo-run"));
+        assert_ne!(next.id, old_id);
+        // A delayed cleanup with an older generation cannot claim the current process slot.
+        let stale = ChatRun { task_id: "demo-run".into(), id: old_id };
+        assert!(stale.update(|run| run.curl.take()).is_none());
+        drop(stale);
+        assert!(next.update(|run| run.id).is_some());
+    }
+
+    #[test]
+    fn interrupt_before_turn_start_pre_cancels_matching_turn_only() {
+        chat_interrupt("demo-pre-cancel".into(), Some("turn-early".into())).unwrap();
+        // A different turn_id starts normally.
+        let BeginRun::Started(other) = ChatRun::begin("demo-pre-cancel", Some("turn-other".into())).unwrap() else {
+            panic!("different turn_id should start");
+        };
+        drop(other);
+        // The pre-cancelled turn_id is caught and aborted before execution starts.
+        assert!(matches!(
+            ChatRun::begin("demo-pre-cancel", Some("turn-early".into())).unwrap(),
+            BeginRun::PreCancelled
+        ));
+        // Token is consumed once; no stale lock remains.
+        let BeginRun::Started(again) = ChatRun::begin("demo-pre-cancel", Some("turn-early".into())).unwrap() else {
+            panic!("pre-cancel token should be consumed");
+        };
+        drop(again);
+    }
 
     #[test]
     fn curl_config_keeps_credential_out_of_argv_and_rejects_injection() {
@@ -1250,7 +1701,10 @@ mod tests {
         });
         let mut events = Vec::new();
         let output = Mutex::new(&mut events);
-        let (tools, error) = stream_once(&json!([{"role":"user","content":"hello"}]), &json!([]), "demo", "demo-secret", &endpoint, "curl-loopback-demo", &|event| output.lock().unwrap().push(event)).unwrap();
+        let BeginRun::Started(run) = ChatRun::begin("curl-loopback-demo", None).unwrap() else {
+            panic!("expected started run");
+        };
+        let (tools, error) = stream_once(&json!([{"role":"user","content":"hello"}]), &json!([]), "demo", "demo-secret", &endpoint, &run, &|event| output.lock().unwrap().push(event)).unwrap();
         // 先看服务端：断言 panic 原样冒上去（产品回归），IO 错误才归到环境。
         match server.join() {
             Ok(Ok(())) => {}
@@ -1308,14 +1762,13 @@ mod tests {
         assert!(!uking_action_manifest().contains(crate::actions::CREATOR_VIDEO_SUBMIT));
         let (a_tx, a_rx) = std::sync::mpsc::channel();
         let (b_tx, b_rx) = std::sync::mpsc::channel();
-        approvals().lock().unwrap().insert("demo-a-99".into(), a_tx);
-        approvals().lock().unwrap().insert("demo-b-99".into(), b_tx);
-        chat_interrupt("demo-a".into()).unwrap();
+        approvals().lock().unwrap().insert("demo-a-99".into(), ("demo-a".into(), a_tx));
+        approvals().lock().unwrap().insert("demo-a-b-99".into(), ("demo-a-b".into(), b_tx));
+        chat_interrupt("demo-a".into(), None).unwrap();
         assert!(!a_rx.recv_timeout(Duration::from_secs(1)).unwrap());
         assert!(b_rx.try_recv().is_err());
-        chat_approve("demo-b-99".into(), true).unwrap();
+        chat_approve("demo-a-b-99".into(), true).unwrap();
         assert!(b_rx.recv_timeout(Duration::from_secs(1)).unwrap());
-        cancelled().lock().unwrap().remove("demo-a");
     }
 
     /// 工作台解绑虾盘云之后，端点由调用方给 —— 这里是唯一会**静默打到 404** 的地方，
@@ -1369,6 +1822,7 @@ mod tests {
     /// GBK（ACP 双字节）流同理：任意切块位置的增量解码，必须和整段一次解出的结果一致
     /// ——对比对象是 ansi_to_string(全量)，所以断言不依赖测试机的具体代码页。
     #[test]
+    #[cfg(windows)]
     fn chunked_ansi_matches_whole_decode() {
         // 「中文测试OK」的 GBK 字节（0xD6D0 CEC4 B2E2 CAD4 + ASCII）
         let bytes: &[u8] = &[0xD6, 0xD0, 0xCE, 0xC4, 0xB2, 0xE2, 0xCA, 0xD4, 0x4F, 0x4B];
@@ -1391,6 +1845,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn run_shell_chinese_output_not_mojibake() {
+        let _run = ChatRun::begin("utf8-test", None).unwrap();
         let out = run_shell("echo 中文测试OK", ".", "utf8-test", "", &|_| {});
         assert!(out.contains("中文测试OK"), "输出被解成了乱码：{out}");
         assert!(!out.contains('\u{FFFD}'), "输出含 �：{out}");
