@@ -1326,6 +1326,57 @@ mod clawx_download_tests {
     }
 
     #[test]
+    fn installer_without_sha_restarts_after_interruption() {
+        let tmp = temp_installer().unwrap();
+        let args = installer_resume_args(None);
+        assert!(!args.contains(&"-C"));
+        assert!(installer_resume_args(Some("demo")).contains(&"-C"));
+        std::fs::write(&tmp.0, b"MZv1").unwrap();
+        assert_eq!(finish_installer_attempt(&tmp.0, 18, Some(8), !args.is_empty()).unwrap(), (false, 0));
+        assert!(!tmp.0.exists());
+        std::fs::write(&tmp.0, b"MZdemoV2").unwrap();
+        assert_eq!(finish_installer_attempt(&tmp.0, 0, Some(8), false).unwrap(), (true, 8));
+    }
+
+    #[test]
+    fn installer_range_errors_discard_even_exact_size() {
+        let tmp = temp_installer().unwrap();
+        for code in [33, 36] {
+            std::fs::write(&tmp.0, b"MZdemo").unwrap();
+            assert_eq!(finish_installer_attempt(&tmp.0, code, Some(6), true).unwrap(), (false, 0));
+            assert!(!tmp.0.exists());
+        }
+    }
+
+    #[test]
+    fn clawx_silent_failure_only_launches_hash_verified_installer() {
+        let tmp = temp_installer().unwrap();
+        std::fs::write(&tmp.0, b"MZdemo").unwrap();
+        let err = retry_clawx_visibly(&tmp.0, None, || panic!("无哈希的包不能可视拉起")).unwrap_err();
+        assert!(err.contains("已删除"));
+        assert!(!tmp.0.exists());
+        let mut launched = false;
+        retry_clawx_visibly(&tmp.0, Some("demo"), || {
+            launched = true;
+            Ok(())
+        }).unwrap();
+        assert!(launched);
+    }
+
+    #[test]
+    fn concurrent_clawx_calls_get_distinct_installer_paths() {
+        let paths: std::collections::HashSet<_> = (0..8)
+            .map(|_| std::thread::spawn(|| clawx_installer_path(Path::new("demo"))))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert_eq!(paths.len(), 8);
+        assert!(paths.iter().all(|path| path.file_name().unwrap().to_string_lossy()
+            .starts_with(&format!("ClawX-Setup-uking-{}-", std::process::id()))));
+    }
+
+    #[test]
     fn installer_verification_rejects_half_of_400_mb_without_sha512() -> Result<(), Box<dyn std::error::Error>> {
         let tmp = temp_installer()?;
         std::fs::write(&tmp.0, b"MZ")?;
@@ -1790,13 +1841,65 @@ mod catalog_probe_tests {
     }
 }
 
+#[cfg(any(windows, test))]
+fn installer_resume_args(sha512: Option<&str>) -> &'static [&'static str] {
+    // 无哈希时 CDN 换版可能拼出等长坏包。慢网重下会多耗流量，但每轮必须从零开始。
+    if sha512.is_some() {
+        &["-C", "-", "--retry", "3", "--retry-delay", "3"]
+    } else {
+        &[]
+    }
+}
+
+#[cfg(any(windows, test))]
+fn finish_installer_attempt(
+    path: &Path,
+    code: i32,
+    total: Option<u64>,
+    can_resume: bool,
+) -> std::io::Result<(bool, u64)> {
+    let size = std::fs::metadata(path).map_or(0, |m| m.len());
+    if total.is_some_and(|t| size > t) || matches!(code, 33 | 36) || (!can_resume && code != 0) {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        // 33/36 = 服务器不接受断点。清理后旧大小不能再用于判断本轮是否成功。
+        return Ok((false, 0));
+    }
+    Ok((code == 0 || (can_resume && total == Some(size)), size))
+}
+
+#[cfg(any(windows, test))]
+fn clawx_installer_path(temp: &Path) -> PathBuf {
+    use std::hash::{BuildHasher, RandomState};
+    let suffix = RandomState::new().hash_one(());
+    temp.join(format!("ClawX-Setup-uking-{}-{suffix:016x}.exe", std::process::id()))
+}
+
+#[cfg(any(windows, test))]
+fn retry_clawx_visibly(
+    path: &Path,
+    sha512: Option<&str>,
+    launch: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), String> {
+    if sha512.is_none() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Err("安装包未能通过静默安装，已删除。请重试或从官网手动下载。".into()),
+            Err(e) => Err(format!("ClawX 静默安装失败，清理安装包也失败（{e}）。请从官网手动下载。")),
+        };
+    }
+    launch().map_err(|e| format!("启动 ClawX 安装程序失败: {e}"))
+}
+
 /// 大安装包断点续传下载（ClawX ~408MB / UU远程 ~86MB 共用）。
 ///
 /// 🔴 2026-11-29 客户截图实锤 `NSIS Error: Installer integrity check has failed`：旧实现
 /// `curl -sSL -m 600` 一把梭，**丢掉 curl 退出码**、只卡「≥50MB」。ClawX 0.7.x 涨到 408MB 后，
 /// 慢网 600s 超时 / 中途断流留下的 50~407MB 半包被当成「下载完成」直接 `/S` 执行，NSIS 自校验
 /// 失败后又把同一个坏包可视拉起 → 客户看到那个红叉弹窗。现在的硬约束：
-///  ① curl 带 `-f`（4xx/5xx 不落错误页）+ `-C -` 同源断点续传 + `--retry`，每源最多 4 轮；
+///  ① curl 带 `-f`（4xx/5xx 不落错误页），每源最多 4 轮，有 SHA-512 才允许断点续传；
 ///  ② 换源前清半包（跨源字节不可续）；
 ///  ③ 至少有精确字节数或 SHA-512 才下载，收尾必须过 [`verify_downloaded_installer`]，
 ///     任何一项不过就删包、绝不交给安装器。
@@ -1817,6 +1920,10 @@ fn download_installer_resumable(
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let tmp_s = tmp.to_string_lossy().to_string();
+    let resume_args = installer_resume_args(expected_sha512_b64);
+    let can_resume = !resume_args.is_empty();
+    let retry = if can_resume { "断点续传" } else { "重新下载" };
+    // 多源都失败时目前只返回最后一次失败，可能掩盖更早的失败原因。
     let mut last_err = String::from("没有可用的下载地址");
     for (idx, url) in urls.iter().enumerate() {
         let _ = std::fs::remove_file(tmp); // 换源：半包不可跨源续传
@@ -1824,6 +1931,7 @@ fn download_installer_resumable(
             on_progress(&format!("主下载源不稳定，已切换备用源继续下载 {label}…"));
         }
         // 精确总字节：优先官方清单；拿不到就 HEAD 取最终 2xx 的 Content-Length（只用于进度与比对）。
+        // 已知限制：installer::curl 回退到 .NET 时可能把 HEAD 当成 GET，拉取整个安装包。
         let total = expected_size.or_else(|| {
             crate::installer::curl(&["-sSIL", "-A", "Mozilla/5.0 U-King", "-m", "15", url])
                 .ok()
@@ -1837,16 +1945,12 @@ fn download_installer_resumable(
         let mut downloaded = false;
         for attempt in 1..=4u32 {
             let spawned = std::process::Command::new(crate::installer::system_tool("curl"))
+                .arg("-q") // Ignore curlrc so a user default cannot enable resume without SHA-512.
+                .args(resume_args)
                 .args([
                     "--ssl-no-revoke",
                     "-fL",
                     "-sS",
-                    "-C",
-                    "-",
-                    "--retry",
-                    "3",
-                    "--retry-delay",
-                    "3",
                     "--connect-timeout",
                     "20",
                     "-m",
@@ -1861,35 +1965,40 @@ fn download_installer_resumable(
                 .spawn();
             let mut child = match spawned {
                 Ok(c) => c,
-                Err(e) => return Err(format!("启动下载失败: {e}")),
+                Err(e) => {
+                    let _ = std::fs::remove_file(tmp);
+                    return Err(format!("启动下载失败: {e}"));
+                }
+
             };
             let code = loop {
                 match child.try_wait() {
                     Ok(Some(st)) => break st.code().unwrap_or(-1),
                     Ok(None) => {}
-                    Err(_) => break -1,
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break -1;
+                    }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(700));
                 let mb = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0) / 1_000_000;
                 if mb > 0 {
                     let pct = ((mb * 100) / total_mb.max(1)).min(99);
                     on_progress(&format!(
-                        "正在下载 {label}… {mb} / {total_mb} MB（{pct}%，断网会自动续传，请耐心等）"
+                        "正在下载 {label}… {mb} / {total_mb} MB（{pct}%，中断后会{retry}，请耐心等）"
                     ));
                 }
             };
-            let sz = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
-            if total.is_some_and(|t| sz > t) || matches!(code, 33 | 36) {
-                // 比官方还大 = 续传拼错；33/36 = 服务器不认断点 → 只能清掉从头来
-                let _ = std::fs::remove_file(tmp);
-            }
-            if code == 0 || total.is_some_and(|t| sz == t) {
+            let (complete, sz) = finish_installer_attempt(tmp, code, total, can_resume)
+                .map_err(|e| format!("清理安装包失败：{e}"))?;
+            if complete {
                 downloaded = true;
                 break;
             }
             last_err = format!("curl 退出码 {code}（已下 {} MB）", sz / 1_000_000);
             on_progress(&format!(
-                "{label} 下载中断，正在第 {attempt}/4 次断点续传（已下 {} MB）…",
+                "{label} 下载中断，第 {attempt}/4 轮失败后将尝试{retry}（已下 {} MB）…",
                 sz / 1_000_000
             ));
             std::thread::sleep(std::time::Duration::from_secs(2));
@@ -1921,7 +2030,7 @@ fn open_manual_installer_download(label: &str, url: &str) -> Result<String, Stri
 /// 帮用户下载并**静默安装** ClawX（NSIS `/S`）。小白主路径：点一下全自动，不用手点下一步。
 /// 流程：release-info.json 取直链 + latest.yml 取精确 size/SHA-512 → 断点续传下载（OSS 主源 →
 /// GitHub 同名资产兜底）→ 完整性校验通过才跑 `<exe> /S` → 轮询 clawx_app_installed。
-/// 静默装失败(杀软拦/权限)→ 回退「非静默」拉起安装界面（此时包已校验过，不会再弹 NSIS Error）。
+/// 静默安装失败时，仅 SHA-512 验证过的安装包可以回退到可视安装。
 /// 返回人话进度给前端 toast。仅 Windows（ClawX 只有 Windows/Mac/Linux 各自包，这里管 Win）。
 #[cfg(windows)]
 pub fn install_clawx(force: bool, on_progress: &(dyn Fn(&str) + Send + Sync)) -> Result<String, String> {
@@ -1964,14 +2073,14 @@ pub fn install_clawx(force: bool, on_progress: &(dyn Fn(&str) + Send + Sync)) ->
             (None, None)
         }
     };
-    let tmp = std::env::temp_dir().join("ClawX-Setup-uking.exe");
+    let tmp = clawx_installer_path(&std::env::temp_dir());
     let mut urls = vec![rel.primary_url.clone()];
     if let Some(f) = rel.fallback_url.clone().filter(|f| *f != rel.primary_url) {
         urls.push(f);
     }
     let est_mb = expected_size.map(|b| b / 1_000_000).unwrap_or(CLAWX_EST_MB);
     on_progress(&format!(
-        "开始下载 ClawX {}（约 {est_mb} MB，网络慢时可能要十几分钟，断网会自动续传）…",
+        "开始下载 ClawX {}（约 {est_mb} MB，网络慢时可能要十几分钟）…",
         rel.version
     ));
     if let Err(e) = download_installer_resumable(
@@ -1991,59 +2100,51 @@ pub fn install_clawx(force: bool, on_progress: &(dyn Fn(&str) + Send + Sync)) ->
             "ClawX 下载失败：{e}。不完整的安装包已自动清理，可稍后重试，或在工具卡点「打开下载页」手动下载。"
         ));
     }
-    on_progress("校验通过，正在安装 ClawX…");
+    on_progress(if expected_sha512_b64.is_some() {
+        "SHA-512 校验通过，正在安装 ClawX…"
+    } else {
+        "已核对文件大小与文件头，正在安装 ClawX…"
+    });
 
-    // NSIS 静默安装：/S。部分机器静默会被杀软拦 → 失败回退拉起常规安装界面。
     let silent = std::process::Command::new(&tmp)
         .arg("/S")
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
-    match silent {
-        Ok(mut child) => {
-            // 等静默装完（最多 ~120s 轮询，给慢盘/杀软扫描留余量）；装好 clawx_app_installed 会变 true
-            for _ in 0..60 {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                // 重装时旧文件一直存在，必须等新安装器成功退出，不能把旧安装误认成完成。
-                let installer_done = !force
-                    || matches!(child.try_wait(), Ok(Some(status)) if status.success());
-                if installer_done && crate::providers::clawx_app_installed() {
+    if let Ok(mut child) = silent {
+        for attempt in 0..=60 {
+            match child.try_wait().map_err(|e| format!("无法确认 ClawX 安装进程状态：{e}"))? {
+                Some(status) if !status.success() => break,
+                Some(_) if crate::providers::clawx_app_installed() => {
                     let _ = std::fs::remove_file(&tmp);
                     on_progress("安装完成，正在放行网络 + 接入虾盘云…");
-                    // 装完立刻预放行防火墙：ClawX 第一次开会监听本地端口，不预放行小白
-                    // 极可能点掉 Windows 弹窗导致联网失败。best-effort，失败有前端浮层兜底。
                     add_clawx_firewall_rule();
                     return Ok("ClawX 已静默安装完成，正在自动接入虾盘云…".into());
                 }
+                None if attempt == 60 => {
+                    // 安装器仍在运行，等它退出后再清理本轮独占的文件。
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(tmp);
+                    });
+                    on_progress("ClawX 仍在后台安装，请稍候。");
+                    return Ok("ClawX 正在后台安装，稍候会自动完成并接入虾盘云。".into());
+                }
+                _ if attempt < 60 => std::thread::sleep(std::time::Duration::from_secs(2)),
+                _ => break,
             }
-            // 轮询到点仍没探测到。**绝不能在静默安装进程还在跑时又拉一个安装器** ——
-            // 那正是客户看到的「装着装着又弹出一个安装窗」的根源（重复安装）。分情形处理：
-            if matches!(child.try_wait(), Ok(None)) {
-                // ① 静默进程还在后台装（慢盘/大扫描）→ 交给它继续，不抢第二个安装器；
-                //    装好后 auto_heal_clawx / 下次检测会认出来。
-                on_progress("ClawX 仍在后台安装（慢盘/杀软扫描会拖慢），装好会自动接入，请再等一会儿。");
-                return Ok("ClawX 正在后台安装，稍候会自动完成并接入虾盘云。".into());
-            }
-            // ② 静默进程已退出：再确认一次是否其实已装好（探测偶尔滞后于进程退出，别误判成失败）。
-            let installer_done = !force
-                || matches!(child.try_wait(), Ok(Some(status)) if status.success());
-            if installer_done && crate::providers::clawx_app_installed() {
-                let _ = std::fs::remove_file(&tmp);
-                add_clawx_firewall_rule();
-                return Ok("ClawX 已安装完成，正在自动接入虾盘云…".into());
-            }
-            // ③ 静默确实失败（被杀软拦等）→ 才回退可视安装界面让用户点。
-            on_progress("自动安装较慢，已打开安装界面，按提示一路点「下一步」即可（约 2-3 分钟）…");
-            let _ = std::process::Command::new(&tmp).spawn();
-            Ok("已为你打开 ClawX 安装程序，按提示点「下一步」装完即可。".into())
-        }
-        Err(_) => {
-            // 连静默都起不来：直接拉常规界面
-            std::process::Command::new(&tmp)
-                .spawn()
-                .map_err(|e| format!("启动 ClawX 安装程序失败: {e}"))?;
-            Ok("已打开 ClawX 安装程序，按提示安装即可。".into())
         }
     }
+    retry_clawx_visibly(&tmp, expected_sha512_b64, || {
+        let mut child = std::process::Command::new(&tmp).spawn()?;
+        let path = tmp.clone();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            let _ = std::fs::remove_file(path);
+        });
+        Ok(())
+    })?;
+    on_progress("已打开 ClawX 安装程序，请按提示完成安装。");
+    Ok("已打开 ClawX 安装程序，按提示安装即可。".into())
 }
 
 #[cfg(not(windows))]

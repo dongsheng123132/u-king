@@ -1574,15 +1574,88 @@ fn download_new_mac_app(
 const MAC_SWAP_SCRIPT: &str = include_str!("mac-update-swap.sh");
 
 #[cfg(target_os = "macos")]
-fn spawn_mac_swap(app: &Path, root: &Path, staged_app: &Path, target: &str) -> Result<(), String> {
+#[derive(Debug, PartialEq, Eq)]
+enum MacUpdateMode {
+    Exchange,
+    JournaledRename,
+}
+
+#[cfg(target_os = "macos")]
+impl MacUpdateMode {
+    fn script(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Exchange => ("swap.sh", "exchange"),
+            Self::JournaledRename => ("replace.sh", "journaled-rename"),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MAC_MANUAL_UPDATE: &str = "当前磁盘不支持安全的应用内替换，请手动下载新版安装。";
+
+#[cfg(target_os = "macos")]
+fn mac_update_preflight(
+    app: &Path,
+    root: &Path,
+    probe_exchange: impl FnOnce(&crate::fs::confined::Directory) -> std::io::Result<bool>,
+) -> Result<MacUpdateMode, String> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt;
+
+    let manual = || MAC_MANUAL_UPDATE.to_string();
+    let parent = mac_update_parent(app).ok_or_else(manual)?;
+    let installed = parent.child(app.file_name().ok_or_else(manual)?, false).map_err(|_| manual())?;
+    let root_name = root.file_name().filter(|name| name.to_str().is_some_and(valid_mac_stage_token));
+    let stage = parent.child(root_name.ok_or_else(manual)?, false).map_err(|_| manual())?;
+    let stage_meta = stage.metadata().map_err(|_| manual())?;
+    let installed_meta = installed.metadata().map_err(|_| manual())?;
+    let parent_meta = parent.metadata().map_err(|_| manual())?;
+    if root.parent() != app.parent()
+        || !mac_update_owned(&stage_meta)
+        || !mac_update_owned(&installed_meta)
+        || parent_meta.dev() != stage_meta.dev()
+        || parent_meta.dev() != installed_meta.dev()
+    {
+        return Err(manual());
+    }
+    parent.check_writable().and_then(|()| stage.check_writable()).map_err(|_| manual())?;
+    let log = mac_update_state(app, ".log");
+    match parent.open_file(log.file_name().ok_or_else(manual)?) {
+        Ok(file) if file.metadata().is_ok_and(|meta| mac_update_marker_owned(&meta)) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        _ => return Err(manual()),
+    }
+    let exchange = probe_exchange(&parent).unwrap_or(false);
+    // Without RENAME_EXCL, plain rename into a vacant name requires a private parent.
+    if !exchange && !mac_update_owned(&parent_meta) {
+        return Err(manual());
+    }
+
+    // Exercise the same durable marker primitives before asking the app to exit.
+    use std::ffi::OsStr;
+    let probe = OsStr::new(".write-probe");
+    stage.write_file(probe, b"probe", false, || Ok(())).map_err(|_| manual())?;
+    let readable = read_mac_update_marker(&stage, probe).as_deref() == Some("probe");
+    stage.remove(probe).and_then(|()| stage.sync()).and_then(|()| parent.sync()).map_err(|_| manual())?;
+    if !readable {
+        return Err(manual());
+    }
+    Ok(if exchange { MacUpdateMode::Exchange } else { MacUpdateMode::JournaledRename })
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_mac_swap(
+    app: &Path, root: &Path, staged_app: &Path, target: &str, mode: MacUpdateMode,
+) -> Result<(), String> {
     use std::process::Stdio;
-    let script = root.join("swap.sh");
+    let (file, operation) = mode.script();
+    let script = root.join(file);
     std::fs::write(&script, MAC_SWAP_SCRIPT).map_err(|e| format!("写 Mac 升级脚本失败：{e}"))?;
     let child = base_command("/bin/bash")
         .arg(&script).arg(root).arg(std::process::id().to_string())
         .arg(app).arg(staged_app).arg(target).arg(mac_update_state(app, ""))
         // The script probes the verified staged executable. No production helper override.
-        .args(["/usr/bin/open", "60", "150"])
+        .args(["/usr/bin/open", "60", "150", "", operation])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("启动 Mac 升级脚本失败：{e}"))?;
@@ -1737,6 +1810,15 @@ fn check_mac_update_confirmed_marker(app: &Path, target: &str, token: &str) -> b
 const MAC_SWAPPING: &str = ".swapping";
 
 #[cfg(target_os = "macos")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum MacSwapJournal {
+    // Preserve the recovery format for an earlier, interrupted atomic exchange.
+    Exchange(String, u64, u64),
+    JournaledRename { leaf: String },
+}
+
+#[cfg(target_os = "macos")]
 fn mac_swap_bundles(app: &Path, token: &str, candidate: &str) -> std::io::Result<()> {
     use std::ffi::OsStr;
     use std::io::Error;
@@ -1759,18 +1841,72 @@ fn mac_swap_bundles(app: &Path, token: &str, candidate: &str) -> std::io::Result
     stage.child(candidate_name, false)?;
     let installing = candidate == "previous.app";
     if installing {
-        // Record the old inode so recovery can distinguish an exchanged backup from
-        // the copy of the new bundle at this path before the exchange.
-        let journal = serde_json::to_vec(&(leaf, installed.dev(), installed.ino()))?;
-        stage.write_file(OsStr::new(MAC_SWAPPING), &journal, true, || Ok(()))?;
-        stage.sync()?;
-        parent.sync()?;
+        // Record the old inode so recovery can distinguish the backup from the incoming copy.
+        let journal = MacSwapJournal::Exchange(leaf.into(), installed.dev(), installed.ino());
+        write_mac_swap_journal(&parent, &stage, &journal)?;
     }
     let result = parent.rename_bundle(leaf_name, &stage, candidate_name, true);
     if result.is_err() && installing {
         let _ = stage.remove(OsStr::new(MAC_SWAPPING));
     }
     result
+}
+
+#[cfg(target_os = "macos")]
+fn write_mac_swap_journal(
+    parent: &crate::fs::confined::Directory,
+    stage: &crate::fs::confined::Directory,
+    journal: &MacSwapJournal,
+) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::io::{Error, ErrorKind};
+    let journal = serde_json::to_vec(journal)?;
+    let marker = OsStr::new(MAC_SWAPPING);
+    // Use a synced temporary file + rename. FAT volumes cannot create hard links.
+    stage.write_file(marker, &journal, false, || match stage.open_file(marker) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        _ => Err(Error::other("Mac 更新恢复标记已存在或不安全")),
+    })?;
+    stage.sync()?;
+    parent.sync()
+}
+
+#[cfg(target_os = "macos")]
+fn mac_rename_bundles(app: &Path, token: &str, candidate: &str) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::io::Error;
+
+    if !valid_mac_stage_token(token) || !matches!(candidate, "incoming.app" | "restore.app") {
+        return Err(Error::other("无效的 Mac 更新暂存路径"));
+    }
+    let parent = mac_update_parent(app).ok_or_else(|| Error::other("无法打开应用所在目录"))?;
+    let stage = parent.child(OsStr::new(token), false)?;
+    if !mac_update_owned(&parent.metadata()?) || !mac_update_owned(&stage.metadata()?) {
+        return Err(Error::other("Mac 更新目录不安全"));
+    }
+    let leaf = app.file_name().and_then(OsStr::to_str)
+        .filter(|_| app.extension() == Some(OsStr::new("app")))
+        .ok_or_else(|| Error::other("无效的 Mac 应用名称"))?;
+    let leaf_name = OsStr::new(leaf);
+    let candidate_name = OsStr::new(candidate);
+    stage.child(candidate_name, false)?;
+    let displaced = if candidate == "incoming.app" {
+        if !mac_update_owned(&parent.child(leaf_name, false)?.metadata()?) {
+            return Err(Error::other("当前应用目录不安全"));
+        }
+        write_mac_swap_journal(&parent, &stage, &MacSwapJournal::JournaledRename { leaf: leaf.into() })?;
+        OsStr::new("previous.app")
+    } else {
+        OsStr::new("rejected.app")
+    };
+    // POSIX rename cannot overwrite a nonempty app directory. Move the old entry
+    // aside durably, then publish the copy with one rename into the vacant path.
+    parent.move_bundle_to_vacant(leaf_name, &stage, displaced)?;
+    stage.sync()?;
+    parent.sync()?;
+    stage.move_bundle_to_vacant(candidate_name, &parent, leaf_name)?;
+    stage.sync()?;
+    parent.sync()
 }
 
 #[cfg(target_os = "macos")]
@@ -1788,8 +1924,11 @@ fn recover_missing_mac_bundle(stage_path: &Path) -> std::io::Result<Option<PathB
         return Err(Error::other("Mac 更新暂存目录不安全"));
     }
     let Some(journal) = read_mac_update_marker(&stage, OsStr::new(MAC_SWAPPING)) else { return Ok(None) };
-    let (leaf, dev, ino): (String, u64, u64) = serde_json::from_str(&journal)?;
-    let name = OsStr::new(&leaf);
+    let journal: MacSwapJournal = serde_json::from_str(&journal)?;
+    let leaf = match &journal {
+        MacSwapJournal::Exchange(leaf, ..) | MacSwapJournal::JournaledRename { leaf } => leaf,
+    };
+    let name = OsStr::new(leaf);
     if Path::new(name).extension() != Some(OsStr::new("app")) {
         return Err(Error::other("无效的恢复目标"));
     }
@@ -1800,11 +1939,24 @@ fn recover_missing_mac_bundle(stage_path: &Path) -> std::io::Result<Option<PathB
     }
     let backup = OsStr::new("previous.app");
     let meta = stage.child(backup, false)?.metadata()?;
-    if (meta.dev(), meta.ino()) != (dev, ino) {
-        return Err(Error::other("previous.app 与升级前的应用不匹配"));
+    match &journal {
+        MacSwapJournal::Exchange(_, dev, ino) => {
+            if (meta.dev(), meta.ino()) != (*dev, *ino) {
+                return Err(Error::other("previous.app 与升级前的应用不匹配"));
+            }
+            stage.rename_bundle(backup, &parent, name, false)?;
+        }
+        MacSwapJournal::JournaledRename { .. } => {
+            // This path is reserved for the old bundle in a private directory. Its
+            // device number or inode can change when a removable volume is remounted.
+            if !mac_update_owned(&parent.metadata()?) || !mac_update_owned(&meta) {
+                return Err(Error::other("Mac 更新恢复目录不安全"));
+            }
+            stage.move_bundle_to_vacant(backup, &parent, name)?;
+        }
     }
-    // Exclusive rename leaves any app installed concurrently in place.
-    stage.rename_bundle(backup, &parent, name, false)?;
+    stage.sync()?;
+    parent.sync()?;
     Ok(Some(root.join(name)))
 }
 
@@ -1820,6 +1972,14 @@ pub(crate) fn run_mac_update_marker_cli(args: &[String]) -> i32 {
         Some("swap-bundles") if args.len() == 4 => {
             mac_swap_bundles(Path::new(&args[1]), &args[2], &args[3])
                 .inspect_err(|e| eprintln!("atomic bundle exchange: {e}")).is_ok()
+        }
+        Some("rename-bundles") if args.len() == 4 => {
+            mac_rename_bundles(Path::new(&args[1]), &args[2], &args[3])
+                .inspect_err(|e| eprintln!("journaled bundle rename: {e}")).is_ok()
+        }
+        Some("recover-missing") if args.len() == 2 => {
+            recover_missing_mac_bundle(Path::new(&args[1]))
+                .inspect_err(|e| eprintln!("recover bundle: {e}")).is_ok()
         }
         Some("write-state") if args.len() == 5 => {
             write_mac_update_state_marker(Path::new(&args[1]), &args[2], &args[3], &args[4])
@@ -2133,6 +2293,94 @@ mod mac_update_tests {
     }
 
     #[test]
+    fn mac_preflight_selects_recovery_runner_or_refuses_unsafe_volume() {
+        crate::testsandbox::with_sandbox("mac-update-preflight", &["U King.app"], |root| {
+            let app = root.join("U King.app");
+            let stage = mac_stage_root(root).unwrap();
+            assert_eq!(mac_update_preflight(&app, &stage, |_| Ok(true)).unwrap().script(), ("swap.sh", "exchange"));
+            assert_eq!(mac_update_preflight(&app, &stage, |_| Ok(false)).unwrap().script(),
+                ("replace.sh", "journaled-rename"));
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(mac_update_preflight(&app, &stage, |_| Ok(false)), Err(MAC_MANUAL_UPDATE.into()));
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(mac_update_preflight(&app, &stage, |_| panic!("unsafe stage must stop preflight")),
+                Err(MAC_MANUAL_UPDATE.into()));
+            assert!(!stage.join("swap.sh").exists());
+            assert!(!stage.join("replace.sh").exists());
+        });
+    }
+
+    #[test]
+    fn mac_journaled_rename_rolls_back_and_relaunches_without_exchange() {
+        crate::testsandbox::with_sandbox("mac-update-journaled-rename", &[], |root| {
+            let app = root.join("U King.app");
+            let stage = mac_stage_root(root).unwrap();
+            let helper = stage.join("marker-helper");
+            fixture_bundle(&app, "old", "exit 0");
+            fixture_bundle(&stage.join("staged.app"), "new", &format!(r#"
+[ "$2" != swap-bundles ] || exit 99
+if [ "$2" = write-state ] && [ "$4" = .ready ]; then
+  test "$(cat "$3/edition")" = new || exit 98
+  test -f "${{3%/*}}"/.U-King.update.*/.swapping || exit 98
+  touch "${{3%/*}}/new-was-installed"
+  exit 1
+fi
+exec "{}" "$@"
+"#, helper.display()));
+            let mut cmd = swap_without_override(&app, &stage, r#"
+test "$(cat "$2/edition")" = old && touch "$2/relaunched"
+"#);
+            let (_, mode) = mac_update_preflight(&app, &stage, |_| Ok(false)).unwrap().script();
+            cmd.args(["", mode]);
+            let out = output_with_timeout(cmd, 20).unwrap();
+            assert!(!out.status.success());
+            assert!(root.join("new-was-installed").exists());
+            assert_eq!(std::fs::read_to_string(app.join("edition")).unwrap(), "old");
+            assert!(app.join("relaunched").exists());
+            assert_eq!(std::fs::read_to_string(stage.join("previous.app/edition")).unwrap(), "old");
+            assert_eq!(std::fs::read_to_string(stage.join("rejected.app/edition")).unwrap(), "new");
+            assert!(take_mac_swap_failure(&app).unwrap().1.contains("could not write update confirmation marker"));
+        });
+    }
+
+    #[test]
+    fn mac_journal_recovers_old_bundle_if_stopped_between_renames() {
+        use std::ffi::OsStr;
+        crate::testsandbox::with_sandbox("mac-update-rename-interrupted", &["U King.app"], |root| {
+            let app = root.join("U King.app");
+            std::fs::write(app.join("edition"), "old").unwrap();
+            let stage = mac_stage_root(root).unwrap();
+            let parent_dir = mac_update_parent(&app).unwrap();
+            let stage_dir = parent_dir.child(stage.file_name().unwrap(), false).unwrap();
+            let leaf = app.file_name().unwrap().to_str().unwrap();
+            let journal = MacSwapJournal::JournaledRename { leaf: leaf.into() };
+            write_mac_swap_journal(&parent_dir, &stage_dir, &journal).unwrap();
+            parent_dir.move_bundle_to_vacant(OsStr::new(leaf), &stage_dir, OsStr::new("previous.app")).unwrap();
+            assert!(!app.exists());
+            assert_eq!(recover_missing_mac_bundle(&stage).unwrap(), Some(app.clone()));
+            assert_eq!(std::fs::read_to_string(app.join("edition")).unwrap(), "old");
+        });
+    }
+
+    #[test]
+    fn mac_swap_early_permission_failure_marks_and_relaunches_old_bundle() {
+        crate::testsandbox::with_sandbox("mac-update-stage-permissions", &[], |root| {
+            let app = root.join("U King.app");
+            let stage = mac_stage_root(root).unwrap();
+            let helper = stage.join("marker-helper");
+            fixture_bundle(&app, "old", &format!(r#"exec "{}" "$@""#, helper.display()));
+            let cmd = swap_without_override(&app, &stage, r#"touch "$2/relaunched""#);
+            std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let out = output_with_timeout(cmd, 10).unwrap();
+            assert!(!out.status.success());
+            assert!(app.join("relaunched").exists());
+            assert!(take_mac_swap_failure(&app).unwrap().1.contains("unsafe Mac update directory"));
+            assert!(!mac_update_state(&app, ".log").exists());
+        });
+    }
+
+    #[test]
     fn mac_swap_writes_ready_with_new_helper_when_old_lacks_marker_cli() {
         crate::testsandbox::with_sandbox("mac-update-cross-version", &[], |root| {
             let app = root.join("U King.app");
@@ -2336,13 +2584,14 @@ pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_count: Option<usize
     let (app, parent) = mac_app_bundle().inspect_err(fail)?;
     let root = mac_stage_root(&parent).inspect_err(fail)?;
     let result = (|| {
+        let mode = mac_update_preflight(&app, &root, crate::fs::confined::Directory::supports_bundle_exchange)?;
         let trusted_team = trusted_mac_signing_team(&app, deadline)?;
         let staged_app = download_new_mac_app(&root, &info, trusted_team.as_deref(), deadline, progress)?;
         if std::time::Instant::now() >= deadline { return Err("Mac 更新超时".into()); }
         reject_new_terminal_sessions(ack_terminal_count)?;
         progress("swap", 0);
         let snapshot_written = crate::term::snapshot_sessions(&uking_home().join("term-snapshot.json"));
-        let applied = spawn_mac_swap(&app, &root, &staged_app, &info.latest);
+        let applied = spawn_mac_swap(&app, &root, &staged_app, &info.latest, mode);
         if applied.is_ok() {
             keep_terminal_update_until_exit_or_unfreeze(&mut terminal_update);
         } else if snapshot_written {

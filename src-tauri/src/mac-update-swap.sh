@@ -14,6 +14,7 @@ WAIT_TICKS=$8
 CONFIRM_TICKS=${9:-150}
 # The optional tenth argument is used only by integration tests.
 HELPER_OVERRIDE=${10:-}
+MODE=${11:-exchange}
 BAK="$ROOT/previous.app"
 LOG="$STATE.log"
 TOKEN=${ROOT##*/}
@@ -29,15 +30,7 @@ private_log_or_missing() {
   [ ! -L "$1" ] && { [ ! -e "$1" ] || { [ -f "$1" ] && private_node "$1" && [ "$(/usr/bin/stat -f '%l' "$1")" = 1 ]; }; }
 }
 
-[[ "$TOKEN" =~ ^\.U-King\.update\.[0-9]+\.[0-9]+$ ]] &&
-  [ "${ROOT%/*}" = "${APP%/*}" ] &&
-  [ "$STATE" = "${APP%/*}/.${APP##*/}.uking-update" ] &&
-  [ -d "$ROOT" ] && private_node "$ROOT" &&
-  private_log_or_missing "$LOG" || exit 1
-
 log() { printf '[%s] %s\n' "$(date -u +%FT%TZ)" "$*"; }
-exec >> "$LOG" 2>&1 || exit 1
-trap 'log "swap exit=$?"' EXIT
 
 # Bound external commands so a blocked LaunchServices or copy cannot stall recovery.
 run_bounded() {
@@ -109,6 +102,47 @@ failed() {
   fi
 }
 
+# An early permission failure must not execute a helper from an unsafe stage.
+trusted_stage=0
+finish() {
+  local status=$?
+  if [ "$status" -ne 0 ]; then
+    if [ ! -e "$APP" ] && [ "$trusted_stage" -eq 1 ] && [ "$MODE" = journaled-rename ]; then
+      run_marker_helper run_bounded "$NEW" recover-missing "$ROOT" || log "could not restore previous bundle"
+    fi
+    if [ -d "$APP" ]; then
+      run_bounded 75 "$OPEN" -n "$APP" || log "installed bundle launch failed"
+    fi
+  fi
+  log "swap exit=$status"
+}
+trap finish EXIT
+
+if ! { [[ "$TOKEN" =~ ^\.U-King\.update\.[0-9]+\.[0-9]+$ ]] &&
+       [ "${ROOT%/*}" = "${APP%/*}" ] &&
+       [ "$STATE" = "${APP%/*}/.${APP##*/}.uking-update" ] &&
+       [ -d "$ROOT" ] && private_node "$ROOT" &&
+       private_log_or_missing "$LOG"; }; then
+  reason="unsafe Mac update directory or log"
+  log "$reason"
+  run_marker_helper run_bounded "$APP" write-state "$APP" .failed "$TARGET" "$reason" ||
+    log "could not save failure marker"
+  exit 1
+fi
+trusted_stage=1
+if ! exec >> "$LOG" 2>&1; then
+  failed "could not open update log"
+  exit 1
+fi
+
+replace_bundle() {
+  if [ "$MODE" = journaled-rename ]; then
+    run_marker_helper run_bounded "$NEW" rename-bundles "$APP" "$TOKEN" "$2"
+  else
+    run_marker_helper run_bounded "$NEW" swap-bundles "$APP" "$TOKEN" "$1"
+  fi
+}
+
 try_move() {
   local attempt
   for attempt in 1 2 3 4 5; do
@@ -173,25 +207,21 @@ rollback() {
   fi
   # Prepare the restoration while APP is still present, then exchange atomically.
   if ! run_bounded 150 /usr/bin/ditto "$BAK" "$ROOT/restore.app" ||
-     ! run_marker_helper run_bounded "$NEW" swap-bundles "$APP" "$TOKEN" restore.app; then
-    failed "atomic rollback failed; backup remains at $BAK"
+     ! replace_bundle restore.app restore.app; then
+    failed "$1. Rollback failed. Check backup at $BAK"
     return 1
   fi
-  if ! try_move "$ROOT/restore.app" "$ROOT/rejected.app"; then
+  if [ "$MODE" = exchange ] && ! try_move "$ROOT/restore.app" "$ROOT/rejected.app"; then
     log "rejected bundle remains at $ROOT/restore.app"
   fi
   /bin/rm -f "$ROOT/.swapping" || log "could not clear swap recovery marker"
   log "rollback restored previous bundle"
-  # Only relaunch the restored bundle once the failed updated process is confirmed gone,
-  # so single-instance lock contention cannot silently bounce the old bundle away.
+  # Check again after restoring so single-instance contention is reported before the relaunch attempt.
   if [ "$launch_attempted" -eq 1 ]; then
     if [ "$stopped_ok" -eq 0 ] || ! stop_updated_processes; then
-      failed "previous bundle restored; updated process did not exit before relaunch"
+      failed "$1. Previous bundle restored, but could not confirm that the updated process exited"
       return 1
     fi
-  fi
-  if ! run_bounded 75 "$OPEN" -n "$APP"; then
-    log "previous bundle restored; launch failed"
   fi
 }
 
@@ -208,22 +238,28 @@ done
 
 if [ ! -d "$NEW" ] || [ ! -d "$APP" ]; then
   failed "staged or installed bundle missing"
-  if [ -d "$APP" ]; then run_bounded 75 "$OPEN" -n "$APP"; fi
   exit 1
 fi
 if ! probe_marker_helper "$NEW"; then
-  log "verified staged bundle lacks the required marker helper; installed bundle unchanged"
-  run_bounded 75 "$OPEN" -n "$APP"
+  failed "verified staged bundle lacks the required marker helper; installed bundle unchanged"
   exit 1
 fi
-# Preserve the verified staged bundle as a runnable recovery entry. At exchange,
-# previous.app becomes the old bundle in the same syscall that installs the new one.
-log "preparing atomic exchange"
-if [ -e "$BAK" ] || [ -L "$BAK" ] ||
-   ! run_bounded 150 /usr/bin/ditto "$NEW" "$BAK" ||
-   ! run_marker_helper run_bounded "$NEW" swap-bundles "$APP" "$TOKEN" previous.app; then
-  failed "atomic install failed; installed bundle kept in place"
-  run_bounded 75 "$OPEN" -n "$APP"
+# Keep staged.app runnable for manual recovery until the new version confirms startup.
+# Exchange prepares previous.app in place. Journaled rename reserves it for the old bundle.
+case "$MODE" in
+  exchange) COPY="$BAK" ;;
+  journaled-rename) COPY="$ROOT/incoming.app" ;;
+  *) failed "unknown Mac update mode"; exit 1 ;;
+esac
+log "preparing $MODE"
+if [ -e "$BAK" ] || [ -L "$BAK" ] || [ -e "$COPY" ] || [ -L "$COPY" ] ||
+   ! run_bounded 150 /usr/bin/ditto "$NEW" "$COPY" ||
+   ! replace_bundle previous.app incoming.app; then
+  if [ "$MODE" = journaled-rename ] && [ -d "$BAK" ] && [ -d "$APP" ] && [ ! -e "$COPY" ]; then
+    rollback "could not complete journaled install"
+  else
+    failed "could not install updated bundle"
+  fi
   exit 1
 fi
 if ! probe_marker_helper "$APP"; then
