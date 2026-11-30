@@ -5,6 +5,38 @@
 > 版本号四处同步：`src/version.ts` / `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml`，
 > 外加官网下发的更新说明（自升级判据）。
 
+## 1.5.0（2026-11-30）
+
+这版是**新手闭环**：在阿里云 Windows Server 2022（1024×768、全新系统）上从双击 exe 一路走到
+「第一次对话」，把挡住小白的四处 P0 与四处 P1 按截图证据逐条修掉（`be4fc0c`）。
+
+- **「一键全安装」不再弹四选一**（P0-1，违反「不做选择题」）。进装机页 / 点「一键安装」直接
+  `startInstallAll()`，四个工具一次装齐；技术清单收进顶部「高级：逐个选装」，老手仍可自选。
+  装完**强制实测 Claude Code**：`testAndConclude(fromInstallAll)` 在 `!testedClaude` 时不许离开
+  向导（「未检测到可用的 Claude Code」并给重试），`finishInstallAll()` 把 `"claude"` 强制并进
+  `requiredIds` / `testTargets`。
+- **余额口径统一**（P0-2）。new-api 新建 Key 的初始 `remain_quota` 是 1 token（≈¥0.000002），旧口径
+  `tokens > 0` 让新机器同时拿到绿勾「余额已可用」和红字「余额偏低」。现在 `device::balance_flags`
+  是 `(charged, low_balance)` 的唯一判据：`charged = tokens >= MIN_CHARGED_TOKENS`（100 token），
+  `low_balance` 只在 `charged` 之上才有意义（¥0.5 门槛，实测挡住客户的那次预扣是 ¥0.358）；
+  余额文案只在 `format_balance_text` 一处拼，未充值显示 ¥0.00 与「充值开通」。
+- **失败态说人话**（P0-3）。上游原始英文（`HTTP 403 … new_api_error`）不再直出：按余额不足 / Key
+  没填对 / 网络波动分层给中文下一步，原始报错收进「查看技术详情」，并补「立即充值」出口；
+  `Wizard::humanizeErr` 同一套口径。文案里的按钮名与实际渲染文案对齐（「一键安装」/「一键接通」）。
+- **本轮计费归属按真实上游判定**。`providers::turn_billing_source` 先看注入 env，再看
+  `[model_providers.<selected>]` 块的 `base_url` / bearer（不再被顶层 `openai_base_url` 或保留的
+  OAuth 带偏），最后看本地代理路由 `codex_proxy::active_proxy_billing`——代理跑自定义上游 / 自填 Key
+  时判 `"other"`，第三方 provider 欠费不会再误弹设备钱包充值。计费随事件传给前端，前端不再拿页面
+  快照猜本轮账单归谁。
+- **工作台黄条装好即刷新**（P0-4）。`checkReady` 原先只在挂载时跑一次，装好 Claude Code 后仍显示
+  「还没装」直到重启。现在 `App` 在栈刷新后广播 `uking:stack-updated`，`ChatPanel` 监听并重查；
+  云机实测 `runtime.stack.inspect` 已是 `claude.found=true` 而界面还在说谎，即此因。
+- **1024×768 下向导按钮被裁**（P1）：向导态占满高度、内部滚动，底部按钮不再落到屏幕外。
+- **术语减负**：新手界面不再一上来就抛「驱动 / 端点 / provider」，只说「用哪个 AI」与「去充值」。
+- 结构：`installer::codex_home_dir` 下沉公共层，`codex_proxy` 写配置与 `providers` 判计费看同一份
+  目录（顺带补上隔离测试可能读到真实 `~/.codex` 的缺口）。耦合闸门 +1 条
+  （`providers → codex_proxy`，只读查询），理由已记进 `scripts/module-coupling-baseline.json`。
+
 ## 1.4.17（2026-11-29）
 
 1.4.16 仅打了 GitHub tag/Release，未推送到自升级通道；本次连同其后的两条高危修复与官网版权入口合并为 1.4.17 正式推送给全量用户。
