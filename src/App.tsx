@@ -379,6 +379,7 @@ export function App() {
     const t = raw.filter((x) => !x.hidden);
     setTools(t);
     setDriver(d);
+    window.dispatchEvent(new Event("uking:stack-updated"));
     if (!landed.current) {
       landed.current = true;
       // 首页落点（2026-09-29 改，首页改版第 1 步）：不再按「首次/回访」「装没装」分流，
@@ -950,21 +951,13 @@ export function App() {
   // 接入改成显式可还原入口。铁律（CLAUDE.md 第 10 条）：绝不抢、不挤占用户自己的 Key。
   const usingOwnKey = !!(driver?.claude_own_key || driver?.codex_own_key);
 
-  // 装机向导页（tab==="setup"）此前进页面不会自动开始向导，要再点一次「一键全安装/
-  // 逐个选装」按钮才出向导（生手引导审计定案窟窿②）。这里补一个「进页面自动拉起」：
-  // 仅当**一个 AI 工具都没装**（复用 setupState.next_step === "install_tool"——onStatusAction
-  // 上面那条已经在用同一个信号判断「该不该去装」，是现成、可靠、后端权威计算好的检测，
-  // 不再自己另发明一套判断）时才自动拉起，且走「逐个选装」（startWizard，preselect: null）
-  // 而不是「一键全装」——自动触发不该替用户选激进路径。
-  // 🔴 防重复拉起：setup 页的向导没有关闭按钮，用户手动关不掉；因此这里 effect 依赖只放
-  // `tab`，只在「每次进入 setup 页」判一次——wizard 一旦从 null 变非 null（不论是这里自动
-  // 拉起的，还是用户手动点按钮拉起的），guard `if (wizard) return` 就会挡住后续任何重复
-  // 触发，不会出现「向导刚被用户操作又被这条 effect 重置」的情况。
+  // 装机向导页（tab==="setup"）进入且一个 AI 工具都没装时自动拉起「一键全安装」
+  // （默认给最好，不再让小白面对 4 选 1 技术清单；老手仍可点顶部「高级：逐个选装」）。
   useEffect(() => {
     if (tab !== "setup") return;
     if (wizard) return;
     if (setupState?.next_step !== "install_tool") return;
-    startWizard();
+    startInstallAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
 
@@ -975,9 +968,10 @@ export function App() {
       setTab("manage");
     } else if (setupState.next_step === "config_driver") {
       setTab("manage");
+      applyXiapan();
     } else if (setupState.next_step === "install_tool") {
       setTab("setup");
-      startWizard();
+      startInstallAll();
     }
   };
 
@@ -1113,7 +1107,7 @@ export function App() {
               {deviceKey && !deviceKey.charged && !usingOwnKey && (
                 <div className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-warning-500/30 bg-warning-500/[0.08] px-4 py-2 text-[12px] text-warning-700 dark:text-warning-400">
                   <span className="min-w-0 flex-1 font-medium">
-                    {tr("内置额度还是 0：充个值马上就能开始聊（¥20 起，¥1 = 50 万 tokens）。")}
+                    {tr("内置额度还是 0：充个值马上就能开始聊（支持 ¥1 起体验，¥1 = 50 万 tokens）。")}
                   </span>
                   <button
                     onClick={() => openRechargeAndWatch(deviceKey.recharge_url)}
@@ -1125,10 +1119,12 @@ export function App() {
               )}
               <div className="min-h-0 flex-1">
                 <UWorkspace
+                  visible={tab === "workbench"}
                   onToast={flash}
                   pendingChatPrompt={pendingChatPrompt}
                   onConsumedChat={() => setPendingChatPrompt(null)}
-                  onInstallClaude={startWizard}
+                  onInstallClaude={startInstallAll}
+                  onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)}
                   paneMode="chat"
                 />
               </div>
@@ -1194,11 +1190,13 @@ export function App() {
         )}
 
         {/* 非 TUI 页面（manage/codex/myai/setup）：条件渲染，无 PTY 不需保活 */}
-        {tab !== "terminal" && tab !== "workbench" && !isTuiAppId(tab) && (
+        {tab !== "terminal" && tab !== "workbench" && !isTuiAppId(tab) && (() => {
+          const setupWizardFullHeight = tab === "setup" && !!wizard;
+          return (
         <main className={cn(
           "flex-1 min-w-0",
-          selfHeightTab ? "min-h-0 flex flex-col" : "overflow-y-auto",
-          selfHeightTab ? (short ? "p-1.5" : "p-3") : (short ? "px-4 py-3" : "px-6 py-6"),
+          selfHeightTab || setupWizardFullHeight ? "min-h-0 flex flex-col overflow-hidden" : "overflow-y-auto",
+          selfHeightTab ? (short ? "p-1.5" : "p-3") : setupWizardFullHeight ? (short ? "px-4 py-3" : "px-6 py-4") : (short ? "px-4 py-3" : "px-6 py-6"),
         )}>
           {/* 主体宽度 max-w-4xl(896px) → max-w-5xl(1024px)（测试报告 #012：「大块留白」）。
               1920 宽屏上 896px 的正文两侧各空 400 多像素，而侧栏才 208px ——
@@ -1206,7 +1204,15 @@ export function App() {
               不敢一步放到 6xl：这些页面的卡片是按窄栏排的，太宽会让每行字长到读不下去。
               例外：AI 设置页（manage）供应商卡改按 minmax(280px) 自适应列数，需要更宽的外壳
               才能在宽屏下排够三列，所以单独放宽到 max-w-6xl（见方案文档第⑦步）。 */}
-          <div className={selfHeightTab ? "flex-1 min-h-0 flex flex-col" : tab === "manage" ? "max-w-6xl mx-auto space-y-6" : "max-w-5xl mx-auto space-y-6"}>
+          <div className={
+            selfHeightTab
+              ? "flex-1 min-h-0 flex flex-col"
+              : setupWizardFullHeight
+                ? "max-w-5xl w-full mx-auto flex-1 min-h-0 flex flex-col gap-3"
+                : tab === "manage"
+                  ? "max-w-6xl mx-auto space-y-6"
+                  : "max-w-5xl mx-auto space-y-6"
+          }>
             {/* 🔴 状态条也在边界外过：它渲染升级状态 / 装机引导 / 充值提醒，全是后端数据驱动，
                 而它在每一页顶部常驻 —— 崩一次就是整屏。它跟下面的页边界必须分开：
                 合在一起的话，状态条炸会把当前页一起吃掉，等于半径没压。 */}
@@ -1219,7 +1225,7 @@ export function App() {
               setupState={
                 tab === "localllm" || tab === "feedback" || tab === "xiapan" || tab === "skills"
                   ? null
-                  : tab === "myai"
+                  : tab === "myai" || tab === "toolhub"
                     ? setupState?.next_step === "recharge" || setupState?.clawx_needs_xiapan
                       ? setupState
                       : null
@@ -1448,16 +1454,20 @@ export function App() {
                     }}
                     onGoToolhub={() => setTab("toolhub")}
                     onGoWorkbench={() => setTab("workbench")}
+                    onRecharge={(url) => openRechargeAndWatch(url ?? deviceKey?.recharge_url)}
                   />
                 )}
-                <ToolMarket tools={tools} onOpen={openTool} onLaunch={launchTool} onRepairClawx={(t) => void openTool(t, true)} clawxBusy={!!clawxProgress} />
+                {!wizard && (
+                  <ToolMarket tools={tools} onOpen={openTool} onLaunch={launchTool} onRepairClawx={(t) => void openTool(t, true)} clawxBusy={!!clawxProgress} />
+                )}
               </>
             )}
             </Suspense>
             </PanelBoundary>
           </div>
         </main>
-        )}
+          );
+        })()}
       </div>
 
       {providerMgr && (
@@ -1654,7 +1664,7 @@ function StatusLine({
     // 充值是「开始使用前最后一步」—— 用红色预警，不再像普通装机提示那样低调。
     const recharge = setupState!.next_step === "recharge";
     const actionLabel =
-      setupState!.next_step === "install_tool" ? t("开始装机") : setupState!.next_step === "config_driver" ? t("去配驱动") : t("立即充值");
+      setupState!.next_step === "install_tool" ? t("一键安装") : setupState!.next_step === "config_driver" ? t("一键接通") : t("立即充值");
     return (
       <div
         className={cn(
@@ -1787,7 +1797,7 @@ function DriverBar({
   const lowBalance = !!deviceKey?.low_balance;
 
   return (
-    <section className="flex flex-wrap items-center gap-4 rounded-card border border-white/[0.10] bg-bg-2 px-5 py-4 shadow-card animate-fade-in">
+    <section className="shrink-0 flex flex-wrap items-center gap-4 rounded-card border border-white/[0.10] bg-bg-2 px-5 py-4 shadow-card animate-fade-in">
       <span className="grid place-items-center w-10 h-10 rounded-lg bg-accent text-white shrink-0">
         <Wand2 size={18} />
       </span>
@@ -1826,7 +1836,7 @@ function DriverBar({
               ) : deviceKey.charged ? (
                 <span className="text-accent">{t("虾盘云已开通")}</span>
               ) : (
-                <span className="text-red-300">{t("余额不足，请充值")}</span>
+                <span className="text-ink-3">{t("未充值（软件免费，对话前充值）")}</span>
               )
             ) : (
               <span className="text-ink-4">{t("内置 Key 检测中…")}</span>
@@ -1851,10 +1861,10 @@ function DriverBar({
         </button>
         <button
           onClick={onStart}
-          className="inline-flex items-center gap-2 px-4 h-10 rounded-lg border border-white/[0.10] text-ink-1 text-[12px] font-medium hover:bg-white/[0.04] transition-colors"
+          className="inline-flex items-center gap-1.5 px-3.5 h-10 rounded-lg border border-white/[0.08] text-ink-3 text-[12px] font-medium hover:text-ink-1 hover:bg-white/[0.04] transition-colors"
         >
           <Sparkles size={13} />
-          {t("逐个选装")}
+          {t("高级：逐个选装")}
         </button>
       </div>
     </section>

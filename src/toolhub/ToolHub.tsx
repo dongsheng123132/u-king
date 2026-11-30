@@ -63,7 +63,6 @@ import {
   Plus,
   Loader2,
   RefreshCw,
-  Rocket,
   Settings2,
   Sparkles,
   Stethoscope,
@@ -1117,15 +1116,6 @@ export function ToolHub({
                   {tr("不用懂配置，按下面三步点一下就能直接开始用")}
                 </p>
               </div>
-              {!stepInstallDone && (
-                <button
-                  data-testid="toolhub-go-setup"
-                  onClick={onGoSetup}
-                  className="inline-flex items-center gap-1.5 px-4 h-9 rounded-xl bg-accent text-white text-[13px] font-semibold hover:bg-accent-600 shadow-sm shrink-0 transition-colors"
-                >
-                  <Rocket size={14} /> {tr("一键装好推荐组合")}
-                </button>
-              )}
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
               {/* Step 1: 一键安装 */}
@@ -1153,6 +1143,7 @@ export function ToolHub({
                 </div>
                 {!stepInstallDone && (
                   <button
+                    data-testid="toolhub-go-setup"
                     onClick={onGoSetup}
                     className="w-full inline-flex items-center justify-center gap-1.5 h-8 rounded-lg bg-accent text-white text-[12px] font-semibold hover:bg-accent-600 transition-colors"
                   >
@@ -1184,7 +1175,7 @@ export function ToolHub({
                         ? tr("已检测到自有账号 / Key，免充值")
                         : stepPayDone
                           ? (balanceLabel ? tr("余额充足 · {bal}", { bal: balanceLabel }) : tr("已开通内置额度"))
-                          : tr("免填密钥，¥20 起按量即用")}
+                          : tr("免填密钥，支持 ¥1 起体验，按量即用")}
                     </div>
                   </div>
                 </div>

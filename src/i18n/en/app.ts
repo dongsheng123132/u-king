@@ -231,4 +231,11 @@ export const app: Record<string, string> = {
   // 「并行调试实例」常驻条（--allow-multi-instance 起第二个 U-King 时）。见 src-tauri/src/instance.rs
   "这是并行调试实例（第二个 U-King）—— 界面、终端、工作目录跟第一个完全一样，但定时任务、技能包同步、Codex 代理自愈都由第一个负责，这里不重复跑；这里新建的任务和对话续接不会保存。":
     "This is a parallel debug instance (a second U-King). The UI, terminals and working folder are identical to the first one, but scheduled automations, skill-pack sync and Codex proxy self-heal are owned by the first instance and are not run twice here. Tasks and chat-resume ids created here are not saved.",
+
+  // 2026-11-30 新手闭环与文案对齐
+  "内置额度还是 0：充个值马上就能开始聊（支持 ¥1 起体验，¥1 = 50 万 tokens）。":
+    "Built-in credit is still 0: top up to start chatting right away (from ¥1 to try, ¥1 = 500k tokens).",
+  "一键接通": "Connect now",
+  "未充值（软件免费，对话前充值）": "Not topped up yet (app is free; top up before chatting)",
+  "高级：逐个选装": "Advanced: pick individually",
 };

@@ -208,4 +208,25 @@ export const panels: Record<string, string> = {
   "缓存写 {n} tokens": "Cache write {n} tokens",
   "本轮文件（{n}）": "Files this turn ({n})",
   "执行中": "Running",
+
+  // 2026-11-30 报错路径对齐 + 折叠技术详情
+  "你的余额还剩 ¥{remain}，而这一次要预留 ¥{need}。发请求前上游要先按「最多可能用掉多少」冻结一笔，所以余额见底时会一条都发不出去。去「AI 设置 → 账号 · 充值」充值（支持 ¥1 起体验）；充完这条消息重发一次即可。":
+    "Your remaining balance is ¥{remain}, while this request needs ¥{need} pre-authorized. The upstream holds an upper-bound estimate before sending, so very low balances get blocked. Go to “AI Settings → Account · Top Up” (from ¥1), then resend this message.",
+  "发请求前上游要先按「最多可能用掉多少」冻结一笔，所以余额见底时会一条都发不出去。去「AI 设置 → 账号 · 充值」充值（支持 ¥1 起体验）；充完这条消息重发一次即可。":
+    "The upstream holds an upper-bound estimate before sending, so very low balances get blocked. Go to “AI Settings → Account · Top Up” (from ¥1), then resend this message.",
+  "去「AI 设置 → 账号 · 充值」充值（支持 ¥1 起体验），充完这条消息重发一次就行。":
+    "Go to “AI Settings → Account · Top Up” (from ¥1), then resend this message.",
+  "⚠️ {agent} 这一轮没跑成，但**不是没装好，也不用重装**。\n\n可以按顺序试：\n1. 隔一会儿重发一次 —— 多半是上游一时没接住；\n2. 还不行就在顶栏「换模型」换成 DeepSeek Flash 再发；\n3. 都不行就点上方「技术支持」，展开下方「查看技术详情」把原文发给我们。":
+    "⚠️ {agent} didn't finish this turn, **not because of a broken install — no need to reinstall**.\n\nTry in order:\n1. Wait a moment and resend — usually a brief upstream hiccup;\n2. Switch to DeepSeek Flash from the model menu and try again;\n3. If it still fails, click “Support” above, expand “View technical details” below, and send us the raw error.",
+  "⚠️ 这一轮对话没跑成，请稍后重试，或展开下方「查看技术详情」查看原始报错。":
+    "⚠️ This turn didn't complete. Please retry in a moment, or expand “View technical details” below for the raw error.",
+  "这一轮走的是你自己的账号 / 第三方供应商，请前往对应服务商后台查看或补充额度；如果想改用内置虾盘云，可在「AI 设置」里一键切换。":
+    "This turn used your own account or a third-party provider — please check or top up credit on that provider's dashboard. To use built-in Xiapan Cloud instead, switch in “AI Settings”.",
+  "当前账户余额不够预扣本次请求，请先在「AI 设置」确认正在使用的供应商并补充额度，充完后重发这条消息即可。":
+    "Your current account balance isn't enough to pre-authorize this request. Check your active provider in “AI Settings”, top up credit, then resend this message.",
+  "当前服务商账户余额用完了": "Current provider account is out of credit",
+  "这一轮走的是你自己的账号 / 第三方供应商，请前往对应服务商后台补充额度；如果想改用内置虾盘云，可在「AI 设置」里一键切换。":
+    "This turn used your own account or a third-party provider — please top up credit on that provider's dashboard. To use built-in Xiapan Cloud instead, switch in “AI Settings”.",
+  "请先在「AI 设置」确认正在使用的供应商并补充额度，充完后重发这条消息即可。":
+    "Check your active provider in “AI Settings”, top up credit, then resend this message.",
 };

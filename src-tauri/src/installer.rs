@@ -3065,6 +3065,19 @@ pub fn user_home_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
+/// Codex 配置目录：优先尊重非空 `CODEX_HOME`，否则回退 `~/.codex`。
+///
+/// 代理配置读写（codex_proxy）与计费归属判定（providers）必须看同一份目录，
+/// 所以放公共层，两边都来问这里 —— 各抄一份的话，隔离测试里会有一边摸到真实 `~/.codex`。
+pub fn codex_home_dir() -> PathBuf {
+    std::env::var("CODEX_HOME")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_home_dir().join(".codex"))
+}
+
 pub fn hermes_config_dir() -> PathBuf {
     // 沙箱优先（开发机校验时不碰真实配置）。这条是我们自己的，不属于 Hermes 的解析顺序。
     if let Ok(t) = std::env::var("UKING_TEST_HOME") {

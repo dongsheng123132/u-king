@@ -5504,12 +5504,14 @@ async fn get_setup_state() -> SetupState {
         let clawx_needs_xiapan = providers::clawx_needs_xiapan();
 
         // 决定下一步：装工具 → 配驱动 → 充值 → 完成
+        // 文案里的按钮名必须和前端实际渲染的按钮一致（点「一键安装」/「一键接通」），
+        // 不然小白照着找不到那个按钮 —— 文案说「点这里」，界面上写的是「去配驱动」。
         let (next_step, hint) = if !has_tool {
-            ("install_tool", "还没装 AI 工具，点「开始向导」一键装 Claude Code / Codex")
+            ("install_tool", "还没装好 AI，点「一键安装」自动装好 Claude Code 并接通网络")
         } else if !has_driver {
-            ("config_driver", "工具装好了，但底层驱动还没配 —— 现在 claude/codex 会连不上！点这里配国内驱动")
+            ("config_driver", "AI 工具装好了，点「一键接通」连上国内加速网络即可开始用")
         } else if !charged {
-            ("recharge", "驱动配好了，但虾盘云余额不足。充值补足后就能聊天、写代码、画图")
+            ("recharge", "AI 已装好并接通，充点余额就能开始聊天、写代码、画图")
         } else {
             ("done", "一切就绪，claude / codex 可以直接用")
         };

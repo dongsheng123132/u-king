@@ -30,10 +30,10 @@ fn dirs_home() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// ~/.codex/config.toml（尊重 CODEX_HOME）。
+/// ~/.codex/config.toml（尊重 CODEX_HOME）。目录解析下沉在公共层 `installer::codex_home_dir`
+/// —— 计费判定（providers）也要看同一份配置，不能两边各抄一份。
 fn codex_config_path() -> PathBuf {
-    let home = std::env::var("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|_| dirs_home().join(".codex"));
-    home.join("config.toml")
+    crate::installer::codex_home_dir().join("config.toml")
 }
 fn codex_backup_path() -> PathBuf {
     codex_config_path().with_extension("toml.uking-codexproxy-bak")
@@ -119,6 +119,37 @@ fn can_direct(route: &CodexRoute) -> bool {
 /// **兜底端点各留各的** —— codex 这条空了回退虾盘云，claude 那条空了直接报错。
 fn to_chat_endpoint(base: &str) -> String {
     crate::installer::to_chat_completions_url(base).unwrap_or_else(|| XIAPAN_CHAT.into())
+}
+
+/// 判定本地代理路由（`uking-local-proxy`）实际计费归属：
+/// 与 `spawn_proxy_with` 同一份 `(upstream, key)` 口径——只有真实上游是虾盘云且凭据就是当前设备 Key 才算 `"xiapan"`，
+/// 自定义第三方上游或自填 Key 一律算 `"other"`，读不到路由文件时保守返回 `"unknown"`。
+pub(crate) fn proxy_route_billing(route: Option<&CodexRoute>, device_key: Option<&str>) -> &'static str {
+    let Some(r) = route else {
+        return "unknown";
+    };
+    let dev = device_key.map(str::trim).filter(|k| !k.is_empty());
+    if r.kind != "custom" {
+        return if dev.is_some() { "xiapan" } else { "unknown" };
+    }
+    let upstream = to_chat_endpoint(&r.base_url);
+    if !crate::providers::is_xiapan_endpoint(&upstream) {
+        return "other";
+    }
+    let custom_key = r.key.trim();
+    if custom_key.is_empty() {
+        return if dev.is_some() { "xiapan" } else { "unknown" };
+    }
+    if dev == Some(custom_key) {
+        "xiapan"
+    } else {
+        "other"
+    }
+}
+
+pub(crate) fn active_proxy_billing(device_key: Option<&str>) -> &'static str {
+    let route = load_route();
+    proxy_route_billing(route.as_ref(), device_key)
 }
 
 /// 代理自己写的日志（`~/.uking/codex-proxy.log`）。代理进程的 stdout/stderr 定向到 null

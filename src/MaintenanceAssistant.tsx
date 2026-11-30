@@ -85,7 +85,8 @@ function judgeBalance(dk: DeviceKey | null): BalanceGate {
   }
   const tokens = Number(b.tokens);
   const cny = typeof b.cny === "number" ? b.cny : null;
-  const emptyByTokens = Number.isFinite(tokens) && tokens <= 0;
+  // 与后端 MIN_CHARGED_TOKENS = 100 及 Wizard.tsx 保持同口径：new-api 新 Key 占位 1 token 视为未充值
+  const emptyByTokens = Number.isFinite(tokens) && tokens < 100;
   const emptyByCny = cny !== null && cny <= 0;
   if (emptyByTokens && (cny === null || emptyByCny)) {
     return { state: "empty", text: b.text || "余额不足" };

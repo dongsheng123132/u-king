@@ -389,4 +389,38 @@ export const onboarding: Record<string, string> = {
     "These AIs share one key and can call each other: run claude -p / codex exec in any terminal to split a big task and merge the results.",
   "装好了，我把你送到「工作台」。先跟它说一句试试：「你好，用中文简单介绍一下你能帮我做什么」——以后想回来点左边「我的 AI」就行。":
     "All set — taking you to the Workbench. Try saying: “Hi, briefly tell me in Chinese what you can help me with.” To come back later, click “My AI” on the left.",
+
+  // 2026-11-30 新手全链路充值引导与技术详情折叠
+  "支持 ¥1 起自定义体验，到账即时": "Custom top-up from ¥1, instant credit",
+  "U-King 已为这台电脑生成专属虾盘云 Key：{key}（硬件指纹，无需注册，已保存在本机 ~/.uking/device.json，重装系统前可备份）。默认余额为 ¥0.00，充值即开通 —— 支持 ¥1 起自定义体验，¥1 = 50 万 token，驱动是 DeepSeek-V4 Pro 满血版。":
+    "U-King generated a dedicated Xiapan Cloud key for this machine: {key} (hardware fingerprint, no sign-up required, saved in ~/.uking/device.json — back it up before reinstalling your OS). Default balance is ¥0.00; top up to activate — custom top-up from ¥1, ¥1 = 500k tokens, powered by DeepSeek-V4 Pro.",
+  "🎉 全部链路打通！配置已生效，现在就能开始用。":
+    "🎉 All checks passed! Configuration is active and ready to use.",
+  "工具和连接都已经配好了，只差最后一步：当前余额不足以发起对话。支持 ¥1 起自定义体验，充完点「我已充好，重新验证」即可开始用。":
+    "Tools and connection are all set — just one last step: your current balance isn't enough to start a chat. Custom top-up starts from ¥1; click “I've topped up, re-verify” once done.",
+  "有链路没通。常见原因：余额不足 / Key 没填对 / 网络波动。":
+    "Some checks failed. Common causes: insufficient balance, wrong API key, or transient network issue.",
+  "立即充值（支持 ¥1 起体验）": "Top up now (from ¥1)",
+  "我已充好，重新验证": "I've topped up, re-verify",
+  "换其他服务": "Switch provider",
+  "已为你打开充值页（支持微信/支付宝，自定义金额最低 ¥1）。付完款回来点「我已充好，重新验证」。":
+    "Opened the top-up page (WeChat Pay / Alipay, custom amount from ¥1). Return and click “I've topped up, re-verify” after payment.",
+  "查看技术详情": "View technical details",
+  "当前账户余额不足以发起对话，充值后即可立即使用（支持 ¥1 起体验）。":
+    "Your current balance isn't enough to start a chat. Top up (from ¥1) to start immediately.",
+  "（内置 Key 余额为 0，首次使用前去「AI 设置」充值即可，支持 ¥1 起体验，¥1 = 50 万 token）":
+    " (Built-in key balance is 0 — top up in “AI Settings” before chatting, from ¥1, ¥1 = 500k tokens)",
+  "自动写入配置未成功": "Automatic configuration write failed",
+  "已接入已装工具（部分跳过：{list}）。": "Configured installed tools (skipped: {list}).",
+  "当前 Key 余额不足以发起对话。请前往对应服务商后台补充额度后点「重新验证」，或更换其他 Key。":
+    "This API key has insufficient balance to start a chat. Top up on your provider's dashboard and click “Re-verify”, or switch keys.",
+  "重新验证": "Re-verify",
+  "必需工具未能写入驱动配置（跳过：{list}）": "Failed to write driver config for required tools (skipped: {list})",
+  "必需工具未能写入驱动配置（{list}）": "Failed to write driver config for required tools ({list})",
+  "驱动配置已尝试写入，但暂时没取到内置驱动定义或本机 Key，无法完成连通验证。请点「重新验证」重试。":
+    "Tried writing driver config, but couldn't load the built-in provider preset or device key to run verification. Click “Re-verify” to retry.",
+  "驱动配置已写入，但当前没有可自动实测的链路。请点「重新验证」或先完成收尾后再打开工具确认。":
+    "Driver config written, but no auto-testable endpoint is available right now. Click “Re-verify” or finish and verify in the tool directly.",
+  "未检测到可用的 Claude Code（上一步安装可能被跳过或未完成），暂时无法进入工作台。请先重试安装后再验证。":
+    "No runnable Claude Code was detected (installation may have been skipped or failed), so the workbench isn't ready yet. Retry installing first, then re-verify.",
 };

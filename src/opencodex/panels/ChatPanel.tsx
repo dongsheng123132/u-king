@@ -84,6 +84,8 @@ type ReadyState = {
    *  见 `providers.rs::delegation_env` —— 客户自己配过就绝不覆盖（产品红线：不许抢登录态）。
    *  只在报错时用得上，但正因为平时不显示，出事时它就是唯一能分清「谁家的 403」的依据。 */
   ownAccount: boolean;
+  /** 本轮计费账户归属：仅 `xiapan` 允许露出内置设备钱包的直达充值入口。 */
+  billing: BillingSource;
 } | null;
 
 /** 「多久没新动静就该提醒一句」。后端的硬死线是 300s（agent/claude.rs::STALL_SECS），
@@ -144,7 +146,7 @@ type ToolItem = {
   isError?: boolean;
   done: boolean;
 };
-type TextItem = { kind: "text"; role: "user" | "assistant"; text: string };
+type TextItem = { kind: "text"; role: "user" | "assistant"; text: string; detail?: string; needRecharge?: boolean };
 type UsageItem = { kind: "usage"; inTok: number; outTok: number; cacheRead: number; cacheWrite: number; costUsd: number; ms: number };
 type Item = TextItem | ToolItem | UsageItem;
 
@@ -188,9 +190,26 @@ const TOOL_LABELS: Record<string, string> = {
  * 它只认参数是字符串字面量的那种调用，拼出来的串对它是隐形的，所以会一路报绿。 */
 export type Humanized = [string, string, Record<string, string | number>?];
 
-export function humanizeError(raw: string, ownAccount = false): Humanized | null {
+export type BillingSource = "xiapan" | "official" | "other" | "unknown";
+
+export function isQuotaErrorText(raw: string): boolean {
+  const s = (raw || "").toLowerCase();
+  return [
+    "quota is not enough",
+    "need quota",
+    "credit balance",
+    "insufficient_quota",
+    "insufficient balance",
+    "余额不足",
+    "quota exceeded",
+  ].some((k) => s.includes(k));
+}
+
+export function humanizeError(raw: string, account: boolean | BillingSource = false): Humanized | null {
   const s = (raw || "").toLowerCase();
   const has = (...keys: string[]) => keys.some((k) => s.includes(k));
+  const billing: BillingSource = account === true ? "official" : account === false ? "unknown" : account;
+  const ownAccount = billing === "official" || billing === "other";
 
   /* 「起都起不来」和「跑起来又挂了」是两件事，处置完全相反 —— 前者才该去重装/重配驱动。
    *
@@ -228,22 +247,47 @@ export function humanizeError(raw: string, ownAccount = false): Humanized | null
     const remain = /remain quota[^0-9¥$]*[¥$]?\s*([0-9.]+)/i.exec(raw)?.[1];
     const need = /need quota[^0-9¥$]*[¥$]?\s*([0-9.]+)/i.exec(raw)?.[1];
     const what = "余额不够发起这一次请求（不是没钱，是不够垫这一次）";
+    if (billing === "official" || billing === "other") {
+      return [
+        what,
+        "这一轮走的是你自己的账号 / 第三方供应商，请前往对应服务商后台查看或补充额度；如果想改用内置虾盘云，可在「AI 设置」里一键切换。",
+      ];
+    }
+    if (billing === "unknown") {
+      return [
+        what,
+        "当前账户余额不够预扣本次请求，请先在「AI 设置」确认正在使用的供应商并补充额度，充完后重发这条消息即可。",
+      ];
+    }
     // 两句分开：取到数字就用带数字那句（最短的解释），取不到就退到通用句。
     // 不把数字拼进字符串 —— 拼出来的串在词典里匹配不到（见 Humanized 的注释）。
     return remain && need
       ? [
           what,
-          "你的余额还剩 ¥{remain}，而这一次要预留 ¥{need}。发请求前上游要先按「最多可能用掉多少」冻结一笔，所以余额见底时会一条都发不出去。去「虾盘云」页充值，充 ¥1 就能解开；充完这条消息重发一次即可。",
+          "你的余额还剩 ¥{remain}，而这一次要预留 ¥{need}。发请求前上游要先按「最多可能用掉多少」冻结一笔，所以余额见底时会一条都发不出去。去「AI 设置 → 账号 · 充值」充值（支持 ¥1 起体验）；充完这条消息重发一次即可。",
           { remain: Number(remain).toFixed(2), need: Number(need).toFixed(2) },
         ]
       : [
           what,
-          "发请求前上游要先按「最多可能用掉多少」冻结一笔，所以余额见底时会一条都发不出去。去「虾盘云」页充值，充 ¥1 就能解开；充完这条消息重发一次即可。",
+          "发请求前上游要先按「最多可能用掉多少」冻结一笔，所以余额见底时会一条都发不出去。去「AI 设置 → 账号 · 充值」充值（支持 ¥1 起体验）；充完这条消息重发一次即可。",
         ];
   }
 
-  if (has("credit balance", "insufficient_quota", "insufficient balance", "余额不足", "quota exceeded"))
-    return ["账户余额用完了", "去「虾盘云」页充值，充完这条消息重发一次就行。"];
+  if (has("credit balance", "insufficient_quota", "insufficient balance", "余额不足", "quota exceeded")) {
+    if (billing === "official" || billing === "other") {
+      return [
+        "当前服务商账户余额用完了",
+        "这一轮走的是你自己的账号 / 第三方供应商，请前往对应服务商后台补充额度；如果想改用内置虾盘云，可在「AI 设置」里一键切换。",
+      ];
+    }
+    if (billing === "unknown") {
+      return [
+        "账户余额用完了",
+        "请先在「AI 设置」确认正在使用的供应商并补充额度，充完后重发这条消息即可。",
+      ];
+    }
+    return ["账户余额用完了", "去「AI 设置 → 账号 · 充值」充值（支持 ¥1 起体验），充完这条消息重发一次就行。"];
+  }
   if (has("invalid api key", "authentication_error", "invalid_api_key", "unauthorized", "401"))
     return ["密钥没对上", "多半是驱动没配好或配到了别家。去「AI 设置」重新一键配虾盘云。"];
   /* 403 以前**无人认领** —— 掉进最后那句「多半是没装好/驱动没配对，点『去配驱动』」，
@@ -352,6 +396,7 @@ export function ChatPanel({
   cwd,
   active,
   onGoManage,
+  onRecharge,
   agent = "claude",
   system,
   onRunInTerminal,
@@ -372,6 +417,8 @@ export function ChatPanel({
   cwd: string;
   active: boolean;
   onGoManage?: () => void;
+  /** 余额不足报错气泡里的直达充值按钮回调 */
+  onRecharge?: () => void;
   /** 没装 Claude Code 时允许小白一键切到内置轻助手，充完值马上就能聊 */
   onSwitchToLight?: () => void;
   /** 空会话且未安装 Claude Code 时，自动平滑切到内置轻助手，避免先弹黄条拦人 */
@@ -537,11 +584,6 @@ export function ChatPanel({
     onBusyChangeRef.current?.(false);
   }, []);
   const [ready, setReady] = useState<ReadyState>(null);
-  /** `ready` 的现值，给挂在 Channel 上的回调读（见 applyEvent 里那条注释）。 */
-  const readyRef = useRef<ReadyState>(null);
-  useEffect(() => {
-    readyRef.current = ready;
-  }, [ready]);
   // 「看命令」：只留最近一轮（不落 localStorage —— 重启后那条命令的 --resume 会话早失效，
   // 摆一条跑不通的命令比不摆更坏）。首轮发送前不显示，因为确实还没有命令可摆。
   const [cmd, setCmd] = useState<CmdInfo | null>(null);
@@ -592,22 +634,42 @@ export function ChatPanel({
   const scrollRef = useRef<HTMLDivElement>(null);
   // 流式：当前正在累积的 assistant 文本下标
   const streamingIdx = useRef<number | null>(null);
+  // 本轮后端事件上报的实际计费归属（由后端在 spawn 前计算并随 command / done 事件下发，
+  // 彻底与界面上的 driver 状态快照解耦，避免未写驱动配置漏掉充值或运行中刷新串轮）。
+  const turnBillingRef = useRef<BillingSource>("unknown");
 
   // 前置体检：claude 装没装 + 驱动配没配（决定是否拦在发送前给引导；空会话没装 Claude 时自动无缝回落内置轻助手）
   const autoFallbackDone = useRef(false);
+  const readyReqIdRef = useRef(0);
   const checkReady = useCallback(async () => {
+    const reqId = ++readyReqIdRef.current;
     const [detect, driver] = await Promise.all([
       invoke<any>("detect_stack").catch(() => null),
       invoke<any>("get_driver_status").catch(() => null),
     ]);
+    // 丢弃过期并发探测结果，避免旧的「未安装」响应把新装好的状态刷回黄条。
+    if (reqId !== readyReqIdRef.current) return;
     // `active.<tool>` 是后端 `runtime.driver.inspect` 给的「这台机器上它现在挂在谁身上」。
-    // "official" = 客户自己的官方登录 / 自己的 Key（我们不注入），其余（xiapan 等）才是我们配的。
+    // "xiapan" = 内置设备钱包；"official" = 客户官方登录；其余非空字符串 = 第三方自填供应商；缺省 = 未知。
     const activeFor = agent === "codex" ? driver?.active?.codex : driver?.active?.claude;
+    const ownKey = agent === "codex" ? !!driver?.codex_own_key : !!driver?.claude_own_key;
+    const billing: BillingSource = ownKey
+      ? activeFor === "official"
+        ? "official"
+        : "other"
+      : activeFor === "xiapan"
+        ? "xiapan"
+        : activeFor === "official"
+          ? "official"
+          : typeof activeFor === "string" && activeFor.length > 0
+            ? "other"
+            : "unknown";
     const claudeFound = agent === "codex" ? !!detect?.codex?.found : !!detect?.claude?.found;
     setReady({
       claudeFound,
       hasDriver: agent === "codex" ? !!driver?.codex_provider : !!(driver?.claude_base || driver?.codex_provider),
-      ownAccount: activeFor === "official",
+      ownAccount: billing === "official" || billing === "other",
+      billing,
     });
     if (
       agent === "claude" &&
@@ -623,7 +685,15 @@ export function ChatPanel({
     }
   }, [agent, busy, items.length, onAutoFallbackToLight]);
   useEffect(() => {
-    if (active) void checkReady();
+    if (!active) return;
+    void checkReady();
+    const onRefresh = () => { void checkReady(); };
+    window.addEventListener("uking:stack-updated", onRefresh);
+    window.addEventListener("focus", onRefresh);
+    return () => {
+      window.removeEventListener("uking:stack-updated", onRefresh);
+      window.removeEventListener("focus", onRefresh);
+    };
   }, [active, checkReady]);
 
   const scrollToEnd = useCallback(() => {
@@ -649,6 +719,13 @@ export function ChatPanel({
         stage.current = "stream";
       } else if (kind === "session") {
         stage.current = "await";
+      }
+      const evBilling: BillingSource | null =
+        ev?.billing === "xiapan" || ev?.billing === "official" || ev?.billing === "other" || ev?.billing === "unknown"
+          ? ev.billing
+          : null;
+      if (evBilling) {
+        turnBillingRef.current = evBilling;
       }
       // 「看命令」事件不进消息流（它描述的是这一轮怎么跑的，不是对话内容）
       if (kind === "command") {
@@ -739,25 +816,27 @@ export function ChatPanel({
         // 那是一句写死的猜测：真因是余额用完时，这句话会把客户支去重装驱动，越搞越远。
         if (ev.status === "error") {
           const raw = (ev.message && String(ev.message).trim()) || t("{agent} 退出码 {code}", { agent, code: ev.code ?? "?" });
-          // 走 ref 不走闭包：`applyEvent` 被挂在 Channel 的 onmessage 上，一轮里不会重挂 ——
-          // 直接闭 `ready` 会永远读到发这一轮时的旧值（首轮就是 null，403 会走错分支）。
-          const known = humanizeError(raw, !!readyRef.current?.ownAccount);
+          // 优先使用本轮后端事件携带的真实计费归属，彻底避免界面 driver 快照过期或串轮。
+          const billing: BillingSource = evBilling ?? turnBillingRef.current;
+          const known = humanizeError(raw, billing);
           // 🔴 后端确认「本机配置把上下文上限写死成很小的值」时，**别再说「聊太长了」**：
           // 那种情况开新会话照样撞墙（2026-11-23 客户实拍：一句「你好」必挂）。
           // 结构化诊断只读配置文件，改不改由人决定 —— 这里只把「在哪个文件的哪个键」说清楚。
           const ctxHint = ev.hint && ev.hint.kind === "context_limit" ? ev.hint : null;
-          // 原始报错**永远保留**（折进代码块）：人话是给客户看的，原文是给排障看的，
-          // 谁也不能替谁。截断留尾 —— 报错的关键信息通常在最后几行。
-          const detail = "\n\n```\n" + (raw.length > 600 ? "…" + raw.slice(-600) : raw) + "\n```";
+          // 原始报错收进默认折叠的「查看技术详情」，主气泡只展示人话说明，避免英文堆栈吓到小白。
+          // 截断留尾 —— 报错的关键信息通常在最后几行。
+          const detailText = raw.length > 600 ? "…" + raw.slice(-600) : raw;
+          // 只有明确走内置虾盘云钱包且报错明确为余额不足时，才放直达内置钱包的充值按钮。
+          const needRecharge = billing === "xiapan" && isQuotaErrorText(raw);
           const text = ctxHint
             ? t(
                 "⚠️ 检测到这台机器的 Claude 配置里有一个很小的上下文上限（`{file}` 的 `{key}` = {value}）—— 这很可能就是这次被拒的原因：这个值连一句「你好」都装不下，新会话也很可能在发出请求前就被拒。\n\n如果你没主动设过它：先备份这个文件，再把这一项删掉（或改回 200000），然后把这句重发一次 —— 不用重装。\n\n如果这段对话本来就确实很长，也可能是它自己超了：那种情况开新会话是安全的（界面上之前的聊天记录会清掉，需要的话先另存）。",
                 { value: String(ctxHint.value), file: String(ctxHint.file), key: String(ctxHint.key) },
-              ) + detail
+              )
             : known
-              ? t("⚠️ {what}\n\n**怎么办**：{how}", { what: t(known[0]), how: t(known[1], known[2]) }) + detail
-              : t("⚠️ {agent} 这一轮没跑成，但**不是没装好，也不用重装**。\n\n可以按顺序试：\n1. 隔一会儿重发一次 —— 多半是上游一时没接住；\n2. 还不行就在顶栏「换模型」换成 DeepSeek Flash 再发；\n3. 都不行就点上方「技术支持」，把下面这段原文发给我们（**这段原文别删**，它是唯一能定位问题的东西）。", { agent }) + detail;
-          setItems((prev) => [...prev, { kind: "text", role: "assistant", text }]);
+              ? t("⚠️ {what}\n\n**怎么办**：{how}", { what: t(known[0]), how: t(known[1], known[2]) })
+              : t("⚠️ {agent} 这一轮没跑成，但**不是没装好，也不用重装**。\n\n可以按顺序试：\n1. 隔一会儿重发一次 —— 多半是上游一时没接住；\n2. 还不行就在顶栏「换模型」换成 DeepSeek Flash 再发；\n3. 都不行就点上方「技术支持」，展开下方「查看技术详情」把原文发给我们。", { agent });
+          setItems((prev) => [...prev, { kind: "text", role: "assistant", text, detail: detailText, needRecharge }]);
           void checkReady();
         }
       }
@@ -774,6 +853,7 @@ export function ChatPanel({
   const runTurn = useCallback(async (text: string) => {
     if (!text || inFlightRef.current || describingCountRef.current > 0 || isClosingRef.current?.()) return;
     inFlightRef.current = true;
+    turnBillingRef.current = "unknown";
     onBusyChangeRef.current?.(true);
     setItems((prev) => [...prev, { kind: "text", role: "user", text }]);
     setBusy(true);
@@ -994,10 +1074,10 @@ export function ChatPanel({
             it.kind === "usage" ? (
               <div key={i}>
                 <TurnFiles files={collectTurnFiles(items, i)} onPreview={onPreview} />
-                <Bubble item={it} onDismiss={() => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} />
+                <Bubble item={it} onDismiss={() => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
               </div>
             ) : (
-              <Bubble key={i} item={it} onDismiss={() => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} />
+              <Bubble key={i} item={it} onDismiss={() => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
             ),
           )}
         </div>
@@ -1358,7 +1438,8 @@ function MsgActions({ text, onDismiss, inline = false }: { text: string; onDismi
 }
 
 /* ---- 单条消息渲染（成熟桌面对话流：用户右柔和气泡 + AI 左精致标识文档流）---- */
-function Bubble({ item, onDismiss, onPreview, onRunInTerminal }: { item: Item; onDismiss?: () => void; onPreview?: (path: string) => void; onRunInTerminal?: (cmd: string) => void }) {
+function Bubble({ item, onDismiss, onPreview, onRunInTerminal, onRecharge }: { item: Item; onDismiss?: () => void; onPreview?: (path: string) => void; onRunInTerminal?: (cmd: string) => void; onRecharge?: () => void }) {
+  const { t } = useI18n();
   if (item.kind === "text") {
     const user = item.role === "user";
     if (user) {
@@ -1381,8 +1462,25 @@ function Bubble({ item, onDismiss, onPreview, onRunInTerminal }: { item: Item; o
         <div className="min-w-0 flex-1">
           {/* resultTable：2026-09-06 Astra UI 规格 A4，只在聊天区域把表格排成结果表样式 */}
           <MiniMd text={item.text} onRunInTerminal={onRunInTerminal} resultTable />
+          {item.needRecharge && onRecharge && (
+            <div className="mt-2.5">
+              <button
+                type="button"
+                onClick={onRecharge}
+                className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12px] font-semibold hover:bg-accent-600 shadow-sm transition-colors"
+              >
+                {t("立即充值（支持 ¥1 起体验）")}
+              </button>
+            </div>
+          )}
+          {item.detail && (
+            <details className="mt-2 rounded-lg border border-white/[0.08] bg-bg-1/70 px-3 py-1.5 text-[11.5px] text-ink-3">
+              <summary className="cursor-pointer select-none hover:text-ink-1">{t("查看技术详情")}</summary>
+              <pre className="mt-1.5 whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-ink-2">{item.detail}</pre>
+            </details>
+          )}
         </div>
-        <MsgActions text={item.text} onDismiss={onDismiss} />
+        <MsgActions text={item.detail ? `${item.text}\n\n${item.detail}` : item.text} onDismiss={onDismiss} />
       </div>
     );
   }

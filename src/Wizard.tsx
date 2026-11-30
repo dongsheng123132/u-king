@@ -99,11 +99,26 @@ const short = (k: string) => (k.length > 16 ? `${k.slice(0, 10)}…${k.slice(-4)
  *  原始 err 不丢 —— 调用方仍要把完整 err 拼在归因句之后，这里只是加一句「大概是啥」。 */
 function humanizeErr(err: string): string {
   const s = err.toLowerCase();
+  if (isQuotaErr(err)) return "当前余额不足以发起测试请求，充值后即可正常对话";
   if (/etimedout|econnrefused|econnreset|network|fetch failed/.test(s)) return "网络不通或被防火墙拦了";
   if (/eacces|eperm|access denied|权限/.test(s)) return "权限不够，试试用管理员身份重开 U-King";
   if (/ebusy|locked|being used/.test(s)) return "文件被占用，关掉相关程序再试";
   if (/enospc/.test(s)) return "磁盘满了";
-  return "安装源或环境出了点问题";
+  return "连接或配置出了点问题";
+}
+
+function isQuotaErr(err?: string | null): boolean {
+  if (!err) return false;
+  const s = err.toLowerCase();
+  return (
+    s.includes("quota is not enough") ||
+    s.includes("need quota") ||
+    s.includes("insufficient_quota") ||
+    s.includes("insufficient balance") ||
+    s.includes("credit balance") ||
+    s.includes("quota exceeded") ||
+    s.includes("余额不足")
+  );
 }
 
 /* ---------------- 消息模型 ---------------- */
@@ -186,6 +201,7 @@ export function Wizard({
   onHandoffToAssistant,
   onGoToolhub,
   onGoWorkbench,
+  onRecharge,
 }: {
   /** 从工具市场点进来时预选的工具 id */
   preselect?: string | string[] | null;
@@ -198,6 +214,8 @@ export function Wizard({
   /** 2026-10-22 用户口径：一键全安装装完**直接落到「工作台」**并给一句起手提示，
    *  不让小白自己在图标墙里猜「然后呢」。没传时退回老的「去我的 AI」。 */
   onGoWorkbench?: () => void;
+  /** 实测因余额不足失败时直达充值并轮询到账 */
+  onRecharge?: (url?: string) => void;
 }) {
   const { t } = useI18n();
   const [msgs, setMsgs] = useState<Msg[]>([]);
@@ -218,6 +236,10 @@ export function Wizard({
     provider: ProviderPreset | null;
     apiKey: string;
     deviceKey: DeviceKey | null; // 设备指纹内置 Key
+    usingDeviceWallet: boolean; // 当前凭据是否来自本机设备钱包（自填 Key 为 false，绝不误覆盖或误导去设备钱包充值）
+    configApplied: boolean; // 本轮必需工具的驱动配置是否已确认写入成功（未写成功时重验必须先重写配置，绝不直接测接口或跳工作台）
+    lastApplyMode: "install_all" | "provider" | null; // 记录上一次配置写入动作，重试时严格沿原路径重试，绝不擅自切回设备钱包
+    testTargets: string[] | null; // 本轮实际已写入配置、应执行连通实测的目标（保留自有账号的工具不纳入虾盘云实测）
     lastLog: string[]; // 全量安装日志（AI 诊断上下文）
     onChoice: ((v: string) => void) | null;
     onKey: ((k: string) => void) | null;
@@ -230,6 +252,10 @@ export function Wizard({
     provider: null,
     apiKey: "",
     deviceKey: null,
+    usingDeviceWallet: false,
+    configApplied: false,
+    lastApplyMode: null,
+    testTargets: null,
     lastLog: [],
     onChoice: null,
     onKey: null,
@@ -237,9 +263,10 @@ export function Wizard({
     installAllThenXiapan: false,
   });
 
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
   }, [msgs, choices, showKeyInput]);
 
   const push = useCallback((m: Omit<Msg, "id">): number => {
@@ -999,29 +1026,119 @@ export function Wizard({
    * 同一份能力在 App.tsx 的工具卡片点击路径里有更完整的一份（下载进度 + 失败回退图文教程 +
    * 装完不擅自切驱动），客户从「进阶 / App 版」或工具卡片点它照样能装。留两份只会漂移。 */
 
-  /** 「一键全安装」收尾：用设备内置 Key 一次把虾盘云接进全部已装工具。
-   *  `apply_xiapan_everywhere` 后端自探已装工具（不信前端列表）—— 所以客户如果**自己**装过
-   *  ClawX，这一步照样会把它配上，跟我们默认装不装它无关。 */
+  /** 「一键全安装」收尾：用设备内置 Key 一次把虾盘云接进全部已装工具，
+   *  并复用同一套连通实测 + 余额不足充值重验闭环（绝不吞掉配置错误、绝不跳过默认入口 Claude 或实测直接送工作台）。 */
   async function finishInstallAll(): Promise<void> {
     push({ role: "uking", text: t("工具都装好了，正在自动接入虾盘云驱动（用本机专属 Key，无需配置）…") });
+    ctx.current.configApplied = false;
+    ctx.current.lastApplyMode = "install_all";
+    ctx.current.testTargets = null;
     setBusy(true);
-    // 一键配好全部：后端自己探测装了哪些工具（不信前端 installed 列表），把虾盘云 Key 一次
-    // 写进全部。这是用户主动选「一键全安装」的收尾，属明确同意。
-    await invoke("apply_xiapan_everywhere", { providerId: "xiapan", apiKey: null, model: null }).catch(() => {});
-    // 🔴 2026-10-22（用户口径「除非必要，不然不要安装」）：**不再自动装任何技能包**。
-    // 技能包要往 AI 工具目录里塞 SKILL.md/脚本，属于每轮都进上下文的非必要安装；
-    // 想要「让 AI 自己作图」的用户可到「AI 技能包」页手动装。
-    // （旧文案「已打通 AI 协同、照 uking-teamwork 分工」也一并撤掉：那个包 1.4.8 就下线了。）
-    const dk = await invoke<DeviceKey>("get_device_key").catch(() => null);
+    let applyErr: string | null = null;
+    const applied = await invoke<{
+      configured: string[];
+      configured_ids?: string[];
+      skipped: string[];
+      skipped_ids?: string[];
+      preserved_ids?: string[];
+      clawx_needs_restart: boolean;
+    }>("apply_xiapan_everywhere", { providerId: "xiapan", apiKey: null, model: null }).catch((e) => {
+      applyErr = String(e);
+      return null;
+    });
+    const [dk, list, det] = await Promise.all([
+      invoke<DeviceKey>("get_device_key").catch(() => null),
+      invoke<ProviderPreset[]>("list_providers").catch(() => [] as ProviderPreset[]),
+      invoke<StackDetect>("detect_stack").catch(() => null),
+    ]);
     setBusy(false);
-    if (dk) ctx.current.deviceKey = dk;
+    if (det) ctx.current.detect = det;
+    const xp = list.find((x) => x.builtin_recharge || x.id === "xiapan") ?? null;
+    if (xp) {
+      ctx.current.provider = xp;
+      setActiveProvider(xp);
+    }
+    if (dk) {
+      ctx.current.deviceKey = dk;
+      ctx.current.apiKey = dk.key;
+    }
+    ctx.current.usingDeviceWallet = true;
+
+    // 默认入口 Claude Code 必须确实已安装且可运行：跳过失败的 Claude 安装后，绝不能靠远端接口测通就宣称就绪。
+    const claudeInstalled = det ? Boolean(det.claude?.found) : ctx.current.installed.includes("claude-code");
+    if (!claudeInstalled) {
+      push({
+        role: "uking",
+        text: t("未检测到可用的 Claude Code（上一步安装可能被跳过或未完成），暂时无法进入工作台。请先重试安装后再验证。"),
+      });
+      return retryDriver(false);
+    }
+
+    const preservedIds = Array.isArray(applied?.preserved_ids) ? applied.preserved_ids : [];
+    const configuredIds = Array.isArray(applied?.configured_ids) ? applied.configured_ids : null;
+    // 默认入口 Claude Code 始终是必需配置项（不能因旧 `installed` 列表遗漏而被跳过）；
+    // 其它已装工具若被后端按规则主动保留自有账号（如已登录 ChatGPT 的 Codex），排除在必需配置项外。
+    const requiredIds = Array.from(new Set(["claude", ...targetsFromInstalled()])).filter(
+      (id) => id === "claude" || !preservedIds.includes(id),
+    );
+    const missingRequired = !applied
+      ? requiredIds
+      : configuredIds
+        ? requiredIds.filter((id) => !configuredIds.includes(id))
+        : applied.configured.length === 0
+          ? requiredIds
+          : [];
+    if (!applied || applyErr || missingRequired.length > 0) {
+      const reason =
+        applyErr ??
+        (applied?.skipped?.length
+          ? t("必需工具未能写入驱动配置（跳过：{list}）", { list: applied.skipped.join("、") })
+          : t("必需工具未能写入驱动配置（{list}）", {
+              list: missingRequired.map((tg) => TARGET_LABELS[tg] ?? tg).join(" + "),
+            }));
+      push({
+        role: "uking",
+        text: t("❌ 写配置失败 —— 看起来是：{reason}。\n{err}", { reason: t(humanizeErr(reason)), err: reason }),
+      });
+      return retryDriver(false);
+    }
+    ctx.current.configApplied = true;
+    ctx.current.testTargets = Array.from(
+      new Set([
+        "claude",
+        ...(configuredIds
+          ? configuredIds.filter((id) => id === "claude" || id === "codex")
+          : requiredIds.filter((id) => id === "claude" || id === "codex")),
+      ]),
+    );
+    if (applied.skipped?.length) {
+      push({
+        role: "uking",
+        text: t("已接入已装工具（部分跳过：{list}）。", { list: applied.skipped.join("、") }),
+      });
+    }
+    // 缺少驱动定义或本机 Key 时，绝不能跳过实测直接宣称就绪 —— 停留在向导让用户重试。
+    if (!xp || !dk?.key) {
+      ctx.current.configApplied = false;
+      push({
+        role: "uking",
+        text: t("驱动配置已尝试写入，但暂时没取到内置驱动定义或本机 Key，无法完成连通验证。请点「重新验证」重试。"),
+      });
+      return retryDriver(false);
+    }
+    // 复用统一的连通实测与失败处理：必需链路实测全通才自动送进工作台；余额不足则留在向导里一键充值并重验。
+    return testAndConclude(true);
+  }
+
+  async function concludeInstallAllReady(): Promise<void> {
+    const dk = ctx.current.deviceKey;
     push({
       role: "uking",
       text:
         t("✅ 虾盘云已接好！Claude Code / Codex / Hermes / DSH 现在都国内直连，默认用 DeepSeek V4 Flash（最快最省）。") +
         (dk?.charged
           ? t("（内置 Key 余额 {bal}）", { bal: dk.balance?.text ?? "" })
-          : t("（内置 Key 余额为 0，首次使用前去「AI 设置」充值即可，¥20 起充，¥1=50 万 token）")),
+          : t("（内置 Key 余额为 0，首次使用前去「AI 设置」充值即可，支持 ¥1 起体验，¥1 = 50 万 token）")),
     });
     push({
       role: "uking",
@@ -1029,13 +1146,7 @@ export function Wizard({
         "这些 AI 共用同一个 Key，可以互相调用：在任意终端里跑 claude -p / codex exec，把大任务拆开做再汇总。",
       ),
     });
-    // 🔴 **收尾自检**（2026-08-18 用户要的那一步）。装机链路到这里为止说的全是
-    //    「装了什么」；这一句回答的是**能不能用**。两件事差得远 —— CLAUDE.md 里的原话
-    //    就是这个场景：形状全对、报告全绿，而客户开了两天一点没省。
-    //    全绿只说一句；有问题就**逐条说清缺什么、怎么补**，别让他自己猜。
     await runReadinessCheck();
-    // 2026-10-22 用户口径：一键装完后直接落「工作台」，并给一句可以照着说的话 ——
-    // 小白不用再自己找入口、也不用想第一句该说什么。
     push({
       role: "uking",
       text: t(
@@ -1126,6 +1237,12 @@ export function Wizard({
     opts.push({ label: t("还原官方直连"), value: "official", tone: "plain" });
     const v = await ask(opts);
     const p = ps.find((x) => x.id === v)!;
+    // 用户在向导里显式切到「选其他供应商/自填 Key」后，不再属于一键默认批量路径，
+    // 避免后续配置失败点「重新验证」时被拉回设备钱包批量写入。
+    ctx.current.installAllThenXiapan = false;
+    ctx.current.lastApplyMode = "provider";
+    ctx.current.configApplied = false;
+    ctx.current.testTargets = null;
     ctx.current.provider = p;
     setActiveProvider(p);
     pushUser(p.name);
@@ -1174,13 +1291,15 @@ export function Wizard({
           if (v === "device") {
             pushUser(t("用内置 Key"));
             ctx.current.apiKey = dk.key;
+            ctx.current.usingDeviceWallet = true;
             return applyAndTest();
           }
           pushUser(t("用自己的 Key"));
+          ctx.current.usingDeviceWallet = false;
         } else {
           push({
             role: "uking",
-            text: t("U-King 已为这台电脑生成专属虾盘云 Key：{key}（硬件指纹，无需注册，已保存在本机 ~/.uking/device.json，重装系统前可备份）。默认余额为 0，充值即开通 —— ¥20 起充，¥1 = 50 万 token，驱动是 DeepSeek-V4 Pro 满血版。", { key: short(dk.key) }),
+            text: t("U-King 已为这台电脑生成专属虾盘云 Key：{key}（硬件指纹，无需注册，已保存在本机 ~/.uking/device.json，重装系统前可备份）。默认余额为 ¥0.00，充值即开通 —— 支持 ¥1 起自定义体验，¥1 = 50 万 token，驱动是 DeepSeek-V4 Pro 满血版。", { key: short(dk.key) }),
           });
           let useOwn = false;
           while (!useOwn) {
@@ -1211,6 +1330,7 @@ export function Wizard({
                 ),
               });
               ctx.current.apiKey = dk.key;
+              ctx.current.usingDeviceWallet = true;
               return applyAndTest();
             }
             pushUser(t("查余额"));
@@ -1221,6 +1341,7 @@ export function Wizard({
               push({ role: "uking", text: t("到账！余额 {bal}。用内置 Key 继续。", { bal: dk2.balance?.text ?? "" }) });
               ctx.current.deviceKey = dk2;
               ctx.current.apiKey = dk2.key;
+              ctx.current.usingDeviceWallet = true;
               return applyAndTest();
             }
             push({ role: "uking", text: t("还没查到余额（到账一般几秒到几分钟），充值完稍等再点「查余额」。") });
@@ -1229,6 +1350,7 @@ export function Wizard({
       }
     }
 
+    ctx.current.usingDeviceWallet = false;
     push({
       role: "uking",
       text: p.builtin_recharge
@@ -1237,6 +1359,7 @@ export function Wizard({
     });
     const key = await askKey();
     ctx.current.apiKey = key;
+    ctx.current.usingDeviceWallet = false;
     pushUser(key.length > 12 ? `${key.slice(0, 8)}…${key.slice(-4)}` : key);
     return applyAndTest();
   }
@@ -1281,6 +1404,9 @@ export function Wizard({
       return retryDriver();
     }
 
+    ctx.current.configApplied = false;
+    ctx.current.lastApplyMode = "provider";
+    ctx.current.testTargets = willWrite;
     setBusy(true);
     push({ role: "uking", text: t("写入底层配置（{list}）…", { list: willWrite.map((tg) => TARGET_LABELS[tg] ?? tg).join(" + ") }) });
     const applied = await invoke<{ claude: string | null; codex: string | null }>("apply_provider", {
@@ -1312,18 +1438,29 @@ export function Wizard({
       setBusy(false);
       return retryDriver();
     }
+    ctx.current.configApplied = true;
+    return testAndConclude(ctx.current.installAllThenXiapan);
+  }
 
-    // 只有真会跑实测时才能说「现在实测连通」：这套工具里只有 Claude Code / Codex 有
-    // 后端实测通道，Hermes / ClawX / DSH 只写配置。否则这句和下面「暂不支持自动实测」
-    // 自相矛盾 —— 说了会测，结果一条都没测。
+  /** 使用当前凭据实测连通并决定收尾（被 `applyAndTest`、`finishInstallAll` 和「重新验证」共用，不再重写未变更的配置）。 */
+  async function testAndConclude(fromInstallAll = false): Promise<void> {
+    const p = ctx.current.provider!;
+    const key = ctx.current.apiKey;
+    const targets = ctx.current.testTargets ?? targetsFromInstalled();
+    const claudeOk = Boolean(p.anthropic_base?.trim());
+    const isDeviceWallet = Boolean(p.builtin_recharge && ctx.current.usingDeviceWallet);
+
     const canAutoTest = (targets.includes("claude") && claudeOk) || targets.includes("codex");
+    setBusy(true);
     if (canAutoTest) {
       push({ role: "uking", text: t("配置已写入。现在实测连通 —— 让模型真实回一句话…") });
     }
     const tests: { label: string; r: TestResult }[] = [];
+    let testedClaude = false;
     if (targets.includes("claude") && claudeOk) {
       const r = await invoke<TestResult>("test_provider", { providerId: p.id, apiKey: key, model: null, api: "anthropic" });
       tests.push({ label: t("Claude Code 链路（Anthropic 格式）"), r });
+      testedClaude = true;
     }
     if (targets.includes("codex")) {
       const r = await invoke<TestResult>("test_provider", { providerId: p.id, apiKey: key, model: null, api: "openai" });
@@ -1338,11 +1475,22 @@ export function Wizard({
     // 空数组也别递进去：`m.tests &&` 对 `[]` 是真，TestCard 会渲染成一个空边框卡片。
     push({ role: "uking", tests: tests.length ? tests : undefined, balance });
 
-    // 🔴 tests 为空 = **一个能自动实测的目标都没有**（只装了 Hermes / ClawX / DSH 这类
-    // 只有配置写入、没有后端实测通道的工具）。`[].every(...)` 恒为 true，曾经因此在这里
-    // 打出「🎉 全部链路打通」—— 一次实测都没跑过却说验过了，这是假成功（P1）。
-    // 没验就说没验：配置确实写好了，连通性交给用户打开工具发一句话来确认。
-    if (tests.length === 0) {
+    if (tests.length === 0 || (fromInstallAll && !testedClaude)) {
+      if (isDeviceWallet && balance !== null && balance.tokens < 100) {
+        push({
+          role: "uking",
+          text: t("工具和连接都已经配好了，只差最后一步：当前余额不足以发起对话。支持 ¥1 起自定义体验，充完点「我已充好，重新验证」即可开始用。"),
+        });
+        return retryDriver(true);
+      }
+      if (fromInstallAll) {
+        // 一键全安装路径必须完成默认入口 Claude 的连通实测，未测到时绝不自动跳工作台。
+        push({
+          role: "uking",
+          text: t("驱动配置已写入，但当前没有可自动实测的链路。请点「重新验证」或先完成收尾后再打开工具确认。"),
+        });
+        return retryDriver(false);
+      }
       push({
         role: "uking",
         text: t("驱动配置已写入。当前所选工具暂不支持自动连通实测 —— 请打开工具发一句话确认（能正常回话就说明配好了）。"),
@@ -1352,23 +1500,134 @@ export function Wizard({
 
     const allOk = tests.every((x) => x.r.ok);
     if (allOk) {
-      push({ role: "uking", text: t("🎉 全部链路打通！驱动已生效（配置热更新，新开终端即可用）。") });
+      push({ role: "uking", text: t("🎉 全部链路打通！配置已生效，现在就能开始用。") });
+      if (fromInstallAll) {
+        return concludeInstallAllReady();
+      }
       return finish();
     }
-    push({ role: "uking", text: t("有链路没通。常见原因：Key 没充值 / 模型名不对 / 网络波动。") });
-    return retryDriver();
+    // 严格按实测返回的错误归因：只有全部失败项都是明确的余额/额度不足，才走充值引导；
+    // 网络超时、TLS 或鉴权失败绝不因余额为 0 被误归因成「缺余额」。
+    const failedTests = tests.filter((x) => !x.r.ok);
+    const allQuotaErr = failedTests.length > 0 && failedTests.every((x) => isQuotaErr(x.r.error));
+    if (isDeviceWallet && allQuotaErr) {
+      push({
+        role: "uking",
+        text: t("工具和连接都已经配好了，只差最后一步：当前余额不足以发起对话。支持 ¥1 起自定义体验，充完点「我已充好，重新验证」即可开始用。"),
+      });
+      return retryDriver(true);
+    }
+    if (!isDeviceWallet && allQuotaErr) {
+      push({
+        role: "uking",
+        text: t("当前 Key 余额不足以发起对话。请前往对应服务商后台补充额度后点「重新验证」，或更换其他 Key。"),
+      });
+      return retryDriver(false);
+    }
+    push({ role: "uking", text: t("有链路没通。常见原因：余额不足 / Key 没填对 / 网络波动。") });
+    return retryDriver(false);
   }
 
-  async function retryDriver(): Promise<void> {
-    const v = await ask([
-      { label: t("重新输入 Key"), value: "rekey", tone: "gold" },
-      { label: t("换一个驱动"), value: "switch" },
-      { label: t("先这样，稍后再说"), value: "done", tone: "plain" },
-    ]);
+  async function retryDriver(quotaBlocked = false): Promise<void> {
+    const p = ctx.current.provider;
+    const isDeviceWallet = Boolean(p?.builtin_recharge && ctx.current.usingDeviceWallet);
+    if (quotaBlocked && isDeviceWallet) {
+      while (true) {
+        const v = await ask([
+          { label: t("立即充值（支持 ¥1 起体验）"), value: "recharge", tone: "gold" },
+          { label: t("我已充好，重新验证"), value: "retest" },
+          { label: t("换其他服务"), value: "switch", tone: "plain" },
+          { label: t("先这样，稍后再说"), value: "done", tone: "plain" },
+        ]);
+        if (v === "recharge") {
+          pushUser(t("立即充值"));
+          const url = ctx.current.deviceKey?.recharge_url;
+          if (onRecharge) onRecharge(url);
+          else await openRecharge(url);
+          push({ role: "uking", text: t("已为你打开充值页（支持微信/支付宝，自定义金额最低 ¥1）。付完款回来点「我已充好，重新验证」。") });
+          continue;
+        }
+        if (v === "retest") {
+          pushUser(t("我已充好，重新验证"));
+          if (!ctx.current.configApplied) {
+            return ctx.current.lastApplyMode === "install_all"
+              ? finishInstallAll()
+              : ctx.current.provider
+                ? applyAndTest()
+                : pickDriver();
+          }
+          const dk2 = await invoke<DeviceKey>("get_device_key").catch(() => null);
+          if (dk2) {
+            const keyChanged = Boolean(ctx.current.apiKey) && dk2.key !== ctx.current.apiKey;
+            ctx.current.deviceKey = dk2;
+            if (!ctx.current.apiKey || keyChanged) {
+              ctx.current.apiKey = dk2.key;
+              return ctx.current.lastApplyMode === "install_all" ? finishInstallAll() : applyAndTest();
+            }
+          }
+          return testAndConclude(ctx.current.lastApplyMode === "install_all");
+        }
+        if (v === "switch") {
+          pushUser(t("换其他服务"));
+          return pickDriver();
+        }
+        pushUser(t("先这样"));
+        return finish();
+      }
+    }
+    const opts: Choice[] = [];
+    if (isDeviceWallet) {
+      opts.push({ label: t("重新验证"), value: "retest", tone: "gold" });
+      opts.push({ label: t("立即充值（支持 ¥1 起体验）"), value: "recharge" });
+    } else {
+      opts.push({ label: t("重新验证"), value: "retest", tone: "gold" });
+      opts.push({ label: t("重新输入 Key"), value: "rekey" });
+    }
+    opts.push({ label: t("换一个驱动"), value: "switch" });
+    opts.push({ label: t("先这样，稍后再说"), value: "done", tone: "plain" });
+    const v = await ask(opts);
+    if (v === "recharge" && isDeviceWallet) {
+      pushUser(t("立即充值"));
+      const url = ctx.current.deviceKey?.recharge_url;
+      if (onRecharge) onRecharge(url);
+      else await openRecharge(url);
+      push({ role: "uking", text: t("已为你打开充值页（支持微信/支付宝，自定义金额最低 ¥1）。付完款回来点「我已充好，重新验证」。") });
+      return retryDriver(true);
+    }
+    if (v === "retest") {
+      pushUser(t("重新验证"));
+      // 若上一轮配置写入未成功，必须严格按上一次写入模式重试写配置，绝不跳过写配置也不擅自切回设备钱包。
+      if (!ctx.current.configApplied) {
+        return ctx.current.lastApplyMode === "install_all"
+          ? finishInstallAll()
+          : ctx.current.provider
+            ? applyAndTest()
+            : pickDriver();
+      }
+      // 保留当前凭据直接重测：只有设备钱包场景才刷新设备余额，绝不覆盖用户自填的 Key。
+      if (isDeviceWallet) {
+        const dk2 = await invoke<DeviceKey>("get_device_key").catch(() => null);
+        if (dk2) {
+          const keyChanged = Boolean(ctx.current.apiKey) && dk2.key !== ctx.current.apiKey;
+          ctx.current.deviceKey = dk2;
+          if (!ctx.current.apiKey || keyChanged) {
+            ctx.current.apiKey = dk2.key;
+            return ctx.current.lastApplyMode === "install_all" ? finishInstallAll() : applyAndTest();
+          }
+        }
+      }
+      if (!ctx.current.provider) {
+        return ctx.current.lastApplyMode === "install_all" ? finishInstallAll() : pickDriver();
+      }
+      return testAndConclude(ctx.current.lastApplyMode === "install_all");
+    }
     if (v === "rekey") {
       pushUser(t("重新输入 Key"));
       const key = await askKey();
       ctx.current.apiKey = key;
+      ctx.current.usingDeviceWallet = false;
+      ctx.current.installAllThenXiapan = false;
+      ctx.current.lastApplyMode = "provider";
       pushUser(`${key.slice(0, 8)}…`);
       return applyAndTest();
     }
@@ -1412,8 +1671,8 @@ export function Wizard({
 
   const p = activeProvider;
   return (
-    <section className="rounded-card border border-white/[0.10] bg-bg-1/80 backdrop-blur-sm shadow-card flex flex-col overflow-hidden">
-      <header className="flex items-center gap-2.5 px-5 h-12 border-b border-white/[0.08] bg-bg-1/70">
+    <section className="flex-1 min-h-0 rounded-card border border-white/[0.10] bg-bg-1/80 backdrop-blur-sm shadow-card flex flex-col overflow-hidden">
+      <header className="shrink-0 flex items-center gap-2.5 px-5 h-12 border-b border-white/[0.08] bg-bg-1/70">
         <span className="grid place-items-center w-7 h-7 rounded-lg bg-accent/[0.12]">
           <Wand2 size={15} className="text-accent" />
         </span>
@@ -1430,79 +1689,80 @@ export function Wizard({
         {busy && <Loader2 size={14} className="animate-spin text-accent ml-2" />}
       </header>
 
-      <div className="flex-1 overflow-y-auto px-5 py-5 space-y-4 max-h-[430px] min-h-[300px]">
+      <div ref={listRef} className="flex-1 min-h-0 overflow-y-auto px-5 py-5 space-y-4">
         {msgs.map((m) => (
           <Bubble key={m.id} m={m} />
         ))}
+      </div>
 
-        {/* 选项按钮 */}
-        {choices && (
-          <div className="flex flex-wrap gap-2.5 pl-12 animate-fade-in">
-            {choices.map((c) => (
-              <button
-                key={c.value}
-                onClick={() => ctx.current.onChoice?.(c.value)}
-                className={cn(
-                  "px-4 h-10 rounded-full text-[12px] font-medium transition-all",
-                  c.tone === "gold"
-                    ? "bg-accent text-white hover:bg-accent-600 shadow-sm"
-                    : c.tone === "plain"
-                      ? "border border-white/[0.08] text-ink-4 hover:border-white/[0.16] hover:bg-white/[0.04]"
-                      : "border border-white/[0.10] text-ink-1 hover:bg-white/[0.04] hover:border-white/[0.16]",
-                )}
-              >
-                {c.label}
-              </button>
-            ))}
-          </div>
-        )}
+      {/* 行动栏吸底固定：1024×768 小屏下消息再长也不会把底部操作按钮裁掉一半 */}
+      {(choices || showKeyInput) && (
+        <div className="shrink-0 border-t border-white/[0.08] bg-bg-1/95 px-5 py-3.5 space-y-2.5">
+          {choices && (
+            <div className="flex flex-wrap gap-2.5 animate-fade-in">
+              {choices.map((c) => (
+                <button
+                  key={c.value}
+                  onClick={() => ctx.current.onChoice?.(c.value)}
+                  className={cn(
+                    "px-4 h-10 rounded-full text-[12px] font-medium transition-all",
+                    c.tone === "gold"
+                      ? "bg-accent text-white hover:bg-accent-600 shadow-sm"
+                      : c.tone === "plain"
+                        ? "border border-white/[0.08] text-ink-3 hover:border-white/[0.16] hover:bg-white/[0.04]"
+                        : "border border-white/[0.10] text-ink-1 hover:bg-white/[0.04] hover:border-white/[0.16]",
+                  )}
+                >
+                  {c.label}
+                </button>
+              ))}
+            </div>
+          )}
 
-        {/* Key 输入 */}
-        {showKeyInput && (
-          <div className="pl-12 space-y-2 animate-fade-in">
-            <div className="flex gap-2">
-              <div className="flex-1 flex items-center gap-2.5 h-11 rounded-xl border border-white/[0.10] bg-bg-2 px-3.5 shadow-sm">
-                <KeyRound size={15} className="text-accent shrink-0" />
-                <input
-                  value={keyInput}
-                  onChange={(e) => setKeyInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && keyInput.trim()) {
+          {showKeyInput && (
+            <div className="space-y-2 animate-fade-in">
+              <div className="flex gap-2">
+                <div className="flex-1 flex items-center gap-2.5 h-11 rounded-xl border border-white/[0.10] bg-bg-2 px-3.5 shadow-sm">
+                  <KeyRound size={15} className="text-accent shrink-0" />
+                  <input
+                    value={keyInput}
+                    onChange={(e) => setKeyInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && keyInput.trim()) {
+                        ctx.current.onKey?.(keyInput.trim());
+                        setKeyInput("");
+                      }
+                    }}
+                    placeholder={p?.key_hint || t("粘贴 API Key")}
+                    className="flex-1 bg-transparent outline-none text-[13px] text-ink-0 font-mono placeholder:text-ink-4"
+                  />
+                </div>
+                <button
+                  onClick={() => {
+                    if (keyInput.trim()) {
                       ctx.current.onKey?.(keyInput.trim());
                       setKeyInput("");
                     }
                   }}
-                  placeholder={p?.key_hint || t("粘贴 API Key")}
-                  className="flex-1 bg-transparent outline-none text-[13px] text-ink-0 font-mono placeholder:text-ink-4"
-                />
+                  className="px-4 h-11 rounded-xl bg-accent text-white text-[13px] font-semibold inline-flex items-center gap-1.5 hover:bg-accent-600 shadow-sm"
+                >
+                  <Send size={14} />
+                  {t("确定")}
+                </button>
               </div>
-              <button
-                onClick={() => {
-                  if (keyInput.trim()) {
-                    ctx.current.onKey?.(keyInput.trim());
-                    setKeyInput("");
-                  }
-                }}
-                className="px-4 h-11 rounded-xl bg-accent text-white text-[13px] font-semibold inline-flex items-center gap-1.5 hover:bg-accent-600 shadow-sm"
-              >
-                <Send size={14} />
-                {t("确定")}
-              </button>
+              {p && (
+                <button
+                  onClick={() => openUrl(p.key_url).catch(() => {})}
+                  className="inline-flex items-center gap-1.5 text-[11px] text-accent hover:text-accent-400 transition-colors"
+                >
+                  <ExternalLink size={11} />
+                  {p.builtin_recharge ? t("打开虾盘云充值页（获取 / 充值 Key）") : t("去 {name} 申请 Key", { name: p.name })}
+                </button>
+              )}
             </div>
-            {p && (
-              <button
-                onClick={() => openUrl(p.key_url).catch(() => {})}
-                className="inline-flex items-center gap-1.5 text-[11px] text-accent hover:text-accent-400 transition-colors"
-              >
-                <ExternalLink size={11} />
-                {p.builtin_recharge ? t("打开虾盘云充值页（获取 / 充值 Key）") : t("去 {name} 申请 Key", { name: p.name })}
-              </button>
-            )}
-          </div>
-        )}
-
-        <div ref={bottomRef} />
-      </div>
+          )}
+        </div>
+      )}
     </section>
   );
 }
@@ -1649,7 +1909,23 @@ function TestCard({ tests, balance }: { tests: { label: string; r: TestResult }[
               tc.r.ok ? "bg-success-500/[0.06] text-success-400 border-success-500/20" : "bg-danger-500/[0.06] text-danger-400 border-danger-500/20",
             )}
           >
-            {tc.r.ok ? t("模型回话：「{reply}」", { reply: tc.r.reply ?? "" }) : tc.r.error}
+            {tc.r.ok ? (
+              t("模型回话：「{reply}」", { reply: tc.r.reply ?? "" })
+            ) : (
+              <div className="space-y-1.5">
+                <div>{t(humanizeErr(tc.r.error ?? ""))}</div>
+                {tc.r.error && (
+                  <details className="text-[11px] text-ink-3">
+                    <summary className="cursor-pointer select-none hover:text-ink-1">
+                      {t("查看技术详情")}
+                    </summary>
+                    <pre className="mt-1.5 whitespace-pre-wrap break-all font-mono text-[10.5px] text-ink-3 bg-bg-0/60 rounded p-2 border border-white/[0.06]">
+                      {tc.r.error}
+                    </pre>
+                  </details>
+                )}
+              </div>
+            )}
           </div>
         </div>
       ))}

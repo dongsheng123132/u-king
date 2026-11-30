@@ -128,6 +128,7 @@ export const toolhub: Record<string, string> = {
   "已检测到自有账号 / Key，免充值": "Own account / API key detected — no top-up needed",
   "余额充足 · {bal}": "Ready · {bal}",
   "免填密钥，¥20 起按量即用": "No API key needed · pay-as-you-go from ¥20",
+  "免填密钥，支持 ¥1 起体验，按量即用": "No API key needed · pay-as-you-go from ¥1",
   "一键使用": "One-click use",
   "打开 U-Chat 对话工作台，说人话让 AI 干活": "Open U-Chat workbench and ask AI in plain language",
   "直接启动 {name}": "Launch {name} directly",

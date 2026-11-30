@@ -395,6 +395,180 @@ pub fn codex_delegated() -> bool {
     !codex_owns_config()
 }
 
+/// 从 Codex `config.toml` 中解析指定 `[model_providers.<id>]` 块内的简单键值（纯函数，无外部 TOML 依赖）。
+fn codex_provider_table_field(toml_text: &str, provider_id: &str, key: &str) -> Option<String> {
+    let target_header = format!("[model_providers.{provider_id}]");
+    let mut in_table = false;
+    for raw_line in toml_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_table = line == target_header;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == key {
+                let val = v.split('#').next().unwrap_or(v).trim();
+                let unquoted = val
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                    .unwrap_or(val);
+                if !unquoted.is_empty() {
+                    return Some(unquoted.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 纯函数：按 Codex 实际生效的配置优先级（`[model_providers.<selected>]` > 顶层 `openai_base_url` >
+/// OAuth `auth.json` > 进程注入 env）判定本轮计费归属，避免第三方 provider 欠费误弹设备钱包充值，
+/// 也避免「保留了 auth.json 官方 OAuth 但当前选中设备钱包 provider 块」时漏掉充值入口。
+pub(crate) fn turn_billing_source_codex(
+    config_toml: Option<&str>,
+    auth_has_tokens: bool,
+    injected_env: &[(String, String)],
+    device_key: Option<&str>,
+    proxy_billing: Option<&'static str>,
+) -> &'static str {
+    let injected_base = injected_env
+        .iter()
+        .find(|(k, _)| k == "OPENAI_BASE_URL")
+        .map(|(_, v)| v.as_str());
+    let injected_key = injected_env
+        .iter()
+        .find(|(k, _)| k == "OPENAI_API_KEY")
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.trim().is_empty());
+    let effective_device_key = device_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .or(injected_key);
+    let injected_xiapan = injected_base.is_some_and(is_xiapan_endpoint) && injected_key.is_some();
+
+    if let Some(cfg) = config_toml {
+        if let Some(selected_raw) = toml_top_level_string(cfg, "model_provider") {
+            let selected = selected_raw.trim().trim_matches(['"', '\'']);
+            if !selected.is_empty() {
+                if let Some(base) = codex_provider_table_field(cfg, selected, "base_url") {
+                    // U-King 本地代理（codex_proxy.rs）既可能走虾盘云设备钱包，也可能走用户自定义第三方上游/Key，
+                    // 必须按代理实际生效的上游与凭据判定（proxy_billing），绝不能一刀切判成 xiapan。
+                    if selected == "uking_deepseek"
+                        && base.starts_with("http://127.0.0.1:")
+                        && codex_provider_table_field(cfg, selected, "experimental_bearer_token")
+                            .as_deref()
+                            == Some("uking-local-proxy")
+                    {
+                        return proxy_billing.unwrap_or("unknown");
+                    }
+                    if !is_xiapan_endpoint(&base) {
+                        return "other";
+                    }
+                    // 端点是虾盘云：拿当前设备 Key（独立于环境变量是否因 OAuth 保留而跳过注入）比对实际 bearer。
+                    if let Some(bearer) = codex_provider_table_field(cfg, selected, "experimental_bearer_token") {
+                        return if effective_device_key == Some(bearer.as_str()) {
+                            "xiapan"
+                        } else {
+                            "other"
+                        };
+                    }
+                    if let Some(env_key) = codex_provider_table_field(cfg, selected, "env_key") {
+                        if env_key == "OPENAI_API_KEY" {
+                            return if injected_xiapan { "xiapan" } else { "unknown" };
+                        }
+                        return "other";
+                    }
+                    return if injected_xiapan { "xiapan" } else { "unknown" };
+                }
+                if selected == "openai" {
+                    if auth_has_tokens {
+                        return "official";
+                    }
+                    if let Some(top_base) = toml_top_level_string(cfg, "openai_base_url") {
+                        if !top_base.trim().is_empty() && !is_xiapan_endpoint(&top_base) {
+                            return "other";
+                        }
+                    }
+                    return if injected_xiapan { "xiapan" } else { "unknown" };
+                }
+                return "other";
+            }
+        }
+        if let Some(top_base) = toml_top_level_string(cfg, "openai_base_url") {
+            if !top_base.trim().is_empty() && !is_xiapan_endpoint(&top_base) {
+                return "other";
+            }
+        }
+    }
+
+    if auth_has_tokens {
+        return "official";
+    }
+    if injected_xiapan {
+        return "xiapan";
+    }
+    if config_toml.is_some_and(|s| !s.trim().is_empty() && !s.contains("managed by U-King")) {
+        return "other";
+    }
+    "unknown"
+}
+
+/// 判定本轮子进程的实际计费归属（由后端在 spawn 前按真实注入的 env 与本地配置算出，
+/// 随事件传给前端，前端不再拿页面刷新来的 `driver` 快照猜本轮账单归谁）：
+/// - `"xiapan"`：本轮实际走本机设备钱包 + 虾盘云端点；
+/// - `"official"`：本轮走用户自有官方登录；
+/// - `"other"`：本轮走用户自配第三方供应商 / 自定义端点 / 自填 Key；
+/// - `"unknown"`：未注入且无法确认。
+pub fn turn_billing_source(
+    tool: &str,
+    injected_env: &[(String, String)],
+    device_key: Option<&str>,
+) -> &'static str {
+    if tool == "claude" {
+        if injected_env
+            .iter()
+            .any(|(k, v)| k == "ANTHROPIC_BASE_URL" && is_xiapan_endpoint(v))
+        {
+            return "xiapan";
+        }
+        if claude_owns_config() {
+            let cred = config_home().join(".claude").join(".credentials.json");
+            let has_oauth = std::fs::metadata(&cred).map(|m| m.len() > 8).unwrap_or(false);
+            return if has_oauth { "official" } else { "other" };
+        }
+        return "unknown";
+    }
+    if tool == "codex" {
+        // 目录解析在公共层（installer），与 codex_proxy 写配置时看的是同一份。
+        let dir = crate::installer::codex_home_dir();
+        let cfg = std::fs::read_to_string(dir.join("config.toml")).ok();
+        let has_oauth = read_credential_text(dir.join("auth.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("tokens").map(|t| !t.is_null()))
+            .unwrap_or(false);
+        // 本机代理的路由归属只有 codex_proxy 知道（它写 `~/.uking/codex-route.json`）。
+        // 这处 providers → codex_proxy 是有意保留的单点耦合（已记进耦合基线）：
+        // 计费判定必须同时看「注入的 env」和「代理实际路由」两条事实，拆到调用方会漂。
+        let proxy_billing = crate::codex_proxy::active_proxy_billing(device_key);
+        return turn_billing_source_codex(
+            cfg.as_deref(),
+            has_oauth,
+            injected_env,
+            device_key,
+            Some(proxy_billing),
+        );
+    }
+    "unknown"
+}
+
 /// 内置预置（硬编码，**定义**不可改 —— 但用户可以把它从自己的列表里移除，见 [`remove_provider_for`]）。
 /// 每个 builtin=true。硬编码是为了端点/模型日后还能随版本更新到存量客户。
 fn builtin_providers() -> Vec<ProviderPreset> {
@@ -1625,6 +1799,8 @@ pub struct ApplyAllResult {
     pub configured_ids: Vec<String>,
     /// 跳过的稳定工具 id（原因仍在 `skipped` 的中文里）
     pub skipped_ids: Vec<String>,
+    /// 按产品规则主动保留用户自有账号/配置的工具 id（不是写入失败，向导不该把它当成必需项报错）
+    pub preserved_ids: Vec<String>,
 }
 
 /// **一键配好全部** —— 小白主路径。
@@ -1710,6 +1886,7 @@ pub fn apply_xiapan_everywhere(
             Some(why) => {
                 r.skipped.push(format!("Codex（{why}）"));
                 r.skipped_ids.push("codex".into());
+                r.preserved_ids.push("codex".into());
             }
             None => match apply_codex(&p, api_key, model_override) {
                 Ok(()) => {
@@ -9784,6 +9961,54 @@ pub struct Balance {
     pub text: String,
 }
 
+/// 低于这个 token 数就当「还没充值」。
+///
+/// new-api 给新建 Key 的初始 `remain_quota` 是 1 token（约 ¥0.000002）。旧口径
+/// `tokens > 0` 会把这台新机器判成「已充值可用」，同时又因为 `cny < 0.5` 报「余额偏低」——
+/// 绿勾和红字催钱同时出现，小白只会更困惑。100 token ≈ ¥0.0002，连一次预扣的零头都不够，
+/// 统一按「没充过值」处理，余额显示 ¥0.00。
+/// 前端 Wizard 判「充值没到账」用的也是 `tokens < 100`，两边同一个门槛。
+pub(crate) const MIN_CHARGED_TOKENS: i64 = 100;
+
+/// 余额文案（唯一实现，别在别处再拼一遍）。
+pub(crate) fn format_balance_text(tokens: i64) -> String {
+    if tokens < MIN_CHARGED_TOKENS {
+        "¥0.00".to_string()
+    } else if tokens >= 10_000 {
+        format!("{:.1} 万 token", tokens as f64 / 10_000.0)
+    } else {
+        format!("{tokens} token")
+    }
+}
+
+/// 单账户余额上限（1000 亿元人民币，对应 5×10^16 tokens，远低于 i64::MAX 与 f64 精确整数边界）。
+/// 用于防止极端异常大数导致 `tokens` 饱和而 `cny` 仍保留原值的口径分裂。
+const MAX_BALANCE_CNY: f64 = 1e11;
+
+/// 把服务端的 `hard_limit_usd` 换算成客户端 `Balance`（纯函数，单测直接打这里）。
+///
+/// 余额可能为负（已用超过充值额度 = 欠费/超用）或非有限值（NaN/Inf）：一律钳到 0。
+/// 不足 `MIN_CHARGED_TOKENS` 时 `cny` 也规范成 0.0 —— 否则「余额 ¥0.00」和
+/// 「可用余额 ¥0.000002」会在不同页面上各说一套。
+/// ⚠️ hard 已是实时余额（服务端扣过 usage），**不能再减 used/100**（双重扣减 bug，2026-06-17 修）。
+pub(crate) fn balance_from_hard_limit(hard: f64) -> Balance {
+    if !hard.is_finite() || hard <= 0.0 {
+        return Balance {
+            tokens: 0,
+            cny: 0.0,
+            text: format_balance_text(0),
+        };
+    }
+    let clamped = hard.min(MAX_BALANCE_CNY);
+    let tokens = (clamped * 500_000.0).round() as i64;
+    let cny = if tokens < MIN_CHARGED_TOKENS { 0.0 } else { clamped };
+    Balance {
+        tokens,
+        cny,
+        text: format_balance_text(tokens),
+    }
+}
+
 /// 查虾盘云余额：token余额 = hard_limit_usd × 500000。
 /// hard_limit_usd 是服务端**已扣过 total_usage 的实时剩余余额**（2026-06-17 用 sk-44fe… 实测：
 /// 每次 chat 后 hard_limit_usd 同步下降），客户端**不能再减 total_usage/100**，否则双重扣减→误报「余额不足」。
@@ -9819,29 +10044,236 @@ pub fn query_balance(api_key: &str) -> Result<Balance, String> {
     let hard = sub
         .get("hard_limit_usd")
         .and_then(|x| x.as_f64())
-        .ok_or("余额响应缺少 hard_limit_usd（Key 是否有效？）")?;
+        .filter(|x| x.is_finite())
+        .ok_or("余额响应缺少有效的 hard_limit_usd（Key 是否有效？）")?;
     let used = usage.get("total_usage").and_then(|x| x.as_f64()).unwrap_or(0.0);
 
     // 记一条用量快照，供「每日消耗」趋势计算
     crate::usage::record(used, hard);
 
-    // 余额可能为负（已用超过充值额度 = 欠费/超用）。产品上不给用户看负数：
-    // 钳到 0，并把文案换成「余额不足，请充值」。tokens 字段也钳 0，避免前端再算出负的。
-    // ⚠️ hard 已是实时余额（服务端扣过 usage），**不能再减 used/100**（双重扣减 bug，2026-06-17 修）。
-    let raw = (hard * 500_000.0).round() as i64;
-    let tokens = raw.max(0);
-    let text = if tokens <= 0 {
-        "余额不足，请充值".to_string()
-    } else if tokens >= 10_000 {
-        format!("{:.1} 万 token", tokens as f64 / 10_000.0)
-    } else {
-        format!("{tokens} token")
-    };
-    Ok(Balance {
-        tokens,
-        cny: hard.max(0.0),
-        text,
-    })
+    // 换算口径（负数钳 0 / 1 token 占位余额视为 ¥0.00）全在 balance_from_hard_limit 里，见其注释。
+    Ok(balance_from_hard_limit(hard))
+}
+
+#[cfg(test)]
+mod balance_text_tests {
+    use super::*;
+
+    /// 1 token 是 new-api 新建 Key 的占位额度，99 token 是它的人为放大版（都远不够一次预扣）。
+    /// 这两种都必须显示 ¥0.00 —— 旧实现会显示「1 token」，前端还会当它有余额。
+    #[test]
+    fn placeholder_balance_reads_zero() {
+        assert_eq!(format_balance_text(0), "¥0.00");
+        assert_eq!(format_balance_text(1), "¥0.00");
+        assert_eq!(format_balance_text(99), "¥0.00");
+    }
+
+    #[test]
+    fn charged_balances_keep_token_units() {
+        assert_eq!(format_balance_text(100), "100 token");
+        assert_eq!(format_balance_text(9_999), "9999 token");
+        assert_eq!(format_balance_text(10_000), "1.0 万 token");
+        assert_eq!(format_balance_text(100_000), "10.0 万 token");
+        assert_eq!(format_balance_text(500_000), "50.0 万 token");
+    }
+
+    /// hard_limit_usd → Balance 的换算：1 token 占位余额的 cny 必须是 0.0，
+    /// 不能出现「文案 ¥0.00、cny 0.000002」的两套说法。
+    #[test]
+    fn hard_limit_maps_placeholder_to_zero_cny() {
+        let one = balance_from_hard_limit(1.0 / 500_000.0); // 1 token
+        assert_eq!(one.tokens, 1);
+        assert_eq!(one.cny, 0.0);
+        assert_eq!(one.text, "¥0.00");
+
+        let zero = balance_from_hard_limit(0.0);
+        assert_eq!((zero.tokens, zero.cny), (0, 0.0));
+        assert_eq!(zero.text, "¥0.00");
+
+        let small = balance_from_hard_limit(0.000_198); // 99 token
+        assert_eq!((small.tokens, small.cny), (99, 0.0));
+        assert_eq!(small.text, "¥0.00");
+
+        // 0.2 USD = 100 000 token = ¥0.20（刚好过门槛，保留两位小数的实额）
+        let low = balance_from_hard_limit(0.2);
+        assert_eq!(low.tokens, 100_000);
+        assert!((low.cny - 0.2).abs() < 1e-9, "cny 应保留实额: {}", low.cny);
+        assert_eq!(low.text, "10.0 万 token");
+
+        // 1 USD = 500 000 token = ¥1.00
+        let ok = balance_from_hard_limit(1.0);
+        assert_eq!(ok.tokens, 500_000);
+        assert!((ok.cny - 1.0).abs() < 1e-9);
+        assert_eq!(ok.text, "50.0 万 token");
+    }
+
+    /// 欠费（服务端可能回负数）也不给用户看负数。
+    #[test]
+    fn negative_balance_is_clamped() {
+        let b = balance_from_hard_limit(-0.5);
+        assert_eq!((b.tokens, b.cny), (0, 0.0));
+        assert_eq!(b.text, "¥0.00");
+    }
+
+    /// 极端边界（NaN / ±Inf / 极大有限数）必须保持 tokens 与 cny 口径一致且绝不溢出。
+    #[test]
+    fn extreme_balance_inputs_are_bounded() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let b = balance_from_hard_limit(bad);
+            assert_eq!((b.tokens, b.cny), (0, 0.0));
+            assert_eq!(b.text, "¥0.00");
+        }
+        let huge = balance_from_hard_limit(1e20);
+        assert_eq!(huge.cny, MAX_BALANCE_CNY);
+        assert_eq!(huge.tokens, (MAX_BALANCE_CNY * 500_000.0).round() as i64);
+    }
+
+    #[test]
+    fn turn_billing_source_identifies_injected_xiapan() {
+        // 全部走纯函数 / 显式入参断言，绝不读取宿主机真实的 ~/.claude 或 ~/.codex 登录态。
+        let claude_env = vec![
+            ("ANTHROPIC_BASE_URL".into(), "https://api.u-claw.org.cn".into()),
+            ("ANTHROPIC_AUTH_TOKEN".into(), "sk-demo123".into()),
+        ];
+        assert_eq!(turn_billing_source("claude", &claude_env, Some("sk-demo123")), "xiapan");
+
+        let codex_env = vec![
+            ("OPENAI_BASE_URL".into(), "https://api.u-claw.org.cn/v1".into()),
+            ("OPENAI_API_KEY".into(), "sk-demo123".into()),
+        ];
+        let third_party = vec![
+            ("ANTHROPIC_BASE_URL".into(), "https://api.example.com".into()),
+            ("OPENAI_BASE_URL".into(), "https://api.example.com/v1".into()),
+        ];
+        assert_ne!(turn_billing_source("claude", &third_party, Some("sk-demo123")), "xiapan");
+        assert_eq!(
+            turn_billing_source_codex(None, false, &third_party, Some("sk-demo123"), None),
+            "unknown"
+        );
+        assert_eq!(
+            turn_billing_source_codex(Some("model = \"gpt-5\"\n"), false, &[], Some("sk-demo123"), None),
+            "other"
+        );
+
+        // Codex 第三方 provider 块带自带 base_url/bearer 时，即使环境注入了虾盘云 OPENAI_BASE_URL 也不得误报 xiapan
+        let codex_third_party_toml = r#"
+# managed by U-King
+model_provider = "deepseek"
+[model_providers.deepseek]
+name = "DeepSeek"
+base_url = "https://api.deepseek.com/v1"
+experimental_bearer_token = "sk-third-party"
+wire_api = "responses"
+"#;
+        assert_eq!(
+            turn_billing_source_codex(Some(codex_third_party_toml), false, &codex_env, Some("sk-demo123"), None),
+            "other"
+        );
+
+        // Codex 配了虾盘云但用的是用户自填 Key（与设备钱包 Key 不一致），不得误弹设备钱包充值
+        let codex_own_xiapan_toml = r#"
+# managed by U-King
+model_provider = "xiapan"
+[model_providers.xiapan]
+name = "Xiapan"
+base_url = "https://api.u-claw.org.cn/v1"
+experimental_bearer_token = "sk-user-own-key"
+wire_api = "responses"
+"#;
+        assert_eq!(
+            turn_billing_source_codex(Some(codex_own_xiapan_toml), false, &codex_env, Some("sk-demo123"), None),
+            "other"
+        );
+
+        // Codex 配了虾盘云且凭据就是当前设备钱包 Key（即使保留了 auth.json 官方 OAuth、未注入 env）→ xiapan
+        let codex_device_xiapan_toml = r#"
+# managed by U-King
+model_provider = "xiapan"
+[model_providers.xiapan]
+name = "Xiapan"
+base_url = "https://api.u-claw.org.cn/v1"
+experimental_bearer_token = "sk-demo123"
+wire_api = "responses"
+"#;
+        assert_eq!(
+            turn_billing_source_codex(Some(codex_device_xiapan_toml), true, &[], Some("sk-demo123"), None),
+            "xiapan"
+        );
+
+        // Codex 本地代理（codex_proxy.rs）：按实际代理上游与凭据区分虾盘云设备钱包 vs 自定义第三方上游/Key
+        let codex_local_proxy_toml = r#"
+# managed by U-King (Codex 模型路由 · 本地代理)
+model_provider = "uking_deepseek"
+[model_providers.uking_deepseek]
+name = "U-King · DeepSeek"
+base_url = "http://127.0.0.1:18499/v1"
+experimental_bearer_token = "uking-local-proxy"
+wire_api = "responses"
+"#;
+        let custom_third_party_route = crate::codex_proxy::CodexRoute {
+            kind: "custom".into(),
+            model: "deepseek-chat".into(),
+            label: "Custom".into(),
+            base_url: "https://api.example.com/v1".into(),
+            key: "sk-third-party".into(),
+        };
+        let custom_third_party_billing =
+            crate::codex_proxy::proxy_route_billing(Some(&custom_third_party_route), Some("sk-demo123"));
+        assert_eq!(custom_third_party_billing, "other");
+        assert_eq!(
+            turn_billing_source_codex(
+                Some(codex_local_proxy_toml),
+                true,
+                &[],
+                Some("sk-demo123"),
+                Some(custom_third_party_billing)
+            ),
+            "other"
+        );
+
+        let custom_own_xiapan_route = crate::codex_proxy::CodexRoute {
+            kind: "custom".into(),
+            model: "deepseek-flash".into(),
+            label: "Custom Xiapan".into(),
+            base_url: "https://api.u-claw.org.cn/v1".into(),
+            key: "sk-user-own-key".into(),
+        };
+        assert_eq!(
+            crate::codex_proxy::proxy_route_billing(Some(&custom_own_xiapan_route), Some("sk-demo123")),
+            "other"
+        );
+
+        let xiapan_proxy_route = crate::codex_proxy::CodexRoute {
+            kind: "xiapan".into(),
+            model: "deepseek-flash".into(),
+            label: "Xiapan".into(),
+            base_url: String::new(),
+            key: String::new(),
+        };
+        let xiapan_proxy_billing =
+            crate::codex_proxy::proxy_route_billing(Some(&xiapan_proxy_route), Some("sk-demo123"));
+        assert_eq!(xiapan_proxy_billing, "xiapan");
+        assert_eq!(
+            turn_billing_source_codex(
+                Some(codex_local_proxy_toml),
+                true,
+                &[],
+                Some("sk-demo123"),
+                Some(xiapan_proxy_billing)
+            ),
+            "xiapan"
+        );
+        assert_eq!(
+            turn_billing_source_codex(Some(codex_local_proxy_toml), true, &[], Some("sk-demo123"), None),
+            "unknown"
+        );
+
+        // Codex 未写配置且无 OAuth，依赖注入的虾盘云 env → xiapan
+        assert_eq!(turn_billing_source_codex(None, false, &codex_env, Some("sk-demo123"), None), "xiapan");
+
+        // Codex 官方 OAuth 登录 → official
+        assert_eq!(turn_billing_source_codex(None, true, &[], Some("sk-demo123"), None), "official");
+    }
 }
 
 // ============================================================

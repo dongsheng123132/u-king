@@ -1419,17 +1419,17 @@ export function Manager({
                 {t("U-King 官方渠道")}
               </span>
             </div>
-            <div className={cn("mt-0.5 text-[11px]", lowBalance || (deviceKey && !deviceKey.charged) ? "text-red-300" : "text-ink-4")}>
+            <div className={cn("mt-0.5 text-[11px]", lowBalance ? "text-red-300" : "text-ink-3")}>
               {lowBalance
                 ? t("余额偏低，Codex 大模型可能不够一次请求")
                 : deviceKey?.charged
                   ? t("AI 按量扣费，不用不扣")
-                  : t("免填密钥，充值后在工具分配中启用")}
+                  : t("免费装工具 · 对话前充值（支持 ¥1 起自定义体验）")}
             </div>
           </div>
           <div className="ml-auto text-right">
             <div className="text-[10px] text-ink-4 leading-none mb-1">{t("余额")}</div>
-            <div className={cn("text-[20px] font-semibold leading-none font-mono tracking-tight", lowBalance || (deviceKey && !deviceKey.charged) ? "text-red-300" : "text-ink-0")}>
+            <div className={cn("text-[20px] font-semibold leading-none font-mono tracking-tight", lowBalance ? "text-red-300" : "text-ink-0")}>
               {deviceKeyFailed
                 ? t("暂未取得余额 · 重试")
                 : deviceKey?.balance

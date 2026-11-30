@@ -29,27 +29,32 @@ import { useI18n } from "../i18n";
  */
 const KEEP_ALIVE_MAX = 6;
 
-export function UWorkspace({ onToast, pendingChatPrompt, onConsumedChat, onInstallClaude, paneMode }: {
+export function UWorkspace({ visible = true, onToast, pendingChatPrompt, onConsumedChat, onInstallClaude, onRecharge, paneMode }: {
+  /** 工作台 tab 当前是否可见（display 保活时切回要通知子面板刷新就绪状态） */
+  visible?: boolean;
   onToast?: (m: string) => void;
   /** 一条待投递的对话（别的页面「让 AI 帮我…」）—— 来了就开会话、把它发给 AI。 */
   pendingChatPrompt?: { prompt: string; engine?: Engine; passportId?: string } | null;
   onConsumedChat?: () => void;
   onInstallClaude?: () => void;
+  onRecharge?: () => void;
   /** 侧栏两个入口共用同一个 UWorkspace 实例时，决定每个 Chat 默认停在对话态还是终端态。 */
   paneMode?: "chat" | "cli";
 }) {
   return (
     <WorkbenchProvider>
-      <Inner onToast={onToast} pendingChatPrompt={pendingChatPrompt} onConsumedChat={onConsumedChat} onInstallClaude={onInstallClaude} paneMode={paneMode} />
+      <Inner visible={visible} onToast={onToast} pendingChatPrompt={pendingChatPrompt} onConsumedChat={onConsumedChat} onInstallClaude={onInstallClaude} onRecharge={onRecharge} paneMode={paneMode} />
     </WorkbenchProvider>
   );
 }
 
-function Inner({ onToast, pendingChatPrompt, onConsumedChat, onInstallClaude, paneMode }: {
+function Inner({ visible, onToast, pendingChatPrompt, onConsumedChat, onInstallClaude, onRecharge, paneMode }: {
+  visible: boolean;
   onToast?: (m: string) => void;
   pendingChatPrompt?: { prompt: string; engine?: Engine; passportId?: string } | null;
   onConsumedChat?: () => void;
   onInstallClaude?: () => void;
+  onRecharge?: () => void;
   paneMode?: "chat" | "cli";
 }) {
   const { t: tr } = useI18n();
@@ -133,7 +138,7 @@ function Inner({ onToast, pendingChatPrompt, onConsumedChat, onInstallClaude, pa
                 {/* onStatus：会话跑起来/跑完/跑挂了都染左侧那个小圆点。
                     会话是 display 保活的 —— 你在看会话 A 时 B 照样在跑。 */}
                 {/* 🔴 常驻挂载的会话不该有导航权：不往 Chat 传任何「跳去别的页」的回调。 */}
-                <Chat sessionId={t.id} initialWorkspace={t.dir} isActive={isActive} onToast={onToast} onInstallClaude={onInstallClaude} taskName={t.name}
+                <Chat sessionId={t.id} initialWorkspace={t.dir} isActive={visible && isActive} onToast={onToast} onInstallClaude={onInstallClaude} onRecharge={onRecharge} taskName={t.name}
                   paneMode={paneMode}
                   onKeepAliveChange={(pin) => setPinned(t.id, pin)}
                   onStatus={(s) => setTaskStatus(t.id, s)}

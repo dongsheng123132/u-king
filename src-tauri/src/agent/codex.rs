@@ -276,10 +276,14 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
     let l = launcher::resolve("codex");
     let mut c = base_command(&l);
     // 注入虾盘云端点 + 设备 Key：让 Codex 大脑免客户单独配置直连同一套计费（同 claude.rs / 委派）。
-    if let Ok(key) = crate::device::device_key_offline() {
-        for (k, v) in crate::providers::delegation_env(&key) {
-            c.env(k, v);
-        }
+    let device_key = crate::device::device_key_offline().ok();
+    let delegation_env: Vec<(String, String)> = match device_key.as_deref() {
+        Some(key) => crate::providers::delegation_env(key),
+        None => Vec::new(),
+    };
+    let billing = crate::providers::turn_billing_source("codex", &delegation_env, device_key.as_deref());
+    for (k, v) in &delegation_env {
+        c.env(k, v);
     }
     // argv 先攒 Vec 再一次性交给 Command，「看命令」才能摆出一字不差的真实命令（同 claude.rs）。
     let mut args: Vec<String> = vec!["exec".into()];
@@ -308,7 +312,11 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
         if inlined {
             teach.push(user_text.clone());
         }
-        let _ = on_event.send(cmdline::event(&l.program, &l.full_args(&args), "codex", &teach, inlined));
+        let mut cmd_ev = cmdline::event(&l.program, &l.full_args(&args), "codex", &teach, inlined);
+        if let Some(obj) = cmd_ev.as_object_mut() {
+            obj.insert("billing".into(), json!(billing));
+        }
+        let _ = on_event.send(cmd_ev);
     }
 
     if let Some(d) = cwd.as_deref().filter(|p| std::path::Path::new(p).is_dir()) {
@@ -355,11 +363,16 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            for ev in map_codex_event(&v, &task_id) {
+            for mut ev in map_codex_event(&v, &task_id) {
                 tlog.on_event(
                     ev.get("kind").and_then(|k| k.as_str()).unwrap_or(""),
                     ev.get("name").and_then(|n| n.as_str()),
                 );
+                if ev.get("kind").and_then(|k| k.as_str()) == Some("done") {
+                    if let Some(obj) = ev.as_object_mut() {
+                        obj.insert("billing".into(), json!(billing));
+                    }
+                }
                 let _ = on_event.send(ev);
             }
         }
@@ -383,7 +396,7 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
     let err_text = err_buf.lock().map(|g| g.trim().to_string()).unwrap_or_default();
     // 卡死判定排在 interrupted 前面：看门狗靠杀进程收场，进程状态跟「人按了停止」一模一样，
     // 顺序摆错就会把「它挂了」报成「你停了它」（同 claude.rs）。
-    let done = if wd.stalled() {
+    let mut done = if wd.stalled() {
         json!({ "kind": "done", "status": "timeout", "stall_secs": STALL_SECS })
     } else if interrupted {
         json!({ "kind": "done", "status": "interrupted" })
@@ -392,6 +405,9 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
     } else {
         json!({ "kind": "done", "status": "error", "code": code, "message": err_text })
     };
+    if let Some(obj) = done.as_object_mut() {
+        obj.insert("billing".into(), json!(billing));
+    }
     // 定性读同一个 done 事件，不另起一套判断（同 claude.rs）。
     tlog.finish(done.get("status").and_then(|s| s.as_str()).unwrap_or("?"), code);
     let _ = on_event.send(done);

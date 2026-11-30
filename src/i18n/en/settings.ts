@@ -562,4 +562,5 @@ export const settings: Record<string, string> = {
   "添加到 {tool}": "Add to {tool}",
   "展开模型清单": "Show model list",
   "共 {n} 个，输入可筛选": "{n} models — type to filter",
+  "免费装工具 · 对话前充值（支持 ¥1 起自定义体验）": "Tools are free · top up before chatting (custom from ¥1)",
 };

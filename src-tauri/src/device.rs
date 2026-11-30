@@ -81,8 +81,9 @@ pub struct DeviceKey {
     /// 上游发请求前要按「最多可能用掉多少」预扣一笔。Claude Code 上下文大，
     /// 单次预扣实测要 ¥0.358（客户 2026-08-18 的原话：
     /// `403 token quota is not enough, token remain quota: ¥0.340274, need quota: ¥0.358240`）。
-    /// 于是余额剩三毛多的老客户**一条都发不出去**，而 `charged = tokens > 0` 判它
-    /// 「已充值可用」→ 界面绿着、引导横幅不出现 —— 报告是对的，世界是坏的。
+    /// 于是余额剩三毛多的老客户**一条都发不出去**，而 `charged`（旧口径 `tokens > 0`）
+    /// 判它「已充值可用」→ 界面绿着、引导横幅不出现 —— 报告是对的，世界是坏的。
+    /// （`charged` 现在按 `MIN_CHARGED_TOKENS` 判，占位余额不再算已充值；见 `balance_flags`。）
     ///
     /// 这一位不替代 `charged`（他确实充过值，说他没充是撒谎），只是把
     /// 「快撞门槛了」显式说出来。
@@ -111,6 +112,25 @@ fn cache_path() -> PathBuf {
     uking_home().join("device.json")
 }
 
+/// 「余额偏低」门槛取 ¥0.5：实测挡住客户的那次预扣是 ¥0.358（Claude Code + 默认模型）。
+/// 留 40% 余量是因为**预扣额随上下文和模型价浮动**，钉死在 0.358 会让「刚好过线
+/// 又当场被拒」的人拿不到提醒 —— 提醒早一点只是多看一眼，晚一点就是发不出去还不知道为什么。
+const LOW_BALANCE_CNY: f64 = 0.5;
+
+/// 从余额算出 `(charged, low_balance)` —— 两个标志的唯一判据（纯函数，单测直接打这里）。
+///
+/// `charged` 用 `MIN_CHARGED_TOKENS` 而不是 `tokens > 0`：new-api 新建 Key 的初始
+/// `remain_quota` 是 1 token（约 ¥0.000002），旧口径会让全新机器既显示「余额已可用」的绿勾、
+/// 又挂上「余额偏低」的红字催钱。100 token 以下一律当没充过值。
+///
+/// `low_balance` 只在 `charged` 之上才有意义：没充值的机器不该被说成「余额偏低」，
+/// 它压根还没开始（前端给它的文案是「充值开通」）。
+pub(crate) fn balance_flags(b: &providers::Balance) -> (bool, bool) {
+    let charged = b.tokens >= providers::MIN_CHARGED_TOKENS;
+    let low_balance = charged && b.cny < LOW_BALANCE_CNY;
+    (charged, low_balance)
+}
+
 /// 取设备 Key（缓存优先），并顺手查一次余额。
 pub fn get_device_key() -> Result<DeviceKey, String> {
     // 先把身份收敛好（绑定 / 迁移 / 把上次没走完的收尾）。best-effort，失败不阻塞。
@@ -129,15 +149,10 @@ pub fn get_device_key() -> Result<DeviceKey, String> {
     }
     let key = key_after;
     let st = load_state();
-    let charged = balance.as_ref().is_some_and(|b| b.tokens > 0);
-    // 门槛取 ¥0.5：实测挡住客户的那次预扣是 ¥0.358（Claude Code + 默认模型）。
-    // 留 40% 余量是因为**预扣额随上下文和模型价浮动**，钉死在 0.358 会让「刚好过线
-    // 又当场被拒」的人拿不到提醒 —— 提醒早一点只是多看一眼，晚一点就是发不出去还不知道为什么。
-    const LOW_BALANCE_CNY: f64 = 0.5;
-    let low_balance = balance
+    let (charged, low_balance) = balance
         .as_ref()
-        .map(|b| b.tokens > 0 && b.cny < LOW_BALANCE_CNY)
-        .unwrap_or(false);
+        .map(balance_flags)
+        .unwrap_or((false, false));
     Ok(DeviceKey {
         // 充值页 = 国内可达的 u-claw.org.cn/recharge（带真实充值表单，读 key 参数）。
         // ⚠️ 不能用 api.u-claw.org / cloud.u-claw.org —— 这两个子域指向新加坡
@@ -1014,6 +1029,53 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::{classify_pending, sha256_hex, DeviceState, PendingPolicy, PENDING_MIGRATE, PENDING_ROTATE};
+
+    fn bal(tokens: i64, cny: f64) -> crate::providers::Balance {
+        crate::providers::Balance {
+            tokens,
+            cny,
+            text: crate::providers::format_balance_text(tokens),
+        }
+    }
+
+    /// new-api 新建 Key 的占位余额（1 token ≈ ¥0.000002）不能判成「已充值」——
+    /// 否则新机器同时拿到绿勾和「余额偏低」红字，两句话互相打架。
+    #[test]
+    fn placeholder_balance_is_neither_charged_nor_low() {
+        for tokens in [0i64, 1, 99] {
+            assert_eq!(
+                super::balance_flags(&bal(tokens, 0.0)),
+                (false, false),
+                "{tokens} token 是占位余额，不能算已充值"
+            );
+        }
+    }
+
+    /// 门槛两侧：100 000 token（¥0.20）已充值但不够垫一次预扣 → low；
+    /// 500 000 token（¥1.00）已充值且够用 → 不 low。
+    #[test]
+    fn charged_threshold_and_low_balance() {
+        assert_eq!(super::balance_flags(&bal(100_000, 0.20)), (true, true));
+        assert_eq!(super::balance_flags(&bal(500_000, 1.00)), (true, false));
+        // 刚好过门槛、余额极低：算已充值，也照实报 low（不能拿余额低反推没充值）
+        assert_eq!(super::balance_flags(&bal(100, 0.0002)), (true, true));
+        // 门槛正下方：不 charged 就不报 low（前端文案是「充值开通」，不是「余额偏低」）
+        assert_eq!(super::balance_flags(&bal(99, 0.000198)), (false, false));
+    }
+
+    /// 端到端口径：服务端余额 → Balance → 标志，走的是真实换算函数，不是手搓结构体。
+    #[test]
+    fn new_machine_raw_quota_is_not_charged() {
+        let one = crate::providers::balance_from_hard_limit(1.0 / 500_000.0);
+        assert_eq!((one.tokens, one.cny, one.text.as_str()), (1, 0.0, "¥0.00"));
+        assert_eq!(super::balance_flags(&one), (false, false));
+
+        let paid = crate::providers::balance_from_hard_limit(0.2);
+        assert_eq!(super::balance_flags(&paid), (true, true));
+
+        let healthy = crate::providers::balance_from_hard_limit(1.0);
+        assert_eq!(super::balance_flags(&healthy), (true, false));
+    }
 
     #[test]
     fn wallet_consumer_sync_runs_once_per_key_unless_forced() {

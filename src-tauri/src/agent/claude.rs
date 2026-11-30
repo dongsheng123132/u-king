@@ -338,9 +338,10 @@ fn run_turn(
     // 这一轮**真的会注入**给子进程的 env（只算一次，下面 spawn 前直接套用）。
     // 拿不到设备 Key 时这里是空的 —— 那就等于「模型不由我们决定」，口径必须是未知，
     // 不能拿预置值去猜（否则会把不是这个模型的 sid 记成这个模型）。
-    let delegation_env: Vec<(String, String)> = match crate::device::device_key_offline() {
-        Ok(key) => crate::providers::delegation_env(&key),
-        Err(_) => Vec::new(),
+    let device_key = crate::device::device_key_offline().ok();
+    let delegation_env: Vec<(String, String)> = match device_key.as_deref() {
+        Some(key) => crate::providers::delegation_env(key),
+        None => Vec::new(),
     };
     let injected_model = delegation_env
         .iter()
@@ -353,6 +354,7 @@ fn run_turn(
     // transcript 里落的是 `deepseek-flash` ⇒ 注入的 `ANTHROPIC_MODEL` 确实压过 settings.json 的 model。
     let xiapan = delegation_env.iter()
         .any(|(name, value)| name == "ANTHROPIC_BASE_URL" && crate::providers::is_xiapan_endpoint(value));
+    let billing = crate::providers::turn_billing_source("claude", &delegation_env, device_key.as_deref());
     let cur_model = explicit_model.clone().or(injected_model);
 
     // 🔴 **续接前先看这个会话在不在这个目录下**（2026-08-18 客户实拍：
@@ -428,7 +430,11 @@ fn run_turn(
     // 但用户照样能看到我们试图跑的是哪一条（排障时这行比任何报错都管用）。
     // 展示的是**解包后**真跑的那条（可能是 `node …\cli.js …`）—— 同一事实只有一份，
     // 而且它顺便回答了「这台机器上到底哪个 claude 在跑」，比 .cmd 壳的路径更有信息量。
-    let _ = on_event.send(cmdline::event(&l.program, &l.full_args(&args), "claude", &teach, inlined));
+    let mut cmd_ev = cmdline::event(&l.program, &l.full_args(&args), "claude", &teach, inlined);
+    if let Some(obj) = cmd_ev.as_object_mut() {
+        obj.insert("billing".into(), serde_json::json!(billing));
+    }
+    let _ = on_event.send(cmd_ev);
 
     if let Some(d) = cwd.as_deref().filter(|p| std::path::Path::new(p).is_dir()) {
         c.current_dir(d);
@@ -617,7 +623,10 @@ fn run_turn(
     } else {
         None
     };
-    let done = settle_event(wd.stalled(), interrupted, code, err_text, ctx_hint);
+    let mut done = settle_event(wd.stalled(), interrupted, code, err_text, ctx_hint);
+    if let Some(obj) = done.as_object_mut() {
+        obj.insert("billing".into(), serde_json::json!(billing));
+    }
     // 日志里的定性**读同一个 done 事件**，不另起一套判断 —— 否则界面说「你停了它」、
     // 日志说「它挂了」，两边都不可信（同一事实只留一份，宪法第 8 条）。
     tlog.finish(

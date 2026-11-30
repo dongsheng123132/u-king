@@ -1,6 +1,6 @@
 {
-  "pairs": 39,
-  "why": "自动收紧（解开了耦合）",
+  "pairs": 40,
+  "why": "本轮账单归属必须同时看注入的 env 与本地代理实际路由，两条事实分属 providers 与 codex_proxy；判定收在 providers::turn_billing_source 单一入口，拆到调用方会让两处口径漂移。目录解析已下沉 installer::codex_home_dir，只剩 active_proxy_billing 这一个只读查询。",
   "list": [
     "agent → device",
     "agent → journal",
@@ -28,6 +28,7 @@
     "feedback → report",
     "guard → device",
     "install → guard",
+    "providers → codex_proxy",
     "providers → dshdesk",
     "providers → tools",
     "providers → usage",

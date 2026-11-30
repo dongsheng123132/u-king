@@ -28,7 +28,7 @@ import { describeImages, fileLabel, ImageDescribeError, isImageFile, visionError
 import { PendingImageChips, usePendingImages } from "./PendingImages";
 import { MiniMd } from "../lib/miniMd";
 import { TermPanel, type TermPanelApi } from "./panels/TermPanel";
-import { ChatPanel, ProducedFile, deliverableExt, producedFiles } from "./panels/ChatPanel";
+import { ChatPanel, ProducedFile, deliverableExt, humanizeError, isQuotaErrorText, producedFiles } from "./panels/ChatPanel";
 // 相对路径 → 绝对路径只此一份实现（终端链接和这里用同一个，跨平台分隔符也在它里面判）
 import { resolvePath } from "./term/fileLinks";
 import { ENGINE_TUI_CMD, type Engine } from "./types";
@@ -72,7 +72,7 @@ export const ENGINES: { id: Engine; label: string }[] = [
 // ENGINES / Engine 类型 / 各面板代码都不动（还要拿 ENGINES 查 label），只是顶栏「大脑」下拉不再提供入口。
 export const PICKABLE_ENGINES: Engine[] = ["claude"];
 
-type TextItem = { type: "text"; role: "user" | "assistant"; content: string };
+type TextItem = { type: "text"; role: "user" | "assistant"; content: string; detail?: string; needRecharge?: boolean; isError?: boolean };
 type ToolItem = { type: "tool"; name: string; phase: "running" | "done" | "error"; prompt?: string; path?: string; command?: string; output?: string; b64?: string; url?: string; message?: string; oldStr?: string; newStr?: string; isNew?: boolean };
 type ApprovalItem = { type: "approval"; id: string; tool: string; action?: string; inputKeys?: string[]; path?: string; bytes?: number; command?: string; decided?: "approved" | "rejected"; oldStr?: string; newStr?: string };
 type Item = TextItem | ToolItem | ApprovalItem;
@@ -113,7 +113,7 @@ const RIGHT_META: { kind: RightKind; label: string; title: string; icon: typeof 
 // 跨轮历史裁剪在 `historyTrim.ts`：12 万字符掐头留尾 + 硬截断上界，纯函数可直跑边界测试。
 function toApiMessages(items: Item[], systemText: string) {
     const msgs: { role: string; content: string }[] = [];
-    for (const it of items) if (it.type === "text" && it.content) msgs.push({ role: it.role, content: it.content });
+    for (const it of items) if (it.type === "text" && it.content && !it.isError) msgs.push({ role: it.role, content: it.content });
     return trimHistoryForPayload(msgs, systemText);
 }
 const fileToolLabel: Record<string, string> = { list_dir: "列目录", read_file: "读文件", write_file: "写文件", edit_file: "改文件", run_command: "跑命令" };
@@ -194,7 +194,7 @@ function saveChatItems(sessionId: string, items: Item[]): Promise<boolean> {
   return enqueueSessionSave(sessionId, trimmed);
 }
 
-export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = "", isActive = true, onKeepAliveChange, onTitle, onInstallClaude, taskName, onStatus, paneMode = "chat" }: { onToast?: (m: string) => void; sessionId?: string; initialWorkspace?: string; isActive?: boolean; /** 当会话存在存活终端、正在运行或有待落盘消息时通知宿主免于 LRU 淘汰 */ onKeepAliveChange?: (pin: boolean) => void; onTitle?: (t: string) => void; onInstallClaude?: () => void; taskName?: string;
+export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = "", isActive = true, onKeepAliveChange, onTitle, onInstallClaude, onRecharge, taskName, onStatus, paneMode = "chat" }: { onToast?: (m: string) => void; sessionId?: string; initialWorkspace?: string; isActive?: boolean; /** 当会话存在存活终端、正在运行或有待落盘消息时通知宿主免于 LRU 淘汰 */ onKeepAliveChange?: (pin: boolean) => void; onTitle?: (t: string) => void; onInstallClaude?: () => void; onRecharge?: () => void; taskName?: string;
   /** 这一轮跑起来了 / 跑完了 / 跑挂了 —— 宿主拿去染左侧列表那个小圆点。不传也照常能用。 */
   onStatus?: (s: "running" | "idle" | "error") => void;
   /** 「对话工作台」vs「终端工作台」两个侧栏入口共用同一批会话：cli = 默认停在终端态
@@ -919,6 +919,18 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     setBusy(true);
     onStatus?.("running");
     const payload = toApiMessages(history, systemText);
+    // 锁定本轮实际使用的计费供应商（避免本轮跑一半用户切换模型导致报错归错钱包）
+    const turnIsXiapan = !activeProvider || activeProvider.builtin_recharge;
+    const appendErrorBubble = (rawMsg: string) => {
+      const raw = (rawMsg || "").trim() || t("对话失败");
+      const known = humanizeError(raw, turnIsXiapan ? "xiapan" : "other");
+      const detail = raw.length > 600 ? "…" + raw.slice(-600) : raw;
+      const needRecharge = turnIsXiapan && isQuotaErrorText(raw);
+      const content = known
+        ? t("⚠️ {what}\n\n**怎么办**：{how}", { what: t(known[0]), how: t(known[1], known[2]) })
+        : t("⚠️ 这一轮对话没跑成，请稍后重试，或展开下方「查看技术详情」查看原始报错。");
+      setItems((prev) => [...prev, { type: "text", role: "assistant", content, detail, needRecharge, isError: true }]);
+    };
     let sawDone = false;
     await wrapGenAICall({
       model,
@@ -966,7 +978,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         otel.response({ id: ev.request_id ?? ev.response_id ?? null });
         // 左侧小圆点的真相源；队列放行统一放到 invoke("chat_send") 真正结束（后端槽位已释放）后执行。
         onStatus?.(ev.status === "error" ? "error" : "idle");
-        if (ev.status === "error") onToast?.(ev.message || t("对话失败"));
+        if (ev.status === "error") appendErrorBubble(ev.message || t("对话失败"));
       }
     };
     try {
@@ -977,7 +989,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     } catch (e) {
       if (turnGenRef.current === gen) {
         onStatus?.("error");
-        onToast?.(t("对话启动失败: {e}", { e: String(e) }));
+        appendErrorBubble(String(e));
       }
     } finally {
       if (stopHintTimer.current !== null) {
@@ -1115,14 +1127,28 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     let alive = true;
     let installing = false;
     let failures = 0;
+    let notified = false;
+    let id: number | null = null;
+    const stopPolling = () => {
+      if (id !== null) {
+        window.clearInterval(id);
+        id = null;
+      }
+    };
     const tick = async () => {
       try {
         const d = await invoke<{ claude?: { found?: boolean } }>("detect_stack");
         if (!alive) return;
         if (d?.claude?.found) {
-          // 已经聊起来了就别中途换大脑（上下文接不上），留给下一个新会话。
+          stopPolling();
+          if (!notified) {
+            notified = true;
+            window.dispatchEvent(new Event("uking:stack-updated"));
+          }
+          // 无论当前会话是否已开聊，Claude Code 既已装好就结束后台轮询；
+          // 只有还没开聊时才无缝切回 Claude（已开聊的不中途换大脑，留给下个新会话）。
+          setAutoFallbackLight(false);
           if (itemsLenRef.current === 0 && !busyRef.current) {
-            setAutoFallbackLight(false);
             setEngine("claude");
           }
           return;
@@ -1136,12 +1162,24 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       // 跟首页安装按钮同一条流水线（`runtime.aitool.install`），不是在 Chat 里另造一份。
       // confirmed 由产品默认行为背书（默认就给最好的），不再问用户一次。
       void callAction(ACTION.RUNTIME_AITOOL_INSTALL, { tool_id: "claude-code" }, { confirmed: true })
+        .then((env) => {
+          if (!alive) return;
+          const res = env.ok ? (env.result as { ok?: boolean } | null | undefined) : null;
+          if (!env.ok || res?.ok === false) {
+            failures += 1;
+            return;
+          }
+          if (!notified) {
+            notified = true;
+            window.dispatchEvent(new Event("uking:stack-updated"));
+          }
+        })
         .catch(() => { failures += 1; /* 装不上就继续用内置轻助手 */ })
         .finally(() => { installing = false; });
     };
     void tick();
-    const id = window.setInterval(() => void tick(), 8000);
-    return () => { alive = false; window.clearInterval(id); };
+    id = window.setInterval(() => void tick(), 8000);
+    return () => { alive = false; stopPolling(); };
   }, [autoFallbackLight]);
 
   // 键盘字号缩放快捷键（Cmd/Ctrl + +/-/0），释放顶栏视觉空间
@@ -1371,6 +1409,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
             ) : engine === "claude" || engine === "codex" ? (
               /* claude / codex：都走结构化卡片（ChatPanel + agent/claude.rs / agent/codex.rs 的 JSONL） */
               <ChatPanel key={engine} taskId={`${sessionId}-${engine}`} cwd={workspace} active={isActive} agent={engine} title={taskName} onRunInTerminal={pasteToTerminal} onStatus={onStatus} onQuickPick={applyQuick} onPreview={openProducedFile}
+                onRecharge={onRecharge}
                 modelPicker={modelPicker}
                 onBusyChange={(b) => { setPanelBusy(b); if (b) setSessionBusy(sessionId, true); }}
                 isClosing={() => isSessionClosing(sessionId)}
@@ -1557,9 +1596,26 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                     {it.content
                       ? <MiniMd text={it.content} onRunInTerminal={pasteToTerminal} />
                       : (busy && i === items.length - 1 ? <Loader2 size={14} className="animate-spin text-accent mt-1" /> : "")}
+                    {it.needRecharge && onRecharge && (
+                      <div className="mt-2.5">
+                        <button
+                          type="button"
+                          onClick={onRecharge}
+                          className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12px] font-semibold hover:bg-accent-600 shadow-sm transition-colors"
+                        >
+                          {t("立即充值（支持 ¥1 起体验）")}
+                        </button>
+                      </div>
+                    )}
+                    {it.detail && (
+                      <details className="mt-2 rounded-lg border border-white/[0.08] bg-bg-1/70 px-3 py-1.5 text-[11.5px] text-ink-3">
+                        <summary className="cursor-pointer select-none hover:text-ink-1">{t("查看技术详情")}</summary>
+                        <pre className="mt-1.5 whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-ink-2">{it.detail}</pre>
+                      </details>
+                    )}
                   </div>
                   {it.content && (
-                    <button onClick={() => copyText(it.content)} title={t("复制这段")} className="absolute bottom-0 right-0 opacity-0 group-hover:opacity-100 inline-flex items-center justify-center w-6 h-6 rounded-md bg-bg-2/90 border border-white/[0.08] text-ink-4 hover:text-ink-1 transition-opacity"><Copy size={12} /></button>
+                    <button onClick={() => copyText(it.detail ? `${it.content}\n\n${it.detail}` : it.content)} title={t("复制这段")} className="absolute bottom-0 right-0 opacity-0 group-hover:opacity-100 inline-flex items-center justify-center w-6 h-6 rounded-md bg-bg-2/90 border border-white/[0.08] text-ink-4 hover:text-ink-1 transition-opacity"><Copy size={12} /></button>
                   )}
                 </div>
               );

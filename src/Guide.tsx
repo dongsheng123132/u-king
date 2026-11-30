@@ -186,7 +186,7 @@ export function Guide({
         <div className="mt-4 grid gap-2 sm:grid-cols-3">
           {[
             { done: !!deviceKey?.key, label: t("生成专属 Key"), desc: deviceKey?.key ? t("已绑定本机") : t("稍等几秒自动生成") },
-            { done: charged, label: t("微信/支付宝充值"), desc: charged ? t("余额已可用") : t("¥20 起充，到账即时") },
+            { done: charged, label: t("微信/支付宝充值"), desc: charged ? t("余额已可用") : t("支持 ¥1 起自定义体验，到账即时") },
             { done: charged, label: t("开始用 AI"), desc: t("聊天、写代码、画图、视频") },
           ].map((s, i) => (
             <div
