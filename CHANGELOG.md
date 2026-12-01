@@ -5,6 +5,13 @@
 > 版本号四处同步：`src/version.ts` / `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml`，
 > 外加官网下发的更新说明（自升级判据）。
 
+## 1.5.1（2026-12-01）
+
+这版专治客户实拍的**「AI 作图大片空白看不到图、无法下载」**问题（`845723e`）：
+
+- **修掉长「改写提示词」横向撑爆整页把图顶出屏外**：`Create.tsx`（`md:flex-row` 右栏）、`App.tsx` 与 `Draw.tsx`（含同级 `Video.tsx` / `QrMerge.tsx`）整条 flex 链补齐 `min-w-0`，`Draw.tsx` 改写行由不换行 `truncate` 改为 `break-words line-clamp-2`（悬停看全文），对话流加 `overflow-x-hidden`。数百字长提示词下图片严格居中留在可视区、顶栏与底栏按钮不再被顶出屏幕。
+- **修掉 Windows 另存为弹窗沉底与图片真实格式校验**：`export_draw` / `export_video` / `export_qr_merge` 绑定主窗口 `.set_parent(&win)`；`draw.rs` 新增 `detect_image_format` 按 PNG/JPEG/WebP/GIF 魔数识别真实 MIME 与导出扩展名，损坏或缺失的历史图不再回传坏 data URL，直接转成清晰报错并附「再画一版」按钮；「用它改图」对非 PNG 历史图自动转 RGBA PNG；下载按钮补「保存中…」反馈与防连点。
+
 ## 1.5.0（2026-11-30）
 
 这版是**新手闭环**：在阿里云 Windows Server 2022（1024×768、全新系统）上从双击 exe 一路走到
