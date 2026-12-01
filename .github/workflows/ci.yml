@@ -41,8 +41,15 @@ jobs:
       - name: 关键修复未回退
         run: |
           set -e
-          grep -q 'hard \* 500_000' src-tauri/src/providers.rs \
+          # 1.5.0 重构后余额换算收进 balance_from_hard_limit（多了钳制上限），表达式从
+          # `hard * 500_000` 变成 `clamped * 500_000.0`；判据跟着指向现实现，同一条不变式：
+          # 余额 = hard_limit_usd × 500000，且**换算里绝不再减 total_usage/used**（双重扣减 bug）。
+          # 负向断言只看这个函数体：query_balance 里的 `used` 只是喂 usage 快照，不是扣减。
+          grep -q 'clamped \* 500_000\.0' src-tauri/src/providers.rs \
             || { echo "✗ 双重扣减修复被回退(providers.rs)"; exit 1; }
+          if awk '/fn balance_from_hard_limit/,/^}/' src-tauri/src/providers.rs | grep -qE 'total_usage|\bused\b'; then
+            echo "✗ 余额换算里又减了 used / total_usage(双重扣减回归)"; exit 1
+          fi
           echo "✓ 双重扣减修复在"
           grep -q 'persist_python_scripts_path' src-tauri/src/installer.rs \
             || { echo "✗ Hermes PATH 持久化修复丢失(installer.rs)"; exit 1; }
