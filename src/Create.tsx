@@ -67,10 +67,11 @@ export function Create({
 
   return (
     // 高度链的一环（测试报告 #005）：外层 main 已改成不滚的 flex 容器，
-    // 这里必须把高度往下传，否则子页的 h-full 拿不到确定高度。
-    <div className="flex flex-col flex-1 min-h-0 gap-4">
+    // 这里必须把高度与 min-w-0 一起往下传，否则子页出现超长改写提示词时会把整栏横向撑爆、
+    // 把居中显示的图片和右侧按钮全部顶出视口（客户实拍「只剩大片空白、看不到图」的根因）。
+    <div className="flex flex-col flex-1 min-h-0 min-w-0 w-full gap-4">
       {/* 创作功能栏只在这个唯一的创作入口出现；不在全局侧栏再放第二组入口。 */}
-      <div className="flex min-h-0 flex-1 flex-col gap-4 md:flex-row">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 md:flex-row">
       <nav aria-label={t("AI 创作")} className="flex shrink-0 gap-1.5 overflow-x-auto md:w-36 md:flex-col md:overflow-visible">
         {SUBS.map((s) => {
           const Icon = s.icon;
@@ -105,24 +106,24 @@ export function Create({
         </button>
       </nav>
 
-      {/* 子页内容：可用页面访问过即挂载，display 切换保活。 */}
-      <div className="flex min-h-0 flex-1 flex-col">
+      {/* 子页内容：可用页面访问过即挂载，display 切换保活。min-w-0 防止超长文本把 md:flex-row 撑出视口。 */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {mounted.has("draw") && (
-        <div className="flex-1 min-h-0" style={{ display: sub === "draw" ? undefined : "none" }}>
+        <div className="flex-1 min-h-0 min-w-0" style={{ display: sub === "draw" ? undefined : "none" }}>
           <Suspense fallback={<Fallback />}>
             <Draw deviceKey={deviceKey} onToast={onToast} onRecharge={onRecharge} onGoSkillPack={onGoSkillPack} />
           </Suspense>
         </div>
       )}
       {mounted.has("video") && (
-        <div className="flex-1 min-h-0" style={{ display: sub === "video" ? undefined : "none" }}>
+        <div className="flex-1 min-h-0 min-w-0" style={{ display: sub === "video" ? undefined : "none" }}>
           <Suspense fallback={<Fallback />}>
             <Video deviceKey={deviceKey} onToast={onToast} onRecharge={onRecharge} onGoSkillPack={onGoSkillPack} />
           </Suspense>
         </div>
       )}
       {mounted.has("qrmerge") && (
-        <div className="flex-1 min-h-0" style={{ display: sub === "qrmerge" ? undefined : "none" }}>
+        <div className="flex-1 min-h-0 min-w-0" style={{ display: sub === "qrmerge" ? undefined : "none" }}>
           <Suspense fallback={<Fallback />}>
             <QrMerge deviceKey={deviceKey} onToast={onToast} onRecharge={onRecharge} />
           </Suspense>

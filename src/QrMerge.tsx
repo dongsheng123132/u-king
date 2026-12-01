@@ -543,7 +543,7 @@ export function QrMerge({
   const quietH = layer ? layer.h * (1 + 2 * QUIET_ZONE_RATIO) : 0;
 
   return (
-    <div className="flex flex-col h-full min-h-0">
+    <div className="flex flex-col h-full min-h-0 min-w-0">
       {/* 顶栏 */}
       <section className="flex flex-wrap items-center gap-3 rounded-card border border-white/[0.06] bg-bg-2 px-5 py-3 shrink-0">
         <QrCodeIcon size={18} className="text-accent shrink-0" />

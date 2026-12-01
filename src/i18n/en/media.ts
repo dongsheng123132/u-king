@@ -242,4 +242,5 @@ export const media: Record<string, string> = {
   "高清": "HD",
   "已切高清：更精细，但约 4 倍价钱；通用配图用标准即可":
     "Switched to HD: finer, but ~4× the cost; Standard is fine for everyday images",
+  "保存中…": "Saving…",
 };

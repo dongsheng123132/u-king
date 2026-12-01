@@ -136,18 +136,51 @@ pub fn save_record(
     Ok(id)
 }
 
-/// 读全部历史（最近在前），图片读回 data URL 给前端 <img>。
+/// 按文件魔数识别真实图片格式 `(mime, ext)`：上游模型可能返回 PNG / JPEG / WebP / GIF，
+/// 若历史里存进了损坏的非图片字节（例如老版本误落盘的 HTML/JSON 错误页）返回 None。
+pub fn detect_image_format(b: &[u8]) -> Option<(&'static str, &'static str)> {
+    if b.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some(("image/png", "png"))
+    } else if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(("image/jpeg", "jpg"))
+    } else if b.len() > 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
+        Some(("image/webp", "webp"))
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some(("image/gif", "gif"))
+    } else {
+        None
+    }
+}
+
+/// 读全部历史（最近在前），图片读回带真实 MIME 的 data URL 给前端 <img>。
+/// 历史文件若已损坏（不是有效图片），不返回坏 data URL，直接转成清晰错误提示避免前端空白与无效下载。
 #[tauri::command]
 pub fn list_draw_history() -> Vec<DrawItemOut> {
     read_file()
         .items
         .into_iter()
         .map(|r| {
-            let src = r.file.as_ref().and_then(|name| {
-                std::fs::read(draw_dir().join(name))
-                    .ok()
-                    .map(|bytes| format!("data:image/png;base64,{}", b64_encode(&bytes)))
-            });
+            let mut src = None;
+            let mut error = r.error;
+            if let Some(name) = r.file.as_ref() {
+                match std::fs::read(draw_dir().join(name)) {
+                    Ok(bytes) => {
+                        if let Some((mime, _)) = detect_image_format(&bytes) {
+                            src = Some(format!("data:{mime};base64,{}", b64_encode(&bytes)));
+                        } else if error.is_none() {
+                            error = Some(
+                                "这张图在本机存坏了（文件内容不是有效图片，多半是上次下载未完整）。请点「再画一版」重新生成。"
+                                    .into(),
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        if error.is_none() {
+                            error = Some("本地图片文件已不存在，请点「再画一版」重新生成。".into());
+                        }
+                    }
+                }
+            }
             DrawItemOut {
                 id: r.id,
                 prompt: r.prompt,
@@ -155,7 +188,7 @@ pub fn list_draw_history() -> Vec<DrawItemOut> {
                 size: r.size,
                 src,
                 revised: r.revised,
-                error: r.error,
+                error,
                 ts: r.ts,
             }
         })
@@ -239,4 +272,32 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_image_format;
+
+    #[test]
+    fn detect_image_format_recognizes_real_headers_and_rejects_error_pages() {
+        assert_eq!(
+            detect_image_format(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0]),
+            Some(("image/png", "png"))
+        );
+        assert_eq!(
+            detect_image_format(&[0xFF, 0xD8, 0xFF, 0xE0, 0]),
+            Some(("image/jpeg", "jpg"))
+        );
+        assert_eq!(
+            detect_image_format(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            Some(("image/webp", "webp"))
+        );
+        assert_eq!(
+            detect_image_format(b"GIF89a\x01\x00"),
+            Some(("image/gif", "gif"))
+        );
+        assert_eq!(detect_image_format(br#"{"error":"not found"}"#), None);
+        assert_eq!(detect_image_format(b"<!DOCTYPE html>404"), None);
+        assert_eq!(detect_image_format(b""), None);
+    }
 }

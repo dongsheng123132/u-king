@@ -352,6 +352,7 @@ export function Draw({
    * 后端已堵住新坏图，这里兜住**已经存坏的老记录**：当场说清坏在哪、下一步点什么。
    */
   const [broken, setBroken] = useState<Record<number, true>>({});
+  const [exportingId, setExportingId] = useState<number | null>(null);
   const markBroken = (id: number) => setBroken((m) => (m[id] ? m : { ...m, [id]: true }));
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -451,10 +452,17 @@ export function Draw({
     onToast(t("已填回提示词，改几个字或直接点生成"));
   };
 
-  // 老手迭代②：把这张出图设为参考图（图生图），在原图基础上微调
-  const editFromImage = (it: DrawItem) => {
+  // 老手迭代②：把这张出图设为参考图（图生图），在原图基础上微调。
+  // 统一转成 RGBA PNG（兼容 WebP/JPEG 历史图，避免 edits 端点报格式不兼容）。
+  const editFromImage = async (it: DrawItem) => {
     if (!it.src) return;
-    drawState.refs = [it.src];
+    let refData = it.src;
+    try {
+      refData = await dataUrlToEditPng(it.src);
+    } catch {
+      /* 转换失败保留原 data URL 兜底 */
+    }
+    drawState.refs = [refData];
     drawState.prompt = "";
     setActivePreset(null);
     notify();
@@ -472,20 +480,24 @@ export function Draw({
     }
   };
 
-  // 另存为：走后端原生「保存」对话框 + 拷磁盘文件（不依赖 <a download>，Mac 上才靠谱）
+  // 另存为：走后端原生「保存」对话框 + 拷磁盘文件（不依赖 <a download>，Windows/Mac 都可靠）
   const exportDraw = async (id: number) => {
+    if (exportingId === id) return;
+    setExportingId(id);
     try {
       const p = await invoke<string | null>("export_draw", { id });
       if (p) onToast(t("已保存到：") + p);
     } catch (e) {
       onToast(t("保存失败：") + String(e));
+    } finally {
+      setExportingId((cur) => (cur === id ? null : cur));
     }
   };
 
   return (
-    // 固定视口高度：让对话流可滚、输入框钉底（父 main 是整页滚动，h-full 拿不到高度）
+    // 固定视口高度 + min-w-0：让对话流可滚、输入框钉底、且绝不被超长提示词横向撑爆
     // 整块作为拖放区：拖图片进来 = 加参考图
-    <div ref={dropRef} className="relative flex flex-col h-full min-h-0">
+    <div ref={dropRef} className="relative flex flex-col h-full min-h-0 min-w-0">
       {/* 拖放高亮遮罩 */}
       {dragOver && (
         <div className="absolute inset-0 z-20 rounded-card border-2 border-dashed border-accent/60 bg-accent/[0.06] grid place-items-center pointer-events-none">
@@ -551,7 +563,7 @@ export function Draw({
       )}
 
       {/* 对话流（老在上、新在下；出图中显示占位气泡） */}
-      <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto py-4 space-y-4">
+      <div ref={scrollRef} className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden py-4 space-y-4">
         {ordered.length === 0 && !busy && (
           <div className="h-full grid place-items-center text-center">
             <div>
@@ -567,22 +579,22 @@ export function Draw({
         )}
 
         {ordered.map((it) => (
-          <div key={it.id} className="space-y-2">
+          <div key={it.id} className="space-y-2 min-w-0">
             {/* 你的提示词气泡（右对齐） */}
-            <div className="flex justify-end">
+            <div className="flex justify-end min-w-0">
               <div
                 data-on-dark
-                className="max-w-[78%] rounded-2xl rounded-br-sm bg-accent/90 text-white px-3.5 py-2 text-[13px] leading-snug"
+                className="max-w-[78%] min-w-0 rounded-2xl rounded-br-sm bg-accent/90 text-white px-3.5 py-2 text-[13px] leading-snug whitespace-pre-wrap break-words"
               >
                 {it.prompt}
                 <span className="ml-2 text-[10px] text-white/70 font-mono">{it.model}</span>
               </div>
             </div>
             {/* AI 出的图气泡（左对齐） */}
-            <div className="flex justify-start">
+            <div className="flex justify-start min-w-0">
               {it.src ? (
-                <div className="max-w-[78%] rounded-2xl rounded-bl-sm bg-bg-2 border border-white/[0.06] p-2 space-y-2">
-                  <div className="rounded-lg overflow-hidden bg-bg-1 grid place-items-center">
+                <div className="max-w-[78%] min-w-0 rounded-2xl rounded-bl-sm bg-bg-2 border border-white/[0.06] p-2 space-y-2">
+                  <div className="rounded-lg overflow-hidden bg-bg-1 flex items-center justify-center min-w-0">
                     {broken[it.id] ? (
                       // 解不出来的图别留白：说清是「本机这张存坏了」，并指到重画入口。
                       <div className="flex items-start gap-2 px-3.5 py-3 text-[11.5px] text-warning-400 max-w-full">
@@ -603,24 +615,30 @@ export function Draw({
                           e.preventDefault();
                           openImage(it.src!, `uking-draw-${it.id}.png`, it.id);
                         }}
-                        className="max-w-full max-h-[48vh] object-contain cursor-zoom-in"
+                        className="block max-w-full max-h-[48vh] w-auto h-auto object-contain cursor-zoom-in"
                       />
                     )}
                   </div>
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <button
-                      onClick={() => void exportDraw(it.id)}
-                      className="inline-flex items-center gap-1.5 px-3 h-7 rounded-lg border border-white/[0.10] text-ink-1 text-[11px] hover:bg-white/[0.04]"
-                    >
-                      <Download size={12} /> {t("下载")}
-                    </button>
-                    <button
-                      onClick={() => editFromImage(it)}
-                      title={t("在这张的基础上改：把它设为参考图，再描述要怎么改")}
-                      className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-lg border border-white/[0.10] text-ink-2 text-[11px] hover:text-accent hover:border-accent/40 hover:bg-accent/[0.06]"
-                    >
-                      <ImagePlus size={12} /> {t("用它改图")}
-                    </button>
+                  <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                    {!broken[it.id] && (
+                      <button
+                        onClick={() => void exportDraw(it.id)}
+                        disabled={exportingId === it.id}
+                        className="inline-flex items-center gap-1.5 px-3 h-7 rounded-lg border border-white/[0.10] text-ink-1 text-[11px] hover:bg-white/[0.04] disabled:opacity-60"
+                      >
+                        {exportingId === it.id ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+                        {exportingId === it.id ? t("保存中…") : t("下载")}
+                      </button>
+                    )}
+                    {!broken[it.id] && (
+                      <button
+                        onClick={() => void editFromImage(it)}
+                        title={t("在这张的基础上改：把它设为参考图，再描述要怎么改")}
+                        className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-lg border border-white/[0.10] text-ink-2 text-[11px] hover:text-accent hover:border-accent/40 hover:bg-accent/[0.06]"
+                      >
+                        <ImagePlus size={12} /> {t("用它改图")}
+                      </button>
+                    )}
                     <button
                       onClick={() => reusePrompt(it)}
                       title={t("用同样的提示词再画一版（可先改几个字）")}
@@ -636,23 +654,40 @@ export function Draw({
                       <Copy size={12} />
                     </button>
                     {it.revised && (
-                      <span className="text-[10.5px] text-ink-4 truncate w-full">{t("改写：")}{it.revised}</span>
+                      // 不再用 truncate（white-space: nowrap 会在无 min-w-0 的 flex 祖先里把整页横向撑爆）；
+                      // 改用多行折断 + line-clamp-2，悬停可看全文。
+                      <p
+                        title={it.revised}
+                        className="text-[10.5px] text-ink-4 w-full min-w-0 break-words line-clamp-2 leading-relaxed"
+                      >
+                        {t("改写：")}{it.revised}
+                      </p>
                     )}
                   </div>
                 </div>
               ) : (
-                <div className="max-w-[78%] flex items-start gap-2 rounded-2xl rounded-bl-sm bg-danger-500/[0.08] border border-danger-500/25 px-3.5 py-2.5 text-[11.5px] text-danger-400">
+                <div className="max-w-[78%] min-w-0 flex items-start gap-2 rounded-2xl rounded-bl-sm bg-danger-500/[0.08] border border-danger-500/25 px-3.5 py-2.5 text-[11.5px] text-danger-400">
                   <AlertCircle size={14} className="shrink-0 mt-0.5" />
-                  <div className="leading-snug">
-                    {/* `error` 为空 = 历史里这条既没有图、也没留下失败原因（老版本写坏过）。
-                        别渲染成「出图失败：」后面一片空白 —— 那就是客户报的「看不到」。 */}
-                    {it.error ? t("出图失败：") + it.error : t("这条记录既没有图片、也没有错误说明（可能是历史文件丢了）。点「再画一版」重画一次即可。")}
+                  <div className="leading-snug min-w-0 break-words space-y-1.5">
+                    <div>
+                      {/* `error` 为空 = 历史里这条既没有图、也没留下失败原因（老版本写坏过）。
+                          别渲染成「出图失败：」后面一片空白 —— 那就是客户报的「看不到」。 */}
+                      {it.error ? t("出图失败：") + it.error : t("这条记录既没有图片、也没有错误说明（可能是历史文件丢了）。点「再画一版」重画一次即可。")}
+                    </div>
                     {/* 建议按「哪种失败 + 用的哪个模型」给（failureHint），别再一律钦定 GPT Image 2 ——
                         它自己挂的时候，那句话正好把客户劝进死胡同。 */}
                     {(() => {
                       const hint = failureHint(it.error || "", it.model || "", t);
-                      return hint ? <div className="text-ink-4 mt-1">{hint}</div> : null;
+                      return hint ? <div className="text-ink-4">{hint}</div> : null;
                     })()}
+                    <div className="pt-0.5">
+                      <button
+                        onClick={() => reusePrompt(it)}
+                        className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-lg border border-white/[0.10] bg-bg-2/70 text-ink-1 text-[11px] hover:text-accent hover:border-accent/40"
+                      >
+                        <Sparkles size={12} /> {t("再画一版")}
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
@@ -662,9 +697,9 @@ export function Draw({
 
         {/* 出图中：提示词气泡（含参考图缩略） + 转圈气泡 */}
         {busy && (
-          <div className="space-y-2">
-            <div className="flex justify-end">
-              <div className="max-w-[78%] rounded-2xl rounded-br-sm bg-accent/90 text-white px-3.5 py-2 text-[13px] leading-snug">
+          <div className="space-y-2 min-w-0">
+            <div className="flex justify-end min-w-0">
+              <div className="max-w-[78%] min-w-0 rounded-2xl rounded-br-sm bg-accent/90 text-white px-3.5 py-2 text-[13px] leading-snug whitespace-pre-wrap break-words">
                 {pendingRefs.length > 0 && (
                   <div className="flex gap-1.5 mb-1.5">
                     {pendingRefs.map((r, i) => (

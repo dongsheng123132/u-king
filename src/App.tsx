@@ -1206,7 +1206,7 @@ export function App() {
               才能在宽屏下排够三列，所以单独放宽到 max-w-6xl（见方案文档第⑦步）。 */}
           <div className={
             selfHeightTab
-              ? "flex-1 min-h-0 flex flex-col"
+              ? "flex-1 min-h-0 min-w-0 w-full flex flex-col"
               : setupWizardFullHeight
                 ? "max-w-5xl w-full mx-auto flex-1 min-h-0 flex flex-col gap-3"
                 : tab === "manage"

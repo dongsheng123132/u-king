@@ -307,7 +307,7 @@ export function Video({
   };
 
   return (
-    <div ref={dropRef} className="relative flex flex-col h-full min-h-0">
+    <div ref={dropRef} className="relative flex flex-col h-full min-h-0 min-w-0">
       {dragOver && (
         <div className="absolute inset-0 z-20 rounded-card border-2 border-dashed border-accent/60 bg-accent/[0.06] grid place-items-center pointer-events-none">
           <div className="flex items-center gap-2 text-accent text-[14px] font-semibold">

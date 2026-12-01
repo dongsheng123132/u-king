@@ -4626,20 +4626,33 @@ async fn generate_image_edit(
     .map_err(|e| format!("图生图任务异常: {e}"))?
 }
 
-/// 导出作图：弹原生「另存为」对话框，把磁盘上的 PNG 复制到用户选的位置。
-/// 不依赖 `<a download>`（Mac WKWebView 对 data: URL 的 download 经常不灵），后端实打实拷文件。
+/// 导出作图：弹原生「另存为」对话框，把磁盘上的有效图片复制到用户选的位置。
+/// 不依赖 `<a download>`（Mac WKWebView 对 data: URL 的 download 经常不灵），后端实打实拷文件，
+/// 并挂主窗口 parent（避免 Windows 上另存为弹窗落到主窗口后面让用户以为点不动）+ 按真实魔数配扩展名。
 /// 返回 Some(保存路径) / None(用户取消)。
 #[tauri::command]
 async fn export_draw(app: AppHandle, id: i64) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     tauri::async_runtime::spawn_blocking(move || {
         let src = draw::draw_file_path(id).ok_or("找不到该图片（可能已被清空）")?;
-        let dest = app
+        let bytes = std::fs::read(&src).map_err(|e| format!("读取本地图片失败: {e}"))?;
+        let (_, ext) = draw::detect_image_format(&bytes)
+            .ok_or("这张图片文件已损坏，无法下载；请点「再画一版」重新生成")?;
+        let filter_name = match ext {
+            "jpg" => "JPEG 图片",
+            "webp" => "WebP 图片",
+            "gif" => "GIF 图片",
+            _ => "PNG 图片",
+        };
+        let mut builder = app
             .dialog()
             .file()
-            .set_file_name(format!("uking-draw-{id}.png"))
-            .add_filter("PNG 图片", &["png"])
-            .blocking_save_file();
+            .set_file_name(format!("uking-draw-{id}.{ext}"))
+            .add_filter(filter_name, &[ext]);
+        if let Some(win) = app.get_webview_window("main") {
+            builder = builder.set_parent(&win);
+        }
+        let dest = builder.blocking_save_file();
         match dest {
             Some(fp) => {
                 let p = fp.into_path().map_err(|e| format!("路径无效: {e}"))?;
@@ -4659,12 +4672,15 @@ async fn export_video(app: AppHandle, id: i64) -> Result<Option<String>, String>
     use tauri_plugin_dialog::DialogExt;
     tauri::async_runtime::spawn_blocking(move || {
         let src = video::video_file_path(id).ok_or("找不到该视频（可能未下完或已清空）")?;
-        let dest = app
+        let mut builder = app
             .dialog()
             .file()
             .set_file_name(format!("uking-video-{id}.mp4"))
-            .add_filter("MP4 视频", &["mp4"])
-            .blocking_save_file();
+            .add_filter("MP4 视频", &["mp4"]);
+        if let Some(win) = app.get_webview_window("main") {
+            builder = builder.set_parent(&win);
+        }
+        let dest = builder.blocking_save_file();
         match dest {
             Some(fp) => {
                 let p = fp.into_path().map_err(|e| format!("路径无效: {e}"))?;
@@ -4692,12 +4708,15 @@ async fn export_qr_merge(app: AppHandle, png_base64: String, filename: String) -
             return Err("图片数据为空，合成可能失败了，请重试".into());
         }
         let name = if filename.trim().is_empty() { "uking-qrmerge.png".to_string() } else { filename };
-        let dest = app
+        let mut builder = app
             .dialog()
             .file()
             .set_file_name(name)
-            .add_filter("PNG 图片", &["png"])
-            .blocking_save_file();
+            .add_filter("PNG 图片", &["png"]);
+        if let Some(win) = app.get_webview_window("main") {
+            builder = builder.set_parent(&win);
+        }
+        let dest = builder.blocking_save_file();
         match dest {
             Some(fp) => {
                 let p = fp.into_path().map_err(|e| format!("路径无效: {e}"))?;
