@@ -5,6 +5,19 @@
 > 版本号四处同步：`src/version.ts` / `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml`，
 > 外加官网下发的更新说明（自升级判据）。
 
+## 1.5.2（2026-12-09）
+
+这版修掉客户实拍的**「聊天框里贴不进图」**与**「左侧会话栏自己动来动去」**：
+
+- **轻助手 / 对话面板都能直接贴图了**：粘贴逻辑抽成两个对话面共用的 `usePasteImages`（`src/opencodex/PendingImages.tsx`）；`panels/ChatPanel.tsx` 之前完全没有 `onPaste`，这次接上。判据：剪贴板里是「图片 + 路径 / 文件名 / URL 文本」（Finder、网页复制图片的常见形态）时按图片处理，落盘后走与拖图相同的 `insertPaths` / pendingImages / 识图链路；真文本（Excel、Word、网页正文，含多行）仍让给文本粘贴。
+- **会话栏只认手动收放**（`SessionList.tsx`）：去掉 `yieldChain` 的自动收起（`railed = collapsed`），打开终端、切会话不再自动收；右边缘支持拖拽调宽，拖拽按 pointerId 过滤并在 blur / 卸载时清理。
+- **删除模型供应商更安全**（`Manager.tsx`）：确认前实时读取 `get_draw_route`，列出所有仍在引用它的 AI 工具与作图路由；慢请求按序号丢弃，避免把已删除的供应商回写进列表。
+- **对话头部自适应**（`Chat.tsx`）：ResizeObserver 按栏宽分三档收紧标题 / 工作文件夹 / 按钮，窄栏不再挤成一团。
+- **作图输入框默认两行**（`rows=2`），「场景模板」统一改称「场景预设」。
+- **WorkBuddy 入口的邀请链接按用户最新分享更新**（`tools.rs`，失效时仍回退官网首页）。
+
+验证：`tsc` + 模块耦合 / 主题令牌 / i18n 漏翻 / 技能清单等全部静态自检 + `vite build` 通过；`cargo test --lib` 659 passed / 0 failed / 2 ignored；macOS arm64 真机用辅助功能驱动实测轻助手 ⌘V 三种剪贴板形态、会话栏手动收放与终端切换。
+
 ## 1.5.1（2026-12-01）
 
 这版专治客户实拍的**「AI 作图大片空白看不到图、无法下载」**问题（`845723e`）：
