@@ -24,6 +24,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type
 import { open } from "@tauri-apps/plugin-dialog";
 import { ArrowUp, Check, ChevronDown, ChevronRight, Cpu, FilePlus2, FolderOpen, FolderPlus, Plus, ShieldCheck, Slash as SlashIcon, Square } from "lucide-react";
 import { cn } from "../lib/cn";
+import { isMac } from "../lib/platform";
 import { useI18n } from "../i18n";
 
 /** 起手高度 ≈ 2 行（对齐 Claude Desktop / Cursor），再长自增高到 MAX_H 后内部滚动。 */
@@ -49,6 +50,7 @@ export function Composer({
   disabled,
   hint,
   footer,
+  enterToSend = true,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -78,6 +80,11 @@ export function Composer({
    *  MiniMax Code / ClawX / WorkBuddy 三家都把「工作空间」摆在这个位置 ——
    *  它是**上下文**不是**能力**：要一眼看得见，但不该跟 `+`、模型、发送抢工具条的位置。 */
   footer?: ReactNode;
+  /** 回车是发送还是换行。默认发送（Claude/Codex 面板）。
+   *  U-Chat 传 false：中文输入法里回车常常是「选词 / 换行」，正文打到一半就飞出去很吓人
+   *  （客户 2026-12-09：「我字母输入的时候，按下 enter 就发送了，这个体验很不好」）。
+   *  false 时发送只认 ⌘/Ctrl+Enter 或右下角按钮。 */
+  enterToSend?: boolean;
 }) {
   const { t } = useI18n();
   const innerRef = useRef<HTMLTextAreaElement>(null);
@@ -108,10 +115,16 @@ export function Composer({
           onKeyDown={(e) => {
             // 菜单开着时 Enter 归菜单（选中项），否则才是发送 —— 不然挑个文件把半截话发出去了
             if (onKeyDown?.(e)) return;
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              if (canSend) onSend();
-            }
+            if (e.key !== "Enter" || e.shiftKey) return;
+            /* 🔴 输入法正在选词时，这一下 Enter 属于候选框，既不该发送也不该被吞掉。
+               中文 / 日文输入法确认候选词就是按 Enter —— 以前它会直接把半截话发出去。
+               两个判据都要：`isComposing` 是新标准，`keyCode === 229` 兜老旧 WebKit。 */
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            const withMod = e.metaKey || e.ctrlKey;
+            // 非「回车即发送」模式：裸 Enter 交给 textarea 正常换行，只有 ⌘/Ctrl+Enter 才发送
+            if (!enterToSend && !withMod) return;
+            e.preventDefault();
+            if (canSend) onSend();
           }}
           rows={2}
           style={{ height: MIN_H }}
@@ -124,7 +137,9 @@ export function Composer({
           <div className="ml-auto flex items-center gap-1.5">
             {!busy && !disabled && !value.trim() && (
               <span className="hidden sm:inline text-[10.5px] text-ink-5 mr-1 select-none">
-                {t("Enter 发送 · Shift+Enter 换行")}
+                {enterToSend
+                  ? t("Enter 发送 · Shift+Enter 换行")
+                  : t(isMac() ? "Enter 换行 · ⌘Enter 发送" : "Enter 换行 · Ctrl+Enter 发送")}
               </span>
             )}
             {right}
@@ -140,7 +155,11 @@ export function Composer({
               <button
                 onClick={onSend}
                 disabled={!canSend}
-                title={t("发送（Enter 发送 · Shift+Enter 换行）")}
+                title={
+                  enterToSend
+                    ? t("发送（Enter 发送 · Shift+Enter 换行）")
+                    : t(isMac() ? "发送（⌘Enter）" : "发送（Ctrl+Enter）")
+                }
                 className={cn(
                   "inline-flex items-center justify-center w-8 h-8 rounded-full transition-all",
                   canSend

@@ -559,6 +559,11 @@ export const workbench: Record<string, string> = {
 
   // 2026-11-27 U-Chat UI 升级与小白直达优化
   "Enter 发送 · Shift+Enter 换行": "Enter to send · Shift+Enter for newline",
+  // 2026-12-09 U-Chat 回车改为换行（中文输入法选词不再误发），发送走按钮或修饰键
+  "Enter 换行 · ⌘Enter 发送": "Enter for newline · ⌘Enter to send",
+  "Enter 换行 · Ctrl+Enter 发送": "Enter for newline · Ctrl+Enter to send",
+  "发送（⌘Enter）": "Send (⌘Enter)",
+  "发送（Ctrl+Enter）": "Send (Ctrl+Enter)",
   "一句话自动检测并装好": "Auto-detect & install in one message",
   "梳理要点、润色成稿": "Organize highlights & polish",
   "直接产出可打开的文件": "Export a ready-to-open slide file",

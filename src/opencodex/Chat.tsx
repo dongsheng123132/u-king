@@ -1694,6 +1694,10 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
               onKeyDown={composer.onKeyDown}
               onPaste={handleComposerPaste}
               onBlur={composer.onBlur}
+              /* U-Chat 的回车只换行，发送靠按钮或 ⌘/Ctrl+Enter（客户 2026-12-09：
+                 中文输入法选词时按 Enter 会把半截话直接发出去）。跟 Claude/Codex 面板不同，
+                 那边回车发送是刻意保留的。 */
+              enterToSend={false}
               /* 🔴 **一句话，别再往里塞快捷键**（2026-08-18 按 DSH 收）。原来是
                  「让它读写文件、跑命令、画图… @ 引用文件，/ 调指令，Enter 发送」——
                  一个占位符同时教了四件事，而占位符是**打第一个字就消失**的东西：

@@ -1158,6 +1158,9 @@ export function ChatPanel({
             onKeyDown={composer.onKeyDown}
             onPaste={handleComposerPaste}
             onBlur={composer.onBlur}
+            /* 回车只换行，发送靠按钮或 ⌘/Ctrl+Enter（客户 2026-12-09：中文输入法选词时
+               按 Enter 会把半截话直接发出去）。U-Chat 两个引擎面板共用这一条。 */
+            enterToSend={false}
             /* 🔴 **一句话**（2026-08-18 按 DSH 收）。原来一个占位符同时教了四件事
                （@ 引用文件 / 调指令 / Enter 发送 / Shift+Enter 换行），而占位符是**打第一个字
                就消失**的东西 —— 真正需要这些提示的时刻它已经不在了。教学挪进 `+` 菜单，
