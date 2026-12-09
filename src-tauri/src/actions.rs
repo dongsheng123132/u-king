@@ -214,6 +214,18 @@ impl ActionError {
     }
 }
 
+/// 无头 CLI 的退出码，按 ActionParity §9 分档：`2` = 调用方式不合法，`1` = 运行/一致性失败。
+///
+/// 为什么要单独一个函数：以前 `action run` 所有错误都退 `2`，于是「动作跑了但失败了」
+/// 和「命令本身写错了」在 shell 里长得一模一样。`confirmation_required` 归 `2` 是因为
+/// 调用方漏了 `--yes`，属于调用方式问题；动作真的拒绝执行（`refused`）仍归 `1`。
+pub fn exit_code(error: &ActionError) -> i32 {
+    match error.code.as_str() {
+        "unknown_action" | "invalid_input" | "confirmation_required" => 2,
+        _ => 1,
+    }
+}
+
 // ─────────────────────── 记账钩子（由组合根注入） ───────────────────────
 
 /// 动作调用流水的落盘钩子。**故意用注入而不是直接 `use crate::ulog`** ——
@@ -920,12 +932,23 @@ pub fn manifest() -> Value {
     let actions = specs
         .into_iter()
         .map(|a| {
-            let bindings = a.bindings.clone().unwrap_or_else(|| {
+            let mut bindings = a.bindings.clone().unwrap_or_else(|| {
                 json!([
                     { "surface": "desktop", "target": "tauri:command/action_run" },
                     { "surface": "cli", "target": format!("cli:action run {} --json --no-input", a.id) }
                 ])
             });
+            // 声明了 `required_for_parity` 的 Surface，每个动作都必须有绑定 ——
+            // 影核验证器会逐条检查，缺一条就整份清单不合法。MCP 的工具表是运行时
+            // 从同一张动作表生成的，所以这里补的是它的真实工具名（点号换下划线）。
+            if let Some(list) = bindings.as_array_mut() {
+                if !list.iter().any(|binding| binding.get("surface").and_then(Value::as_str) == Some("mcp")) {
+                    list.push(json!({
+                        "surface": "mcp",
+                        "target": format!("mcp:tool/{}", a.id.replace('.', "_"))
+                    }));
+                }
+            }
             json!({
                 "id": a.id,
                 "title": a.title,
@@ -960,6 +983,9 @@ pub fn manifest() -> Value {
     let surfaces = vec![
         json!({ "id": "desktop", "kind": "gui", "required_for_parity": true }),
         json!({ "id": "cli", "kind": "cli", "required_for_parity": true }),
+        // MCP 不是「有就有、没有拉倒」的附加面：`mcp serve` 和 `action run` 读的是同一张
+        // 动作表，写动作同样由 `--allow-write` 管。声明出来，审计报告才不会漏掉第三个面。
+        json!({ "id": "mcp", "kind": "mcp", "required_for_parity": true, "reachability": "local-ipc" }),
     ];
     json!({
         // 🔴 **必须跟我们实际校验用的那份 schema 一致**：影核上游至今是 0.5.0
@@ -2027,6 +2053,28 @@ mod tests {
         assert!(e.worth_reporting(), "未归类的错必须能被看见");
     }
 
+    /// CLI 退出码必须把「命令写错」和「动作跑了但失败」分开（影核 §9）。
+    /// 以前一律退 2，脚本无法区分「重试一下」和「改命令行」。
+    #[test]
+    fn cli_exit_codes_separate_usage_from_runtime_failure() {
+        for usage in [
+            "unknown_action: runtime.nope",
+            "invalid_input: --input 后面要跟 JSON",
+            "confirmation_required: `x` 会改这台机器",
+        ] {
+            assert_eq!(exit_code(&ActionError::classify(usage)), 2, "{usage}");
+        }
+        for runtime in [
+            "not_installed: agent-browser 还没安装",
+            "conflict: 状态在你读到之后被改过",
+            "refused: 官方直连不能删除",
+            "余额不足",
+            "connection was closed",
+        ] {
+            assert_eq!(exit_code(&ActionError::classify(runtime)), 1, "{runtime}");
+        }
+    }
+
     /// 脱敏必须按叶子走，且保持 JSON 结构完好 ——
     /// 整份序列化成文本再替换，替换串里带引号就会把 JSON 弄坏，parse 回来直接炸。
     #[test]
@@ -2302,6 +2350,14 @@ mod tests {
             .and_then(|actions| actions.iter().find(|action| action["id"] == DRIVER_APPLY))
             .expect("driver action is exported");
         assert_eq!(driver["effects"]["confirmation"], "always");
+        // 机器面必须都在清单里：`mcp serve` 存在却只声明 desktop+cli，审计会漏掉一个面。
+        let surfaces = exported["surfaces"].as_array().expect("surfaces is an array");
+        for id in ["desktop", "cli", "mcp"] {
+            assert!(
+                surfaces.iter().any(|surface| surface["id"] == id),
+                "manifest 漏了 {id} surface"
+            );
+        }
         assert!(driver["input_schema"]["properties"].get("confirm").is_none());
         assert!(!driver["input_schema"]["required"]
             .as_array()

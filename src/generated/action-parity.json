@@ -9,6 +9,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.command_guard.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_command_guard_inspect"
         }
       ],
       "description": "Read the resolved and preferred launchers for Claude, Codex, OpenClaw and Hermes without changing the machine.",
@@ -51,6 +55,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.network.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_network_inspect"
         }
       ],
       "description": "Read system proxy, process and terminal-shell proxy variables and WSL bridge settings, and check whether local loopback proxy ports are actually listening. Never contacts an external network or changes the machine.",
@@ -90,6 +98,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.ai_process.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_ai_process_inspect"
         }
       ],
       "description": "Read local crash dumps, Windows Error Reporting entries and running security software to tell a crashed AI CLI session apart from one killed by another program. Reads only.",
@@ -131,6 +143,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.crash.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_crash_inspect"
         }
       ],
       "description": "Read U-King's local crash log, panic and UI-crash records, and whether previous runs exited cleanly. Reads only; does not depend on Windows Event Log.",
@@ -175,6 +191,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.instance.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_instance_inspect"
         }
       ],
       "description": "Report whether this process owns the background singletons (skill-pack sync, Codex proxy self-heal) or runs as a parallel debug sidecar alongside another U-King. Reads only.",
@@ -214,6 +234,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.chat.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_chat_inspect"
         }
       ],
       "description": "Read whether a chat turn is running right now, how long it has been silent and which phase it is stuck in, plus how the last few turns ended. Reads only.",
@@ -253,7 +277,415 @@
       "bindings": [
         {
           "surface": "cli",
+          "target": "cli:action run doc.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/doc_inspect"
+        }
+      ],
+      "description": "Check that the office skill scripts are synced on disk and that Node / portable Python are available. Reads only.",
+      "effects": {
+        "audit_required": false,
+        "class": "read",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "low"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 5000
+      },
+      "id": "doc.inspect",
+      "input_schema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ready",
+          "blockers",
+          "scripts"
+        ],
+        "type": "object"
+      },
+      "title": "Inspect whether office document actions can run here"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run doc.read --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/doc_read"
+        }
+      ],
+      "description": "Convert an existing .docx/.xlsx/.pptx/.pdf/.csv into Markdown (tables preserved). With keywords, only the relevant passages are returned. Reads the file, changes nothing.",
+      "effects": {
+        "audit_required": false,
+        "class": "read",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "low"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 120000
+      },
+      "id": "doc.read",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "file": {
+            "description": "Absolute path of the document to read.",
+            "type": "string"
+          },
+          "keywords": {
+            "description": "Only return passages matching these keywords (space separated). Highly recommended for long documents.",
+            "type": "string"
+          },
+          "max_chars": {
+            "description": "Cap the returned text length.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Read an existing document as Markdown"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run doc.edit --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/doc_edit"
+        }
+      ],
+      "description": "Replace text inside an existing .docx/.pptx/.xlsx. Untouched parts keep their original compressed bytes, so formatting, headers, fonts and numbering survive byte-for-byte.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "always",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 180000
+      },
+      "id": "doc.edit",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "all_parts": {
+            "description": "Also search headers/footers/notes, not just the main body.",
+            "type": "boolean"
+          },
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "file": {
+            "description": "Absolute path of the document to edit.",
+            "type": "string"
+          },
+          "out": {
+            "description": "Write to this path instead of editing in place.",
+            "type": "string"
+          },
+          "replacements": {
+            "description": "List of `old=>new` pairs. Literal text only, no regex.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "file",
+          "replacements"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Edit text in an existing Word / PowerPoint / Excel file without touching its formatting"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run doc.create.word --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/doc_create_word"
+        }
+      ],
+      "description": "Generate a new .docx from a structured spec or Markdown text, writing to the given out path. The office skill script is the implementation — untouched parts keep their original bytes.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "always",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 120000
+      },
+      "id": "doc.create.word",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "markdown": {
+            "description": "或给 Markdown 正文（写进临时 .md 再生成）。markdown 和 spec 二选一。",
+            "type": "string"
+          },
+          "out": {
+            "description": "输出 .docx 的绝对路径。",
+            "type": "string"
+          },
+          "spec": {
+            "description": "doc.json：{title, blocks:[{type:heading|paragraph|bullets|table|image,...}]}。spec 和 markdown 二选一。",
+            "type": "object"
+          }
+        },
+        "required": [
+          "out"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok",
+          "file"
+        ],
+        "type": "object"
+      },
+      "title": "Create a new Word document"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run doc.create.sheet --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/doc_create_sheet"
+        }
+      ],
+      "description": "Generate a new .xlsx from a structured spec (sheets with rows/charts) or CSV text, writing to the given out path. The office skill script is the implementation.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "always",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 120000
+      },
+      "id": "doc.create.sheet",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "csv": {
+            "description": "或给 CSV 文本（首行表头，数字保持数值）。csv 和 spec 二选一。",
+            "type": "string"
+          },
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "out": {
+            "description": "输出 .xlsx 的绝对路径。",
+            "type": "string"
+          },
+          "spec": {
+            "description": "book.json：{sheets:[{name, rows, chart?}]}。spec 和 csv 二选一。",
+            "type": "object"
+          }
+        },
+        "required": [
+          "out"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok",
+          "file"
+        ],
+        "type": "object"
+      },
+      "title": "Create a new Excel workbook"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run doc.create.slide --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/doc_create_slide"
+        }
+      ],
+      "description": "Generate a new .pptx from a deck spec (title/accent/slides with cover/section/content/quote/end layouts), writing to the given out path. Also produces a same-source .预览.html preview.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "always",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 180000
+      },
+      "id": "doc.create.slide",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "out": {
+            "description": "输出 .pptx 的绝对路径。",
+            "type": "string"
+          },
+          "spec": {
+            "description": "deck.json：{title, accent, slides:[{type:cover|section|content|quote|end,...}]}",
+            "type": "object"
+          }
+        },
+        "required": [
+          "spec",
+          "out"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok",
+          "file"
+        ],
+        "type": "object"
+      },
+      "title": "Create a new PowerPoint deck"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run doc.create.cad --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/doc_create_cad"
+        }
+      ],
+      "description": "Generate a new .dxf from a spec of layers and entities (rect/line/polyline/circle/arc/text/dim), writing to the given out path. Also produces a preview SVG.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "always",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 120000
+      },
+      "id": "doc.create.cad",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "out": {
+            "description": "输出 .dxf 的绝对路径。",
+            "type": "string"
+          },
+          "spec": {
+            "description": "图纸 spec：{title, layers[], entities:[{type:rect|line|polyline|circle|arc|text|dim,...}]}",
+            "type": "object"
+          }
+        },
+        "required": [
+          "spec",
+          "out"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok",
+          "file"
+        ],
+        "type": "object"
+      },
+      "title": "Create a new CAD drawing"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
           "target": "cli:action run runtime.stack.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_stack_inspect"
         }
       ],
       "description": "Probe node / npm / claude / codex / git plus desktop apps and the portable runtime. Reads only.",
@@ -296,6 +728,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.model_catalog.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_model_catalog_inspect"
         }
       ],
       "description": "Read the effective Xiapan model catalog (grouped chat models, which ones accept image input, default and strong model, plus the separate image-generation model list) plus where it came from (embedded / cache / online) and its version. Reads only; the online refresh runs in the background at startup.",
@@ -337,6 +773,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.hardware.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_hardware_inspect"
         }
       ],
       "description": "Read RAM, GPU and CPU to recommend a local model tier. Reads only.",
@@ -377,6 +817,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.codex.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_codex_inspect"
         }
       ],
       "description": "Read whether the Codex desktop app is installed and whether U-King manages its driver config. Reads only.",
@@ -413,6 +857,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.driver.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_driver_inspect"
         }
       ],
       "description": "Read the active provider of Claude, Codex, ClawX and Hermes from their real config files. Reads only.",
@@ -452,6 +900,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.footprint.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_footprint_inspect"
         }
       ],
       "description": "Scan U-King's own footprint, changed configs and AI tools it installed. Reads only, deletes nothing.",
@@ -488,6 +940,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.toolbox.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_toolbox_inspect"
         }
       ],
       "description": "Read which capability tools (ffmpeg / Chrome / PowerShell 7 / Python …) are installed. Reads only.",
@@ -524,6 +980,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.tool.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_tool_inspect"
         }
       ],
       "description": "For every tool in TOOL_SPECS, judge whether/how it can launch right now (installed? resolvable on a spawned terminal's PATH? command whitelisted? which UI should drive it). Reads only, launches nothing — except on macOS, where each Ready tool is also probed with a spawned `<tool> --version` to catch installs that resolve on PATH but are actually broken.",
@@ -563,6 +1023,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.creator.video.submit --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_creator_video_submit"
         }
       ],
       "description": "Submit a text-to-video or image-to-video job, poll the original task until it finishes, and download its MP4 into U-King history. The ActionParity execution_id is used as the upstream idempotency key, so retrying the same request never creates a second paid task.",
@@ -622,6 +1086,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.hermes_browser.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_hermes_browser_inspect"
         }
       ],
       "description": "Tell apart 'Hermes can chat' from 'Hermes can open pages and screenshot'. Reads only.",
@@ -661,6 +1129,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.clawx.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_clawx_inspect"
         }
       ],
       "description": "Read whether the ClawX desktop app currently holds its config in memory. Reads only.",
@@ -696,6 +1168,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.clawx.install --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_clawx_install"
         }
       ],
       "description": "Download the ClawX installer, verify it (exact byte count plus SHA-512 when the release manifest carries one; a package that cannot be verified is never executed), then install it. Same pipeline as the tool-centre card and the wizard. Idempotent — an existing install short-circuits unless force is true.",
@@ -746,6 +1222,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.localllm.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_localllm_inspect"
         }
       ],
       "description": "Report Ollama and llama.cpp together: installed, whether each is actually usable right now (`ready` + `blockers`), the OpenAI-compatible endpoint when one is serving, which process U-King started, and the local models each engine can load. Reads only.",
@@ -781,6 +1261,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.localllm.catalog --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_localllm_catalog"
         }
       ],
       "description": "The curated shelf of open-weight models U-King can download, plus which quantisations of each are already on this disk. The shelf itself is hot-delivered (server first, embedded copy as fallback) so it can be refreshed without shipping an exe. Sizes carried here are approximate by design — the exact quantisation list and byte sizes are asked of the model host at download time, because those change upstream and a stale number would blow up the customer's disk. Reads only.",
@@ -830,6 +1314,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.localllm.download --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_localllm_download"
         }
       ],
       "description": "Fetch one quantisation of a shelf model into the download folder, resuming a half-finished file rather than starting over, and verifying the finished bytes against the size the host reported. Idempotent: an already-complete file is skipped, so re-running costs nothing. A model is tens of GB — this can run for hours on a home connection.",
@@ -892,6 +1380,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.localllm.start --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_localllm_start"
         }
       ],
       "description": "Start one of the local engines and return its OpenAI-compatible endpoint. Idempotent: if U-King already started that engine, the existing endpoint is returned and no second process is spawned. Refuses engines this machine cannot run instead of failing halfway. Run parameters given here are saved and reused next time, so the customer configures context length and port once rather than every launch.",
@@ -977,6 +1469,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.localllm.stop --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_localllm_stop"
         }
       ],
       "description": "Stop the process U-King started for that engine. Idempotent: succeeds when nothing is running. Only ever kills the recorded PID, and only after re-checking that PID still carries the image name we launched — never by bare process name, which would take down a customer's own identically-named server.",
@@ -1034,6 +1530,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.localllm.install --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_localllm_install"
         }
       ],
       "description": "Install the engine itself (not a model). Ollama installs unattended from mirrored sources; the others report what to do instead of pretending. Idempotent: already installed returns success without touching anything.",
@@ -1100,6 +1600,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.localllm.model_add --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_localllm_model_add"
         }
       ],
       "description": "`kind=dir` adds a folder to the scan list (models are tens of GB — the system drive is usually not where they live). `kind=gguf` imports one .gguf into Ollama via a generated Modelfile. Idempotent both ways: re-adding the same folder or re-importing the same model changes nothing.",
@@ -1162,6 +1666,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.uu_remote.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_uu_remote_inspect"
         }
       ],
       "description": "Read whether NetEase UU Remote is installed so the author can see this screen. Reads only.",
@@ -1202,6 +1710,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.optimizer.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_optimizer_inspect"
         }
       ],
       "description": "Run the read-only optimizer doctor (ukrt on Windows, native on macOS) and return its report. Reads only.",
@@ -1237,6 +1749,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.journal.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_journal_inspect"
         }
       ],
       "description": "Append-only local record of what happened on this machine: which Action Core actions ran (from GUI / CLI / MCP) and which tools the AI called, with outcome and timing. Paths and commands are redacted before they are written. Records U-King actions only — never keyboard, windows, clipboard or other processes. Local only, never uploaded.",
@@ -1286,6 +1802,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.origin.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_origin_inspect"
         }
       ],
       "description": "Read the persisted object-state of a task: goal, what the world looks like now, verified facts, decisions with reasons, and next steps. This is state, not a chat transcript — a different session or a different harness can resume from it. Without task_id, lists all tasks that have state. Reads only.",
@@ -1332,6 +1852,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.origin.save --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_origin_save"
         }
       ],
       "description": "Persist the object-state of a task so a later session or a different harness can resume without re-asking. Write what the world looks like now, not what was said. facts[].verified must be true only when a machine re-checked it. Pass expected_version (from origin.inspect) to refuse overwriting a state someone else changed. Writes only under ~/.uking/origin/ — never touches your files.",
@@ -1384,6 +1908,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.workbench.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_workbench_inspect"
         }
       ],
       "description": "A workbench is a plain folder layout plus a WORKBENCH.md that tells any AI what each folder means — not an app. This lists the built-in templates, and if you pass a path, reports whether that folder can host one and exactly what installing would create. Read-only: previewing never creates the folder.",
@@ -1440,6 +1968,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.workbench.scan --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_workbench_scan"
         }
       ],
       "description": "Count files by extension, biggest subfolders, how much changed in the last 30 days, and how deep it nests — the evidence for shaping a workbench around what this person actually does. Only stats files; never opens one, because it does not yet know which are private. Never reads this machine's AI usage records either: the only inputs are the folder the customer pointed at and what he says. Caps out at 20000 files and reports `truncated` when it does — not seeing something is not the same as it not being there.",
@@ -1493,6 +2025,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.workbench.install --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_workbench_install"
         }
       ],
       "description": "Create the folder layout, per-folder READMEs, the compiled WORKBENCH.md, and the AGENTS.md / CLAUDE.md entry files that AI CLIs auto-load when they open the folder — that pair is what actually makes the conventions reach the model, so each carries the folder table inline rather than just pointing at WORKBENCH.md. Idempotent: re-running only fills in what's missing and never rewrites a file the user edited; if an entry file exists but never mentions WORKBENCH.md, the result says so in `warnings` instead of pretending the install worked. Refuses a drive root, the home directory, or any non-empty folder that isn't already a U-King workbench — there is deliberately no force flag.",
@@ -1559,6 +2095,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.usage_local.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_usage_local_inspect"
         }
       ],
       "description": "Aggregate local AI session logs by model, including your own keys (BYOK). Covers Claude Code, Codex CLI, OpenClaw/ClawX, Hermes and pi — whichever of them have logs on this machine. Reads metadata only, never prompt text, never uploads.",
@@ -1606,6 +2146,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.diagnostics.collect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_diagnostics_collect"
         }
       ],
       "description": "Collect the same redacted diagnostics the feedback page sends: versions, install logs, crash forensics. Never includes full keys, tokens, emails or user paths.",
@@ -1646,6 +2190,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.driver.apply --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_driver_apply"
         }
       ],
       "description": "Write the chosen provider's endpoint, key and model into Claude Code / Codex / ClawX / Hermes / DeepSeek Harness config. Reversible: 'official' removes only U-King-owned state.",
@@ -1722,6 +2270,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.context_menu.set --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_context_menu_set"
         }
       ],
       "description": "Register or unregister the 'Open with U-King' shell entry under HKCU. Windows only; fully reversible.",
@@ -1774,6 +2326,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.driver.apply_everywhere --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_driver_apply_everywhere"
         }
       ],
       "description": "Detect which AI tools are installed and write the provider endpoint, key and model into them. Which tools are installed is always detected on this machine, never taken from the caller; `targets` only narrows down which of them the user agreed to change.",
@@ -1848,6 +2404,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.provider.save --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_provider_save"
         }
       ],
       "description": "Upsert one user-defined provider into ~/.uking/providers.json. Built-in presets are rejected.",
@@ -1900,6 +2460,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.provider.delete --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_provider_delete"
         }
       ],
       "description": "Remove one provider from the user's list. With `tool`, only that AI's list is touched (the other AIs keep it, and custom presets keep their definition + key). Without `tool`, it is removed from every AI's list and custom presets are deleted outright. Built-in presets are tombstoned and never come back on their own until the user restores them. Never touches any AI tool's own config files.",
@@ -1961,6 +2525,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.provider.restore --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_provider_restore"
         }
       ],
       "description": "Put a previously removed preset (e.g. xiapan) back into a list. With `tool`, only that AI's list gets it back; omit to restore it everywhere. Idempotent. Custom providers that were deleted outright cannot be restored — they are gone for good and must be re-entered.",
@@ -2022,6 +2590,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.provider.effective --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_provider_effective"
         }
       ],
       "description": "Parse each AI tool's OWN config file and report the provider/model it would really use at startup, plus any file that overrides ours (e.g. opencode.jsonc beats opencode.json). This is NOT a read-back of what U-King wrote: byte-level verification only proves the file contains our bytes, not that the tool reads those fields. `readable:false` means we have no read-back path for that tool — that is 'unknown', not 'not configured'.",
@@ -2072,6 +2644,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.uu_remote.install --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_uu_remote_install"
         }
       ],
       "description": "Download and install NetEase UU Remote (~86 MB installer; the vendor ships no portable build). Tries a silent NSIS install and falls back to the visible installer. Connecting is still done by the user inside UU Remote — this never touches their account.",
@@ -2118,6 +2694,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.tool.launch --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_tool_launch"
         }
       ],
       "description": "Judge whether a tool (by tools::TOOL_SPECS id) can launch, reusing the same plan() used by runtime.tool.inspect. If blocked, launches nothing and returns why. If it launches a GUI app or needs its own terminal window, this action does it. If it needs an embedded terminal or a dedicated tab, it returns an instruction for the caller instead of executing anything.",
@@ -2166,6 +2746,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.optimizer.apply --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_optimizer_apply"
         }
       ],
       "description": "Run one forward-only repair from the optimizer (fix / optimize / defender) and return its human-readable report. Records a before/after doctor score anchor, so the effect is auditable afterwards. `undo` is deliberately not offered here: it peels one journal layer per call and is therefore not replay-safe.",
@@ -2220,6 +2804,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.env.install_tools --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_env_install_tools"
         }
       ],
       "description": "Install portable Node, Git (which brings bash.exe that Claude Code's Bash tool needs), PowerShell 7 and the CLI command guard under ~/.uking/runtime. No administrator rights needed. Best-effort: one failure does not stop the others, and every field honestly reports ok / skip / fail: <reason> — `skip` means the step does not exist on this platform, not that it succeeded.",
@@ -2265,6 +2853,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.browser.install --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_browser_install"
         }
       ],
       "description": "Install U-King's pinned agent-browser runtime, then start its stream and capture an accessibility snapshot. Requires confirmation because it downloads and writes local runtime files. Idempotent when the pinned runtime already verifies.",
@@ -2310,6 +2902,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.identity.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_identity_inspect"
         }
       ],
       "description": "Read where U-King's manual and logs live, whether the manual has been published, and whether any AI tool's memory file points at it so other AIs can discover it. Reads only.",
@@ -2349,6 +2945,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.identity.publish --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_identity_publish"
         }
       ],
       "description": "Compile the live action table into ~/.uking/llms.txt and llms-full.txt so any AI on this machine can discover what U-King can do. Idempotent.",
@@ -2395,6 +2995,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.identity.link --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_identity_link"
         }
       ],
       "description": "Insert (or remove) a one-line pointer to ~/.uking/llms.txt inside the global memory files of the AI tools installed on this machine (Claude Code / Codex / AGENTS.md). Additive and fully reversible: our text lives inside a marked block, the user's own content is never modified.",
@@ -2449,6 +3053,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.device.key_rotate --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_device_key_rotate"
         }
       ],
       "description": "Ask the server for a fresh random access key, move the wallet balance onto it, write it into the local config, then revoke the old key. Two-phase and replay-safe: the old key keeps working until the new one has been verified.",
@@ -2495,6 +3103,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.device.key_adopt --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_device_key_adopt"
         }
       ],
       "description": "Save an access key you already have (from another computer, another copy, or generated on the website) as this machine's key. The key is verified against the server before anything is written — a typo never gets saved.",
@@ -2547,6 +3159,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.device.wallet_reset_local --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_device_wallet_reset_local"
         }
       ],
       "description": "Clear U-King-managed consumers of the current wallet, then remove only this machine's wallet reference. The server wallet, key and balance are not deleted. The next online convergence creates a new zero-balance device wallet.",
@@ -2589,6 +3205,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.desktop.pin --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_desktop_pin"
         }
       ],
       "description": "Create a desktop shortcut pointing at the currently running executable.",
@@ -2631,6 +3251,10 @@
         {
           "surface": "cli",
           "target": "cli:action run media.image.describe --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/media_image_describe"
         }
       ],
       "description": "Send one explicitly selected local image to U-King Vision (Qwen visual chain) and return text only. The selected image is never forwarded to the text-only chat model. This consumes model quota; request_id makes in-process retry safe.",
@@ -2706,6 +3330,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.skillpack.install --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_skillpack_install"
         }
       ],
       "description": "Export the bundled skill packs and copy them into each detected tool's skills directory. Pass `name` to install just one pack (the reverse of runtime.skillpack.uninstall); omit it to sync all. Scripts carry no keys; they read ~/.uking/device.json at runtime.",
@@ -2753,6 +3381,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.skillpack.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_skillpack_inspect"
         }
       ],
       "description": "Report every bundled skill pack with a one-line summary and how many tool directories currently hold it. `installed` means the folder is really on disk, not that we once called install.",
@@ -2790,6 +3422,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.skillpack.uninstall --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_skillpack_uninstall"
         }
       ],
       "description": "Delete a single bundled skill pack from every tool's skills directory (current and legacy locations). Only U-King's own packs can be removed; unknown names are rejected rather than glob-matched.",
@@ -2838,6 +3474,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.readiness.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_readiness_inspect"
         }
       ],
       "description": "Answers the one question the install flow never answered: is U-Workspace usable on this machine right now. Each check reports whether the thing WORKS, not whether it was installed — `claude` is really executed, the driver is read from disk, the balance is really queried. Every failed check carries a concrete fix.",
@@ -2879,6 +3519,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.footprint.remove --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_footprint_remove"
         }
       ],
       "description": "Delete or revert the footprint items you picked. Config items revert to their pre-U-King state; AI tools go through their own official uninstaller. Returns whether the app must exit to finish.",
@@ -2931,6 +3575,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.clawx.apply_managed --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_clawx_apply_managed"
         }
       ],
       "description": "ClawX holds its config in memory and flushes it back on exit, so writing while it runs is silently undone. This closes it, writes both config layers, then relaunches.",
@@ -2992,6 +3640,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.aitool.uninstall --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_aitool_uninstall"
         }
       ],
       "description": "Remove the npm package / stub, ~/.uking/tools/<x>, shims and leftovers; GUI apps go through their own official uninstaller.",
@@ -3040,6 +3692,10 @@
         {
           "surface": "cli",
           "target": "cli:action run runtime.aitool.install --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_aitool_install"
         }
       ],
       "description": "Run the exact same install pipeline the home page installer buttons use: fetch the skill manifest (server first, embedded fallback), run its steps, verify, best-effort repair on failure.",
@@ -3095,6 +3751,978 @@
         "type": "object"
       },
       "title": "Install one AI tool"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.open --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_open"
+        }
+      ],
+      "description": "Navigate the agent browser to an http(s):// or file:// URL and wait for it to load. Reads only, no external side effects.",
+      "effects": {
+        "audit_required": false,
+        "class": "read",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "low"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 60000
+      },
+      "id": "browser.open",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "description": "http(s):// or file:// URL to open",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok",
+          "title",
+          "url"
+        ],
+        "type": "object"
+      },
+      "title": "Open a URL in the agent browser"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.snapshot --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_snapshot"
+        }
+      ],
+      "description": "Return a compact accessibility tree of interactive elements with stable @ref ids for click/fill/select. Much cheaper than raw HTML.",
+      "effects": {
+        "audit_required": false,
+        "class": "read",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "low"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.snapshot",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "interactive": {
+            "description": "Only interactive elements (default true)",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok",
+          "snapshot"
+        ],
+        "type": "object"
+      },
+      "title": "Snapshot the current page (interactive tree with @refs)"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.get --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_get"
+        }
+      ],
+      "description": "Read text / attribute / title / url from an element or the page. what=text|html|title|url|value|attr, selector=@ref or CSS.",
+      "effects": {
+        "audit_required": false,
+        "class": "read",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "low"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.get",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "selector": {
+            "description": "@ref id from browser.snapshot or CSS selector",
+            "type": "string"
+          },
+          "what": {
+            "description": "What to read: text|html|title|url|value|attr",
+            "type": "string"
+          }
+        },
+        "required": [
+          "what",
+          "selector"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok",
+          "value"
+        ],
+        "type": "object"
+      },
+      "title": "Read a value from the page"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.screenshot --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_screenshot"
+        }
+      ],
+      "description": "Take a screenshot of the current viewport (or save to path). Useful for vision models.",
+      "effects": {
+        "audit_required": false,
+        "class": "read",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "low"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.screenshot",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "Optional absolute path to save the screenshot to",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok",
+          "path"
+        ],
+        "type": "object"
+      },
+      "title": "Capture a screenshot of the page"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.click --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_click"
+        }
+      ],
+      "description": "Click an element by @ref for navigation / expand / select. For submissions with external side effects use browser.submit instead.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.click",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "@ref id from browser.snapshot",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Click an element (in-page interaction)"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.submit --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_submit"
+        }
+      ],
+      "description": "Click the submit element (e.g. 提交/下单/发帖/删除). Requires explicit user confirmation.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "always",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.submit",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "@ref id of the submit button from browser.snapshot",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Submit a form / perform an action with external side effects"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.fill --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_fill"
+        }
+      ],
+      "description": "Clear and fill a text input / textarea by @ref. In-page state only, no external side effect.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.fill",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "@ref id from browser.snapshot",
+            "type": "string"
+          },
+          "text": {
+            "description": "Text to fill",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "text"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Fill an input field"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.select --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_select"
+        }
+      ],
+      "description": "Pick a value from a combobox by @ref. In-page state only.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.select",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "@ref id from browser.snapshot",
+            "type": "string"
+          },
+          "value": {
+            "description": "Option value (not display text)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "value"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Select a dropdown option"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.check --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_check"
+        }
+      ],
+      "description": "Check a checkbox by @ref. In-page state only.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.check",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "@ref id from browser.snapshot",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Check a checkbox"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.back --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_back"
+        }
+      ],
+      "description": "Navigate back one step in the browser history. Page-internal, no external side effect.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.back",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Go back in history"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.forward --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_forward"
+        }
+      ],
+      "description": "Navigate forward one step in the browser history. Page-internal, no external side effect.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.forward",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Go forward in history"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.reload --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_reload"
+        }
+      ],
+      "description": "Reload the current page. Page-internal, no external side effect.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.reload",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Reload the current page"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.mouse --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_mouse"
+        }
+      ],
+      "description": "Move / press / release / wheel the mouse at viewport coordinates. For canvas, maps and elements without @ref.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.mouse",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "move | down | up | wheel",
+            "type": "string"
+          },
+          "dx": {
+            "description": "Delta x for wheel",
+            "type": "number"
+          },
+          "dy": {
+            "description": "Delta y for wheel (positive = scroll down)",
+            "type": "number"
+          },
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "x": {
+            "description": "Viewport x for move",
+            "type": "number"
+          },
+          "y": {
+            "description": "Viewport y for move",
+            "type": "number"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Low-level mouse operation"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.clickat --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_clickat"
+        }
+      ],
+      "description": "Click at (x, y) viewport coordinates (mouse move + down + up). Use when the element has no @ref.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.clickat",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "x": {
+            "description": "Viewport x",
+            "type": "number"
+          },
+          "y": {
+            "description": "Viewport y",
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Click at viewport coordinates"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.type --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_type"
+        }
+      ],
+      "description": "Type text with real keystrokes into the currently focused element.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.type",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "text": {
+            "description": "Text to type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Type text via keyboard"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.press --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_press"
+        }
+      ],
+      "description": "Press a single key (Enter, Tab, Escape, Control+a, ...) on the focused element / page.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.press",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "key": {
+            "description": "Key name, e.g. Enter / Tab / Escape / Control+a",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Press a key"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.scroll --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_scroll"
+        }
+      ],
+      "description": "Scroll the page by direction (up/down/left/right) and px.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.scroll",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "direction": {
+            "description": "up | down | left | right",
+            "type": "string"
+          },
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "px": {
+            "description": "Pixels to scroll (default 100)",
+            "type": "number"
+          }
+        },
+        "required": [
+          "direction"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "title": "Scroll the page"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.tabs --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_tabs"
+        }
+      ],
+      "description": "List all open tabs with ids, titles and URLs.",
+      "effects": {
+        "audit_required": false,
+        "class": "read",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "low"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 30000
+      },
+      "id": "browser.tabs",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok",
+          "tabs"
+        ],
+        "type": "object"
+      },
+      "title": "List browser tabs"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "cli",
+          "target": "cli:action run browser.stream --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/browser_stream"
+        }
+      ],
+      "description": "Ensure the agent-browser session is up and return the ws:// stream address the panel connects to for the live view. Read-only, no navigation.",
+      "effects": {
+        "audit_required": false,
+        "class": "read",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "low"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 15000
+      },
+      "id": "browser.stream",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "ok",
+          "ws_url",
+          "port"
+        ],
+        "type": "object"
+      },
+      "title": "Get browser live stream info"
     }
   ],
   "application": {
@@ -3135,6 +4763,8 @@
       "runtime.diagnostics.collect",
       "runtime.identity.inspect",
       "runtime.chat.inspect",
+      "doc.inspect",
+      "doc.read",
       "runtime.journal.inspect",
       "runtime.workbench.inspect",
       "runtime.workbench.scan",
@@ -3152,6 +4782,12 @@
     {
       "id": "cli",
       "kind": "cli",
+      "required_for_parity": true
+    },
+    {
+      "id": "mcp",
+      "kind": "mcp",
+      "reachability": "local-ipc",
       "required_for_parity": true
     }
   ]

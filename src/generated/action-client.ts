@@ -5,6 +5,58 @@
  */
 
 export const ACTION = {
+  /** Navigate back one step in the browser history. Page-internal, no external side effect. */
+  BROWSER_BACK: "browser.back",
+  /** Check a checkbox by @ref. In-page state only. */
+  BROWSER_CHECK: "browser.check",
+  /** Click an element by @ref for navigation / expand / select. For submissions with external side effects use browser.submit instead. */
+  BROWSER_CLICK: "browser.click",
+  /** Click at (x, y) viewport coordinates (mouse move + down + up). Use when the element has no @ref. */
+  BROWSER_CLICKAT: "browser.clickat",
+  /** Clear and fill a text input / textarea by @ref. In-page state only, no external side effect. */
+  BROWSER_FILL: "browser.fill",
+  /** Navigate forward one step in the browser history. Page-internal, no external side effect. */
+  BROWSER_FORWARD: "browser.forward",
+  /** Read text / attribute / title / url from an element or the page. what=text|html|title|url|value|attr, selector=@ref or CSS. */
+  BROWSER_GET: "browser.get",
+  /** Move / press / release / wheel the mouse at viewport coordinates. For canvas, maps and elements without @ref. */
+  BROWSER_MOUSE: "browser.mouse",
+  /** Navigate the agent browser to an http(s):// or file:// URL and wait for it to load. Reads only, no external side effects. */
+  BROWSER_OPEN: "browser.open",
+  /** Press a single key (Enter, Tab, Escape, Control+a, ...) on the focused element / page. */
+  BROWSER_PRESS: "browser.press",
+  /** Reload the current page. Page-internal, no external side effect. */
+  BROWSER_RELOAD: "browser.reload",
+  /** Take a screenshot of the current viewport (or save to path). Useful for vision models. */
+  BROWSER_SCREENSHOT: "browser.screenshot",
+  /** Scroll the page by direction (up/down/left/right) and px. */
+  BROWSER_SCROLL: "browser.scroll",
+  /** Pick a value from a combobox by @ref. In-page state only. */
+  BROWSER_SELECT: "browser.select",
+  /** Return a compact accessibility tree of interactive elements with stable @ref ids for click/fill/select. Much cheaper than raw HTML. */
+  BROWSER_SNAPSHOT: "browser.snapshot",
+  /** Ensure the agent-browser session is up and return the ws:// stream address the panel connects to for the live view. Read-only, no navigation. */
+  BROWSER_STREAM: "browser.stream",
+  /** Click the submit element (e.g. 提交/下单/发帖/删除). Requires explicit user confirmation. */
+  BROWSER_SUBMIT: "browser.submit",
+  /** List all open tabs with ids, titles and URLs. */
+  BROWSER_TABS: "browser.tabs",
+  /** Type text with real keystrokes into the currently focused element. */
+  BROWSER_TYPE: "browser.type",
+  /** Generate a new .dxf from a spec of layers and entities (rect/line/polyline/circle/arc/text/dim), writing to the given out path. Also produces a preview SVG. */
+  DOC_CREATE_CAD: "doc.create.cad",
+  /** Generate a new .xlsx from a structured spec (sheets with rows/charts) or CSV text, writing to the given out path. The office skill script is the implementation. */
+  DOC_CREATE_SHEET: "doc.create.sheet",
+  /** Generate a new .pptx from a deck spec (title/accent/slides with cover/section/content/quote/end layouts), writing to the given out path. Also produces a same-source .预览.html preview. */
+  DOC_CREATE_SLIDE: "doc.create.slide",
+  /** Generate a new .docx from a structured spec or Markdown text, writing to the given out path. The office skill script is the implementation — untouched parts keep their original bytes. */
+  DOC_CREATE_WORD: "doc.create.word",
+  /** Replace text inside an existing .docx/.pptx/.xlsx. Untouched parts keep their original compressed bytes, so formatting, headers, fonts and numbering survive byte-for-byte. */
+  DOC_EDIT: "doc.edit",
+  /** Check that the office skill scripts are synced on disk and that Node / portable Python are available. Reads only. */
+  DOC_INSPECT: "doc.inspect",
+  /** Convert an existing .docx/.xlsx/.pptx/.pdf/.csv into Markdown (tables preserved). With keywords, only the relevant passages are returned. Reads the file, changes nothing. */
+  DOC_READ: "doc.read",
   /** Send one explicitly selected local image to U-King Vision (Qwen visual chain) and return text only. The selected image is never forwarded to the text-only chat model. This consumes model quota; request_id makes in-process retry safe. */
   MEDIA_IMAGE_DESCRIBE: "media.image.describe",
   /** Read local crash dumps, Windows Error Reporting entries and running security software to tell a crashed AI CLI session apart from one killed by another program. Reads only. */
@@ -136,6 +188,32 @@ export const ACTION = {
 export type ActionId = (typeof ACTION)[keyof typeof ACTION];
 
 export type ActionInputMap = {
+  "browser.back": { expected_state_version?: string; };
+  "browser.check": { expected_state_version?: string; ref: string; };
+  "browser.click": { expected_state_version?: string; ref: string; };
+  "browser.clickat": { expected_state_version?: string; x: number; y: number; };
+  "browser.fill": { expected_state_version?: string; ref: string; text: string; };
+  "browser.forward": { expected_state_version?: string; };
+  "browser.get": { selector: string; what: string; };
+  "browser.mouse": { action: string; dx?: number; dy?: number; expected_state_version?: string; x?: number; y?: number; };
+  "browser.open": { url: string; };
+  "browser.press": { expected_state_version?: string; key: string; };
+  "browser.reload": { expected_state_version?: string; };
+  "browser.screenshot": { path?: string; };
+  "browser.scroll": { direction: string; expected_state_version?: string; px?: number; };
+  "browser.select": { expected_state_version?: string; ref: string; value: string; };
+  "browser.snapshot": { interactive?: boolean; };
+  "browser.stream": Record<string, never>;
+  "browser.submit": { expected_state_version?: string; ref: string; };
+  "browser.tabs": Record<string, never>;
+  "browser.type": { expected_state_version?: string; text: string; };
+  "doc.create.cad": { expected_state_version?: string; out: string; spec: Record<string, unknown>; };
+  "doc.create.sheet": { csv?: string; expected_state_version?: string; out: string; spec?: Record<string, unknown>; };
+  "doc.create.slide": { expected_state_version?: string; out: string; spec: Record<string, unknown>; };
+  "doc.create.word": { expected_state_version?: string; markdown?: string; out: string; spec?: Record<string, unknown>; };
+  "doc.edit": { all_parts?: boolean; expected_state_version?: string; file: string; out?: string; replacements: Array<string>; };
+  "doc.inspect": Record<string, never>;
+  "doc.read": { file: string; keywords?: string; max_chars?: number; };
   "media.image.describe": { expected_state_version?: string; image: string; mode?: "describe" | "ocr"; question?: string; request_id: string; };
   "runtime.ai_process.inspect": Record<string, never>;
   "runtime.aitool.install": { expected_state_version?: string; tool_id: "agent-browser" | "claude-code" | "codex" | "codex-app" | "dsh" | "hermes" | "openclaw" | "pi"; };
@@ -202,6 +280,32 @@ export type ActionInputMap = {
 };
 
 export type ActionOutputMap = {
+  "browser.back": Record<string, unknown>;
+  "browser.check": Record<string, unknown>;
+  "browser.click": Record<string, unknown>;
+  "browser.clickat": Record<string, unknown>;
+  "browser.fill": Record<string, unknown>;
+  "browser.forward": Record<string, unknown>;
+  "browser.get": Record<string, unknown>;
+  "browser.mouse": Record<string, unknown>;
+  "browser.open": Record<string, unknown>;
+  "browser.press": Record<string, unknown>;
+  "browser.reload": Record<string, unknown>;
+  "browser.screenshot": Record<string, unknown>;
+  "browser.scroll": Record<string, unknown>;
+  "browser.select": Record<string, unknown>;
+  "browser.snapshot": Record<string, unknown>;
+  "browser.stream": Record<string, unknown>;
+  "browser.submit": Record<string, unknown>;
+  "browser.tabs": Record<string, unknown>;
+  "browser.type": Record<string, unknown>;
+  "doc.create.cad": Record<string, unknown>;
+  "doc.create.sheet": Record<string, unknown>;
+  "doc.create.slide": Record<string, unknown>;
+  "doc.create.word": Record<string, unknown>;
+  "doc.edit": Record<string, unknown>;
+  "doc.inspect": Record<string, unknown>;
+  "doc.read": Record<string, unknown>;
   "media.image.describe": Record<string, unknown>;
   "runtime.ai_process.inspect": Record<string, unknown>;
   "runtime.aitool.install": Record<string, unknown>;

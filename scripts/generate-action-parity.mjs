@@ -104,37 +104,30 @@ async function generateOrCheck(manifest, bindingSnapshot) {
 
 function hostManifest(full, bindingSnapshot) {
   const guiBound = new Set((bindingSnapshot.bound ?? []).map((binding) => binding.id));
-  const actions = full.actions
-    // `runtime.*` 是设备管理动作；`media.*` 是客户显式提交的内容动作；
-    // `target.*` 是便携 AI 目标运行时统一入口（合流方案 P2，docs/uclaw-genie-convergence.md
-    // §3.3 明确要求 8 个 action 进 parity 三端）。三者都必须出现在 CLI/MCP 的同一份
-    // 契约里，不能因为前缀不同把识图链 / 目标运行时藏掉。
-    .filter((action) => action.id.startsWith("runtime.") || action.id.startsWith("media.") || action.id.startsWith("target."))
-    .map((action) => ({
-      ...action,
-      bindings: action.bindings.filter((binding) =>
-        binding.surface === "cli" || (binding.surface === "desktop" && guiBound.has(action.id))
-      )
-    }));
+  // 🔴 这里**不再按前缀裁动作**。以前只留 runtime./media./target.，文件里 63 条、
+  // `action manifest` 89 条 —— 读文件的 agent 会以为这就是全部，静默漏掉 26 个
+  // browser./doc. 动作。两份清单描述同一个实现，就必须是同一组 Action ID；
+  // 真要投影，也得先有上游的扩展命名空间能写明「这是投影」，而不是靠文件名猜。
+  const actions = full.actions.map((action) => ({
+    ...action,
+    bindings: action.bindings.filter((binding) =>
+      binding.surface === "cli" || binding.surface === "mcp" ||
+      (binding.surface === "desktop" && guiBound.has(action.id))
+    )
+  }));
   return {
     ...full,
     generated_from: {
       generator: "U-King Action Registry host projection",
       revision: full.application.version
     },
-    surfaces: full.surfaces
-      .filter((surface) => surface.id === "desktop" || surface.id === "cli")
-      .map((surface) => surface.id === "desktop" ? {
-        ...surface,
-        required_for_parity: false,
-        exclusion_reason: "U-King is migrating existing GUI controls incrementally; only Actions with verified data-action-id markers are declared on desktop."
-      } : surface),
+    surfaces: full.surfaces.map((surface) => surface.id === "desktop" ? {
+      ...surface,
+      required_for_parity: false,
+      exclusion_reason: "U-King is migrating existing GUI controls incrementally; only Actions with verified data-action-id markers are declared on desktop."
+    } : surface),
     actions,
-    state: {
-      ...full.state,
-      queries: (full.state?.queries ?? []).filter((id) => id.startsWith("runtime.") || id.startsWith("media.") || id.startsWith("target.")),
-      events: (full.state?.events ?? []).filter((id) => id.startsWith("runtime.") || id.startsWith("media.") || id.startsWith("target."))
-    }
+    state: full.state
   };
 }
 

@@ -140,7 +140,8 @@ pub fn render_llms(manifest: &Value, skills: &[(String, String)]) -> String {
          \"{cli}\" action run <id> --yes --input '<json>'\n\
          ```\n\
          输出约定：stdout **只有最终 JSON**（`| jq` 不会被污染），进度和日志一律走 stderr；\n\
-         **出错时 JSON 走 stderr、stdout 是空的**。退出码 0=成功，非 0=失败。\n\n\
+         **出错时 JSON 走 stderr、stdout 是空的**。成功/失败是同一个信封：\n\
+         `{{ok, execution_id, data, error, meta}}`。退出码 0=成功，1=运行/一致性失败，2=调用方式错误。\n\n\
          ### 2. MCP（想让我常驻在你的工具表里）\n\
          ```\n\
          \"{cli}\" mcp serve              # 默认只暴露只读动作\n\

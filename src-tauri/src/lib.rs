@@ -3244,6 +3244,135 @@ fn next_action_execution_id() -> String {
     format!("uking-{millis:x}-{:x}-{sequence:x}", std::process::id())
 }
 
+/// 无头 `action run`：成功和失败都走 ActionParity §7.5 的同一个信封，退出码按 §9 分档。
+///
+/// 以前成功只打印业务 data、失败才打印 `{ok:false,...}`，两边形状不对称 ——
+/// 调用方必须先读 `output_schema` 才知道这次到底成没成。现在成功也带
+/// `execution_id` / `data` / `meta.duration_ms`，失败带同一个 `execution_id`，
+/// 一次调用在日志、审计和上游幂等键里是同一个标识。
+fn run_action_cli(args: &[String]) -> ! {
+    let started = std::time::Instant::now();
+    let execution_id = next_action_execution_id();
+    let outcome = (|| -> Result<serde_json::Value, String> {
+        let raw: Option<String> = match args.iter().position(|a| a == "--input-file") {
+            Some(i) => {
+                let p = args.get(i + 1).ok_or("invalid_input: --input-file 后面要跟路径")?;
+                Some(std::fs::read_to_string(p).map_err(|e| format!("invalid_input: 读不到 {p}: {e}"))?)
+            }
+            None => args
+                .iter()
+                .position(|a| a == "--input")
+                .and_then(|i| args.get(i + 1))
+                .cloned(),
+        };
+        let mut input: serde_json::Value = match raw {
+            Some(s) => serde_json::from_str(&s)
+                .map_err(|e| format!("invalid_input: 入参不是合法 JSON: {e}"))?,
+            None => serde_json::json!({}),
+        };
+        // `--yes` = 显式确认这台机器可以被改（等价于 GUI 里点了那个按钮）。
+        // 没有它，写动作会被核心的 confirmation_required 挡下 —— 这正是想要的：
+        // 脚本/AI 顺手调一下改不动机器，非得写明白 --yes 才行。
+        //
+        // 🔴 **确认只走 `--yes` 这一条路**：`--input '{"confirm":true}'` 不算确认。
+        // 2026-08-14 一次本意只想探入参校验的调用真的改了开发机配置；GUI 那条路
+        // 早就认这个理，CLI 却认 JSON 里的 confirm，两个界面对同一件事两套规矩。
+        // 它挡不住铁了心要改机器的 AI（`--yes` 一样打得出来），换来的是
+        // 「这次调用有没有得到确认」只有一个地方能看。MCP 那条路不动：
+        // 它没有第二条确认通道，`--allow-write` 才是那里的人类授权。
+        if let Some(o) = input.as_object_mut() {
+            o.remove("confirm");
+            if args.iter().any(|a| a == "--yes") {
+                o.insert("confirm".into(), serde_json::Value::Bool(true));
+            }
+        }
+        let id = args.get(3).ok_or("invalid_input: action id required")?;
+        // 进度走 **stderr**，stdout 只放最终 JSON —— 管道里 `| jq` 不会被日志污染。
+        actions::run_with_execution_id(id, input, Some(&execution_id), &|m: &str| eprintln!("[progress] {m}"))
+    })();
+    let duration_ms = started.elapsed().as_millis();
+    let outcome = outcome.map_err(|error| actions::ActionError::classify(&error));
+    let envelope = action_run_envelope(&execution_id, &outcome, duration_ms);
+    match &outcome {
+        Ok(_) => {
+            println!("{envelope}");
+            std::process::exit(0);
+        }
+        Err(e) => {
+            // 错误也走同一个信封：调用方（AI/脚本）不用拿正则猜「这该重试吗 / 这是谁的错」。
+            eprintln!("{envelope}");
+            std::process::exit(actions::exit_code(e));
+        }
+    }
+}
+
+/// 影核 §7.5 的统一执行信封。成功和失败只差 `ok`/`data`/`error` 三项，
+/// 外层字段名一个不变 —— 调用方不用先读 `output_schema` 才能判断这次成没成。
+fn action_run_envelope(
+    execution_id: &str,
+    outcome: &Result<serde_json::Value, actions::ActionError>,
+    duration_ms: u128,
+) -> serde_json::Value {
+    match outcome {
+        Ok(data) => serde_json::json!({
+            "ok": true,
+            "execution_id": execution_id,
+            "data": data,
+            "error": serde_json::Value::Null,
+            "meta": { "duration_ms": duration_ms },
+        }),
+        Err(error) => serde_json::json!({
+            "ok": false,
+            "execution_id": execution_id,
+            "data": serde_json::Value::Null,
+            "error": error,
+            "meta": { "duration_ms": duration_ms },
+        }),
+    }
+}
+
+#[cfg(test)]
+mod action_run_envelope_tests {
+    use super::*;
+
+    /// 成功和失败必须是**同一个信封**：五个字段一个不少、名字一个不改。
+    /// 以前成功只输出业务 data，调用方得先读 output_schema 才知道成没成。
+    #[test]
+    fn success_and_failure_share_one_envelope_shape() {
+        let ok = action_run_envelope("exec-1", &Ok(serde_json::json!({ "x": 1 })), 7);
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["execution_id"], "exec-1");
+        assert_eq!(ok["data"]["x"], 1);
+        assert!(ok["error"].is_null());
+        assert_eq!(ok["meta"]["duration_ms"], 7);
+
+        let err = action_run_envelope(
+            "exec-2",
+            &Err(crate::actions::ActionError::classify("unknown_action: nope")),
+            3,
+        );
+        assert_eq!(err["ok"], false);
+        assert_eq!(err["execution_id"], "exec-2");
+        assert!(err["data"].is_null());
+        assert_eq!(err["error"]["code"], "unknown_action");
+        assert_eq!(err["meta"]["duration_ms"], 3);
+
+        for envelope in [&ok, &err] {
+            let mut keys: Vec<&String> = envelope
+                .as_object()
+                .expect("envelope is an object")
+                .keys()
+                .collect();
+            keys.sort();
+            assert_eq!(
+                keys,
+                ["data", "error", "execution_id", "meta", "ok"],
+                "信封字段漂了：{envelope}"
+            );
+        }
+    }
+}
+
 /// 设备钱包同步真路（`sync_device_wallet_consumers`）的回归钉子。
 ///
 /// 🔴 背景：2026-08-22 合并时删掉了 preview 那份实现（`refresh_key_where_routed_to_us`），
@@ -6838,7 +6967,7 @@ fn cli_help_text() -> String {
          \n\
          输出约定:\n\
          \x20 stdout 只有最终 JSON（`| jq` 不会被污染），进度和日志一律走 stderr；\n\
-         \x20 出错时 JSON 走 stderr、stdout 是空的。退出码 0=成功，非 0=失败。\n\
+         \x20 出错时 JSON 走 stderr、stdout 是空的。退出码 0=成功，1=运行/一致性失败，2=调用方式错误。\n\
          \n\
          写动作要不要 `--yes`，看动作表里每条的 confirmation 字段 ——\n\
          不是所有非只读动作都要（浏览器页面内交互就不要）。\n\
@@ -6847,6 +6976,31 @@ fn cli_help_text() -> String {
          能力清单以动作表为准，别照文档猜: u-king-mini action list --json\n",
         ver = env!("CARGO_PKG_VERSION"),
     )
+}
+
+/// `--version --json`：机器读的版本三件套（应用 / 清单规范 / 工具链）。
+///
+/// `toolchain_version` 为 null 是诚实的：U-King 直接实现 0.5 清单，
+/// 没有经过 action-parity 生成器；为了字段好看编一个版本号，比缺字段更糟。
+/// `name`/`version`/`exe` 是旧字段，保留给已经按旧版解析的调用方。
+fn version_json() -> serde_json::Value {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    serde_json::json!({
+        "name": "u-king-mini",
+        "version": env!("CARGO_PKG_VERSION"),
+        "application": {
+            "id": "org.u-king.desktop",
+            "name": "U-King",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "spec_version": "0.5.0",
+        "toolchain_version": serde_json::Value::Null,
+        "platform": if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" },
+        "exe": exe,
+        "executable": exe,
+    })
 }
 
 pub fn run() {
@@ -6885,15 +7039,7 @@ pub fn run() {
     // 那条路径上多打一个字节就把 hook 弄坏了，它必须永远第一。
     if args.iter().skip(1).any(|a| matches!(a.as_str(), "--version" | "-V" | "version")) {
         if args.iter().any(|a| a == "--json") {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "name": "u-king-mini",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "platform": if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" },
-                    "exe": std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
-                })
-            );
+            println!("{}", version_json());
         } else {
             println!("u-king-mini {}", env!("CARGO_PKG_VERSION"));
         }
@@ -6923,6 +7069,10 @@ pub fn run() {
         actions::set_record(journal::record_action);
         actions::set_source("cli");
         let sub = args.get(2).map(String::as_str).unwrap_or("");
+        // `action run` 有独立的 §7.5 信封和 §9 退出码分档，先于下面这张表分派。
+        if sub == "run" {
+            run_action_cli(&args);
+        }
         let result: Result<serde_json::Value, String> = match sub {
             "list" => serde_json::to_value(actions::list()).map_err(|e| e.to_string()),
             "describe" => args
@@ -6994,50 +7144,7 @@ pub fn run() {
             // 入参：--input-file <path> 优先，其次 --input <json>，都没有就是空对象。
             // 在 Windows 上 --input-file 不是「便利」而是刚需 —— 图片 data URL 动辄几 MB，
             // 远超 CreateProcess 的 32KB 命令行上限（同 providers.rs 里 `-F "prompt=<file"` 的手法）。
-            "run" => (|| -> Result<serde_json::Value, String> {
-                let raw: Option<String> = match args.iter().position(|a| a == "--input-file") {
-                    Some(i) => {
-                        let p = args.get(i + 1).ok_or("invalid_input: --input-file 后面要跟路径")?;
-                        Some(std::fs::read_to_string(p).map_err(|e| format!("invalid_input: 读不到 {p}: {e}"))?)
-                    }
-                    None => args
-                        .iter()
-                        .position(|a| a == "--input")
-                        .and_then(|i| args.get(i + 1))
-                        .cloned(),
-                };
-                let mut input: serde_json::Value = match raw {
-                    Some(s) => serde_json::from_str(&s)
-                        .map_err(|e| format!("invalid_input: 入参不是合法 JSON: {e}"))?,
-                    None => serde_json::json!({}),
-                };
-                // `--yes` = 显式确认这台机器可以被改（等价于 GUI 里点了那个按钮）。
-                // 没有它，写动作会被核心的 confirmation_required 挡下 —— 这正是想要的：
-                // 脚本/AI 顺手调一下改不动机器，非得写明白 --yes 才行。
-                //
-                // 🔴 **确认只走 `--yes` 这一条路**（0.9.99 补）：在这之前
-                // `--input '{"confirm":true}'` 同样算确认，于是上面那句「非得写明白
-                // --yes 才行」是假的 —— 2026-08-14 一次本意只想探入参校验的调用
-                // （`--input '{"confirm":true,"targets":["pi"]}'`，没带 --yes）
-                // **真的改了开发机上 Claude Code 和 pi 的驱动配置**。
-                // GUI 那条路早就认这个理（`standard_confirmation_cannot_be_bypassed_through_legacy_input`
-                // 钉着「input 里塞 confirm 不算确认」），CLI 却认，两个界面对同一件事两套规矩。
-                //
-                // 它**挡不住**一个铁了心要改机器的 AI（`--yes` 一样打得出来），
-                // 换来的是「这次调用有没有得到确认」只有一个地方能看 ——
-                // 而不是两个，其中一个还藏在 JSON 里。MCP 那条路不动：
-                // 它没有第二条确认通道，`--allow-write` 才是那里的人类授权。
-                if let Some(o) = input.as_object_mut() {
-                    o.remove("confirm");
-                    if args.iter().any(|a| a == "--yes") {
-                        o.insert("confirm".into(), serde_json::Value::Bool(true));
-                    }
-                }
-                let id = args.get(3).ok_or("invalid_input: action id required")?;
-                // 进度走 **stderr**，stdout 只放最终 JSON —— 管道里 `| jq` 不会被日志污染
-                // （宪法第 14 条：stdout 只出结果、stderr 出日志）。
-                actions::run_with_progress(id, input, &|m: &str| eprintln!("[progress] {m}"))
-            })(),
+            // 真正的执行在 `run_action_cli`（上面先分派），这里只剩别的子命令。
             _ => Err("invalid_input: use action list|describe|manifest|run|bundle|conformance|bindings".into()),
         };
         match result {
@@ -7050,7 +7157,7 @@ pub fn run() {
                 // 「这该重试吗 / 这是谁的错」。blame=bug 才值得开 issue。
                 let e = actions::ActionError::classify(&error);
                 eprintln!("{}", serde_json::json!({ "ok": false, "error": e }));
-                std::process::exit(2);
+                std::process::exit(actions::exit_code(&e));
             }
         }
     }
@@ -8690,6 +8797,21 @@ mod cli_help_tests {
         let exe = std::env::current_exe().unwrap().display().to_string();
         let hits = h.matches(&exe).count();
         assert_eq!(hits, 1, "全路径在帮助里出现了 {hits} 次，应当只报一次");
+    }
+
+    /// `--version --json` 是 agent 判断「该按哪份契约说话」的入口：
+    /// 只报应用版本不够，还必须报清单规范版本；没有用生成器就诚实写 null。
+    #[test]
+    fn version_json_identifies_the_application_and_the_manifest() {
+        let v = super::version_json();
+        assert_eq!(v["application"]["id"], "org.u-king.desktop");
+        assert_eq!(v["application"]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["spec_version"], "0.5.0");
+        assert!(v["toolchain_version"].is_null(), "没用生成器就别编工具链版本");
+        assert!(
+            !v["executable"].as_str().unwrap_or_default().is_empty(),
+            "机器读的版本里必须有可执行文件位置"
+        );
     }
 }
 
