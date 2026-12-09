@@ -161,11 +161,6 @@ const TOOL_TABS: { target: string; label: string; icon: string }[] = [
   { target: "dsh", label: "DeepSeek Harness", icon: "dsh" },
   // pi 在 ToolIcon.tsx 里有专属 logo（assets/logos/pi.svg，pi.dev 官方标记 + 深色底块），icon: "pi" 直接命中它。
   { target: "pi", label: "pi", icon: "pi" },
-  // OpenCode：2026-08-24 加 —— 后端 `apply_opencode` 从 2026-08-03 就在、`APPLY_ALL_TARGETS`
-  // 里也一直有它，但这一页没 Tab、`tools.rs` 里还 `hidden: true`，于是它是「藏在『一键配好
-  // 全部』里的隐藏项」：客户既看不见也配不准（用户 2026-08-24 点名要）。cc-switch 和
-  // EchoBird 都把 opencode 当一等公民列着，我们不列纯粹是自己藏自己。
-  { target: "opencode", label: "OpenCode", icon: "opencode" },
 ];
 
 /** 配置目标 → 「我的 AI」里的工具 id，只为 `realInstalled()` 读安装态（渲染「未安装」徽章）。
@@ -179,7 +174,6 @@ const TARGET_TOOL_ID: Record<string, string> = {
   hermes: "hermes",
   dsh: "dsh",
   pi: "pi",
-  opencode: "opencode",
 };
 
 /**
@@ -276,7 +270,7 @@ function LatencyBadge({
   if (!tr) {
     return (
       <span
-        className="shrink-0 text-[10px] font-mono text-ink-6 border border-white/[0.06] rounded-full px-1.5 h-[18px] inline-flex items-center"
+        className="shrink-0 text-[10px] font-mono text-ink-4 border border-ink-4/25 bg-bg-2/60 rounded-full px-1.5 h-[18px] inline-flex items-center"
         title={t("还没测过这一家")}
       >
         {t("未测")}
@@ -585,8 +579,15 @@ export function Manager({
   const [drawPick, setDrawPick] = useState<string>("");
   const [drawModel, setDrawModel] = useState<string>("");
   const [drawBusy, setDrawBusy] = useState(false);
-  /** 磁盘上那笔记录已经吃进输入框了 —— 只吃一次，理由见 refreshDrawRoute。 */
+  /** 磁盘上那笔记录已经吃进输入框了（或用户已手动改过草稿）—— 只回填一次，理由见 refreshDrawRoute。 */
   const drawAdoptedRef = useRef(false);
+  const drawPickRef = useRef("");
+  const drawRouteSeqRef = useRef(0);
+  const updateDrawPick = useCallback((next: string, markEdited = true) => {
+    drawPickRef.current = next;
+    if (markEdited) drawAdoptedRef.current = true;
+    setDrawPick(next);
+  }, []);
 
   const flash = (m: string, kind: "success" | "error" | "info" = "success") => {
     setToast({ msg: m, kind });
@@ -743,31 +744,41 @@ export function Manager({
 
   /** 拉「作图走哪家」+ 能选哪几家。不跟 refresh 合并：那个是 per-tool 的，这个是全局的。 */
   const refreshDrawRoute = useCallback(async () => {
+    const seq = ++drawRouteSeqRef.current;
     const [r, all] = await Promise.all([
       invoke<DrawRoute>("get_draw_route").catch(() => null),
-      invoke<ProviderPreset[]>("list_providers", { tool: null }).catch(() => [] as ProviderPreset[]),
+      invoke<ProviderPreset[]>("list_providers", { tool: null }).catch(() => null),
     ]);
+    // 丢弃过期响应（例如删除/保存前发起的慢请求后返回，避免把已删除的供应商回写进来）。
+    if (seq !== drawRouteSeqRef.current) return;
     if (r) {
       setDrawRoute(r);
-      // 🔴 记录只吃进输入框**一次**。这个函数在客户加/删供应商之后也会重跑（清单得跟着变），
+      // 🔴 记录只吃进输入框**一次**（且仅当用户还没手动改过草稿）。这个函数在客户加/删供应商之后也会重跑（清单得跟着变），
       // 那时再把两个输入框覆盖回磁盘上的旧值，等于把他刚填了一半的模型名冲掉 ——
       // 「输入框自己变回去了」是最像见了鬼、也最难让人相信不是 bug 的一类现象。
       if (!drawAdoptedRef.current) {
         drawAdoptedRef.current = true;
-        setDrawPick(r.provider_id);
+        updateDrawPick(r.provider_id, false);
         setDrawModel(r.model);
       }
     }
+    if (!Array.isArray(all)) return;
     // 只留有 OpenAI 兼容地址的 —— 作图打的是 `/v1/images/*`，没这个地址后端也会拒（存前校验），
     // 但让一个存不进去的选项摆在下拉里，等于骗客户点一次再报错。
-    const usable = (all ?? []).filter((p) => (p.openai_base ?? "").trim() !== "");
+    const usable = all.filter((p) => (p.openai_base ?? "").trim() !== "");
     // 当前正在用的那家必须在列表里，哪怕它已被移出「供应商列表」（列表主权归用户，
     // 但"我现在走的是谁"不能因为列表里没它就显示成别人）。
     if (r && !usable.some((p) => p.id === r.provider_id)) {
       usable.unshift({ id: r.provider_id, name: r.provider_name, openai_base: "" } as ProviderPreset);
     }
     setDrawProviders(usable);
-  }, []);
+    // 仅在成功取得最新候选列表且确认当前选中的供应商已不可选时，才同步回退到后端真实生效路由。
+    if (r && !usable.some((p) => p.id === drawPickRef.current)) {
+      const hadPick = drawPickRef.current !== "";
+      updateDrawPick(r.provider_id, false);
+      if (hadPick || !drawAdoptedRef.current) setDrawModel(r.model);
+    }
+  }, [updateDrawPick]);
 
   // 跟着 `providers` 走：客户在这一页新加一家供应商之后，作图那个下拉必须当场能选到它
   // （只在挂载时拉一次的话，他得关掉整页再进来 —— 而他不会，他会以为加失败了）。
@@ -785,8 +796,11 @@ export function Manager({
         // 虾盘云那条不传模型：作图页那个下拉才是它的真相源，两处都能填必然漂移
         model: drawPick === DRAW_BUILTIN_ID ? "" : drawModel.trim(),
       });
+      ++drawRouteSeqRef.current;
       setDrawRoute(r);
+      updateDrawPick(r.provider_id, true);
       setDrawModel(r.model);
+      void refreshDrawRoute();
       flash(
         r.builtin
           ? t("AI 作图走虾盘云（内置 Key 计费），模型在「AI 作图」页选")
@@ -1275,20 +1289,41 @@ export function Manager({
    * 还在用的东西也毁了；真要毁得多点两下、看清那句话。
    */
   async function purgeProvider(p: ProviderPreset) {
-    const inUse = TOOL_TABS.filter((x) => toolActiveOf(driver, x.target) === p.id).map((x) => x.label);
+    // 确认前实时读取一次作图路由，避免 drawRoute 仍在加载或过期时漏报回落到内置虾盘云。
+    const liveDrawRoute = (await invoke<DrawRoute>("get_draw_route").catch(() => null)) ?? drawRoute;
+    // 收集所有正在引用该供应商的工具（含已下架但仍有存量配置的如 opencode，不止当前可见页签）
+    const activeTargets = new Set<string>();
+    for (const tab of TOOL_TABS) {
+      if (toolActiveOf(driver, tab.target) === p.id) activeTargets.add(tab.target);
+    }
+    for (const [target, activeId] of Object.entries(driver?.active ?? {})) {
+      if (activeId === p.id) activeTargets.add(target);
+    }
+    const inUse = Array.from(activeTargets).map((target) => TOOL_LABELS[target] ?? target);
+    const drawInUse = !!liveDrawRoute && !liveDrawRoute.builtin && liveDrawRoute.provider_id === p.id;
+    const drawUnknown = liveDrawRoute === null;
     const lines = [
       t("彻底删除「{name}」？", { name: p.name }),
-      t("会从**全部 4 个 AI** 的列表里拿掉，连同它的地址和已保存的 API Key 一起删除，之后只能重新填一次。"),
+      t("会从**全部 AI 工具**的列表里拿掉，连同它的地址和已保存的 API Key 一起删除，之后只能重新填一次。"),
+      ...(drawInUse
+        ? [t("⚠️ AI 作图正在用它。删除后下次作图会自动回落到内置虾盘云，原作图模型设置也会失效。")]
+        : drawUnknown
+          ? [t("注意：若 AI 作图正在用它，删除后下次作图会自动回落到内置虾盘云。")]
+          : []),
       inUse.length
         ? t("⚠️ {tools} 正在用它。删除只动这份列表，**不会改动它们已配好的配置**，但你在这里就换不回它了。", { tools: inUse.join(" / ") })
-        : t("不会改动你已经配好的任何 AI 工具。"),
+        : drawInUse
+          ? t("其他已配好的 AI 工具不受影响。")
+          : t("不会改动你已经配好的任何 AI 工具。"),
     ];
     if (!(await askConfirm(lines.join("\n\n")))) return;
     try {
       await invoke("delete_provider", { id: p.id }); // 不带 tool = 全部 AI + 删定义
+      ++drawRouteSeqRef.current; // 立即作废删除前未返回的作图路由请求
       setEditing(null);
       flash(t("已彻底删除「{name}」", { name: p.name }));
       await refresh();
+      await refreshDrawRoute();
     } catch (e) {
       flash(t("删除失败：{e}", { e: String(e) }), "error");
     }
@@ -1980,6 +2015,7 @@ export function Manager({
         <ToolProviderList
           target={activeTab}
           driver={driver}
+          installedState={realInstalled(tools, activeTab)}
           providers={providers.filter((p) => !HIDDEN_PRESETS.has(p.id))}
           busy={busy}
           testResult={testResult}
@@ -2000,6 +2036,7 @@ export function Manager({
           onEdit={(p) => setEditing(p)}
           onDelete={removeProvider}
           onMove={moveProvider}
+          onGoInstall={onGoPage ? () => onGoPage("toolhub") : undefined}
         />
 
         {/* A4：原「引用供应商」平铺画廊（内置一键加回 + 模板预填两组）已收进「供应商库」Tab
@@ -2064,7 +2101,8 @@ export function Manager({
               <span className="block mb-1 text-[10.5px] text-ink-5">{t("供应商")}</span>
               <select
                 value={drawPick}
-                onChange={(e) => setDrawPick(e.target.value)}
+                onChange={(e) => updateDrawPick(e.target.value)}
+                disabled={drawBusy}
                 className={IPT}
               >
                 {drawProviders.map((p) => (
@@ -2086,7 +2124,8 @@ export function Manager({
                 <span className="block mb-1 text-[10.5px] text-ink-5">{t("模型（必填）")}</span>
                 <input
                   value={drawModel}
-                  onChange={(e) => setDrawModel(e.target.value)}
+                  onChange={(e) => { drawAdoptedRef.current = true; setDrawModel(e.target.value); }}
+                  disabled={drawBusy}
                   placeholder={t("这家的作图模型 id，如 flux-pro / dall-e-3")}
                   className={IPT}
                 />
@@ -2396,13 +2435,22 @@ export function Manager({
                           <ProviderLogo logo={cardPresentation.logo} label={p.name} size={20} />
                           <span className="text-[14px] font-semibold text-ink-0 truncate flex-1">{t(p.name)}</span>
                           {!p.builtin && (
-                            <button
-                              onClick={() => setEditing(p)}
-                              title={t("编辑")}
-                              className="grid place-items-center w-8 h-8 rounded-md text-ink-4 hover:text-ink-1 hover:bg-white/[0.06] shrink-0"
-                            >
-                              <Pencil size={13} />
-                            </button>
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              <button
+                                onClick={() => setEditing(p)}
+                                title={t("编辑")}
+                                className="grid place-items-center w-8 h-8 rounded-md text-ink-4 hover:text-ink-1 hover:bg-white/[0.06]"
+                              >
+                                <Pencil size={13} />
+                              </button>
+                              <button
+                                onClick={() => void purgeProvider(p)}
+                                title={t("彻底删除（全部 AI + 已保存的 Key）")}
+                                className="grid place-items-center w-8 h-8 rounded-md text-ink-4 hover:text-danger-400 hover:bg-danger-500/10"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
                           )}
                         </div>
                         {/* ② 来源域名 */}
@@ -2759,6 +2807,7 @@ function ProviderLibraryPicker({
 function ToolProviderList({
   target,
   driver,
+  installedState,
   providers,
   busy,
   testResult,
@@ -2779,9 +2828,12 @@ function ToolProviderList({
   onEdit,
   onDelete,
   onMove,
+  onGoInstall,
 }: {
   target: string;
   driver: DriverStatus | null;
+  /** 与左侧工具卡片同源的真实安装态（null = 加载中，不误报未安装）。 */
+  installedState: boolean | null;
   providers: ProviderPreset[];
   busy: string | null;
   testResult: Record<string, TestResult>;
@@ -2804,10 +2856,13 @@ function ToolProviderList({
   onDelete: (p: ProviderPreset) => void;
   /** 调优先级：dir=-1 上移 / 1 下移。第一位 = 首选。 */
   onMove: (id: string, dir: -1 | 1) => void;
+  onGoInstall?: () => void;
 }) {
   const { t } = useI18n();
   const { groups: catalogGroups } = useXiapanModels(); // 内嵌清单 + 线上更新版（见 useXiapanModels）
-  const installed = toolInstalledOf(driver, target);
+  // 横幅与左侧徽章共用真实安装态（null = 加载中，不闪假「未安装」）；可否展开配置仍按 toolInstalledOf 保留预配置能力（如 Claude/Codex）。
+  const showInstallBanner = installedState === false;
+  const canConfigure = installedState === true || toolInstalledOf(driver, target);
   const activeId = toolActiveOf(driver, target);
   const activeModel = toolModelOf(driver, target);
   // 🔴 这里原来是 `const codexWarn = target === "codex"` —— 只看是不是 Codex、**不看哪家供应商**，
@@ -2823,13 +2878,21 @@ function ToolProviderList({
 
   return (
     <div className="rounded-card border border-white/[0.08] bg-bg-1/60 overflow-hidden divide-y divide-white/[0.05] shadow-card">
-      {!installed && (
-        <div className="px-4 py-3 text-[12px] text-warning-700 dark:text-warning-400 bg-warning-500/[0.10] border-b border-warning-500/25">
-          {/* 🔴 这句原来写的是「可先在**「我的 AI」**装好」—— 把人指去另一个页面。
-              「左装右选」之后本页底部就有「装好 X 并启动」，那条指引成了**同一件事的第二个说法，
-              而且是更差的那个**（要跳页、装完还得跳回来）。★ 加新入口时要回头看旧文案有没有
-              还在指旧路 —— 出图才看见的：黄条和它正下方的按钮当场自相矛盾。 */}
-          {TOOL_LABELS[target]} {t("还没安装 —— 先在这里选好驱动，再点下面的「装好并启动」，装完即按这套配置生效。")}
+      {showInstallBanner && (
+        <div className="px-4 py-3 text-[12px] text-warning-700 dark:text-warning-400 bg-warning-500/[0.10] border-b border-warning-500/25 flex items-center justify-between gap-3">
+          <span>
+            {canConfigure
+              ? t("{tool} 还没安装，可以先配好驱动，或到「我的 AI」安装。", { tool: TOOL_LABELS[target] ?? target })
+              : t("{tool} 还没安装，请先到「我的 AI」安装后再回来配驱动。", { tool: TOOL_LABELS[target] ?? target })}
+          </span>
+          {onGoInstall && (
+            <button
+              onClick={onGoInstall}
+              className="shrink-0 whitespace-nowrap px-2.5 h-7 rounded-md bg-warning-500/20 hover:bg-warning-500/30 text-warning-800 dark:text-warning-300 font-medium transition-colors"
+            >
+              {t("去我的 AI 安装")}
+            </button>
+          )}
         </div>
       )}
       {providers.length === 0 && (
@@ -2875,7 +2938,7 @@ function ToolProviderList({
 
         // cc-switch 两步式：点行 = 选中（高亮 + 展开），不直接切；点「启用」才切。
         const onRow = () => {
-          if (rowBusy || !installed) return;
+          if (rowBusy || !canConfigure) return;
           onSelect(isSel ? null : p.id);
         };
 
@@ -2906,7 +2969,7 @@ function ToolProviderList({
               onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onRow()}
               className={cn(
                 "flex items-center gap-3 px-4 py-3.5 cursor-pointer select-none outline-none",
-                (!installed || rowBusy) && "cursor-default opacity-60",
+                (!canConfigure || rowBusy) && "cursor-default opacity-60",
               )}
             >
               {/* 品牌图标优先用「按接口主机名解析出的品牌」（Magpie / OpenRouter 这类第三方也能认对）；
@@ -2917,7 +2980,7 @@ function ToolProviderList({
                 return pres.logo !== "unknown" ? (
                   <ProviderLogo logo={pres.logo} label={p.name} size={19} className="shrink-0" />
                 ) : (
-                  <ToolIcon tool={iconOf(p)} size={19} active={installed} className="shrink-0 opacity-90" />
+                  <ToolIcon tool={iconOf(p)} size={19} active={canConfigure} className="shrink-0 opacity-90" />
                 );
               })()}
               <div className="min-w-0 flex-1">
@@ -2947,8 +3010,13 @@ function ToolProviderList({
                   没测过 = 灰色空心，**不是绿色**（没测过不等于没问题，同回验那条）。 */}
               <LatencyBadge tr={tr} busy={rowBusy} t={t} />
 
-              {/* 右侧操作：hover 出现（测试 / 获取 Key / 编辑 / 删除自定义） */}
-              <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
+              {/* 右侧操作：展开行常显，收起行淡显常驻、hover 提亮（不再全透明隐藏导致找不到删除按钮） */}
+              <div
+                className={cn(
+                  "flex items-center gap-0.5 shrink-0 transition-opacity",
+                  expanded ? "opacity-100" : "opacity-60 group-hover:opacity-100",
+                )}
+              >
                 {p.id !== "official" && (
                   <button
                     onClick={(e) => {
@@ -3096,7 +3164,7 @@ function ToolProviderList({
                         e.stopPropagation();
                         onSwitch(target, p.id, curModel, true);
                       }}
-                      disabled={rowBusy || !installed}
+                      disabled={rowBusy || !canConfigure}
                       title={t("Claude Code 只认 Anthropic 接口；本机起一座翻译桥，把它翻成这个供应商的 OpenAI 接口")}
                       className="w-full h-9 rounded-lg border border-accent/40 bg-accent/[0.10] text-accent text-[12px] font-semibold hover:bg-accent/[0.16] disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
                     >
@@ -3113,7 +3181,7 @@ function ToolProviderList({
                       e.stopPropagation();
                       onSwitch(target, p.id, p.id === "official" ? null : curModel);
                     }}
-                    disabled={rowBusy || !installed}
+                    disabled={rowBusy || !canConfigure}
                     className="w-full h-9 rounded-lg bg-accent text-white text-[12px] font-semibold hover:bg-accent-600 disabled:opacity-50 inline-flex items-center justify-center gap-1.5 shadow-sm"
                   >
                     {rowBusy ? <Loader2 size={14} className="animate-spin" /> : <Power size={14} />}

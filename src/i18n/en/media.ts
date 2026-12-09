@@ -227,6 +227,8 @@ export const media: Record<string, string> = {
     "Set this as the reference image — describe the changes (e.g. starry-sky background, red clothes)",
   "提示词已复制": "Prompt copied",
   "复制失败，请手动选中复制": "Copy failed — please select and copy manually",
+  "↓ 不知道画什么？点下方「场景预设」一键套用专业提示词":
+    "↓ Not sure what to draw? Tap a scene preset below for a one-click pro prompt",
   "↓ 不知道画什么？点下方「场景模板」一键套用专业提示词":
     "↓ Not sure what to draw? Tap a scene template below for a one-click pro prompt",
   "知道了": "Got it",

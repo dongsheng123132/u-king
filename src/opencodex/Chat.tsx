@@ -12,7 +12,7 @@
  * 右侧面板只剩终端（TermPanel），display 切换保活（切面板不杀 PTY）。
  * 自包含，删掉只动 App.tsx + Sidebar.tsx。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -25,7 +25,7 @@ import { useXiapanModels } from "../lib/useXiapanModels";
 import { copyToClipboard } from "../lib/clipboard";
 import { useDropZone, pathsToText } from "../lib/fileDrop";
 import { describeImages, fileLabel, ImageDescribeError, isImageFile, visionErrorText } from "../lib/vision";
-import { PendingImageChips, usePendingImages } from "./PendingImages";
+import { PendingImageChips, usePasteImages, usePendingImages } from "./PendingImages";
 import { MiniMd } from "../lib/miniMd";
 import { TermPanel, type TermPanelApi } from "./panels/TermPanel";
 import { ChatPanel, ProducedFile, deliverableExt, humanizeError, isQuotaErrorText, producedFiles } from "./panels/ChatPanel";
@@ -639,42 +639,12 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   }, [addImages]);
   const { ref: dropRef, over: dragOver } = useDropZone<HTMLDivElement>(insertPaths);
 
-  // 粘贴图片（Ctrl+V 截图）= 落盘转路径、走跟拖图片一样的 insertPaths（同一套 pendingImages/识图流程），
-  // 跟内嵌终端的「粘贴图片进终端」同一个落盘命令（`save_pasted_image`），只是终端贴纯文本路径，
-  // 这里走 insertPaths 好让图片进 pendingImages 参与识图。
-  // 🔴 必须先看有没有文本、且文本优先：Excel/Word/网页复制会**同时**把纯文本和一张渲染位图
-  // 塞进剪贴板（表格截了张图当兜底），如果只看"有没有图片项"就拦截，会把「复制 Excel 单元格 →
-  // 粘贴」错判成贴图片，文本整段丢了——这是真实存在的粘贴场景，不是边缘案例。所以只在
-  // 剪贴板**没有文本、只有图片**时才当成"贴图片"（截图 / 图片查看器里复制图片这类场景）；
-  // 只要有文本就整个不拦，交给 textarea 默认的文本粘贴。
-  const handleComposerPaste = useCallback(
-    (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
-      const text = e.clipboardData?.getData("text/plain") ?? "";
-      if (text.trim()) return; // 有文本：不拦，文本粘贴赢（即使剪贴板里还带了张位图）
-      const items = Array.from(e.clipboardData?.items ?? []);
-      const imageItems = items.filter((it) => it.kind === "file" && it.type.startsWith("image/"));
-      if (!imageItems.length) return; // 没图片：不拦，让文本粘贴照常走
-      e.preventDefault();
-      void (async () => {
-        const paths: string[] = [];
-        for (const it of imageItems) {
-          const file = it.getAsFile();
-          if (!file) continue;
-          try {
-            const buf = new Uint8Array(await file.arrayBuffer());
-            const mime = (file.type.split("/")[1] || "png").toLowerCase();
-            const ext = mime === "jpeg" ? "jpg" : ["png", "jpg", "gif", "webp", "bmp"].includes(mime) ? mime : "png";
-            const path = await invoke<string>("save_pasted_image", { bytes: Array.from(buf), ext });
-            paths.push(path);
-          } catch (err) {
-            onToast?.(t("粘贴图片失败: {e}", { e: String(err) }));
-          }
-        }
-        if (paths.length) insertPaths(paths);
-      })();
-    },
-    [insertPaths, onToast, t],
-  );
+  // 粘贴图片（Ctrl+V 截图）= 落盘转路径、走跟拖图片一样的 insertPaths（同一套 pendingImages/识图流程）。
+  // 具体判据（有文本时不拦）在两个对话面共用的 usePasteImages 里，别再各写一份。
+  const handleComposerPaste = usePasteImages({
+    insertPaths,
+    onError: (e) => onToast?.(t("粘贴图片失败: {e}", { e })),
+  });
 
   /**
    * 产出文件一律交给系统默认程序打开。
@@ -1248,64 +1218,108 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     if (stopHintTimer.current !== null) window.clearTimeout(stopHintTimer.current);
   }, []);
 
+  /** 按对话列自身实测宽度自适应顶栏紧凑度：宽会话栏 + 分栏终端把对话列压到 ~150px 时也不挤出边界。 */
+  const headerRef = useRef<HTMLElement | null>(null);
+  const [headerW, setHeaderW] = useState(0);
+  useEffect(() => {
+    const el = headerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const sync = () => {
+      const w = Math.round(el.getBoundingClientRect().width);
+      if (w > 0) setHeaderW((prev) => (prev === w ? prev : w));
+    };
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    sync();
+    return () => ro.disconnect();
+  }, []);
+  const tightHeader = headerW > 0 && headerW < 420;
+  const compactHeader = headerW > 0 && headerW < 340;
+  const ultraTightHeader = headerW > 0 && headerW < 220;
+
   /** TUI 档（claude-cli / hermes）进终端要敲的命令。非 TUI 档取不到，下面的分支也走不到它。 */
   const tuiCmd = ENGINE_TUI_CMD[engine] ?? engine;
 
   return (
     <section ref={rowRef} className="flex gap-0 h-full min-h-0">
-      {/* 左：对话列（面板收起时居中窄栏，展开时按比例分宽；chatCollapsed 时整列藏起让终端全屏） */}
+      {/* 左：对话列（面板收起时居中窄栏，展开时按比例分宽；分栏展开时 shrink-0 + 保底 132px 防止 900px 极限窗口下顶栏按钮越界） */}
       <div
-        className="flex flex-col min-w-0 h-full"
+        className={cn("flex flex-col min-w-0 h-full", rightOpen && !chatCollapsed && "shrink-0")}
         style={{
-          width: rightOpen ? (chatCollapsed ? 0 : `${ratio * 100}%`) : "100%",
+          width: rightOpen ? (chatCollapsed ? 0 : `max(132px, ${ratio * 100}%)`) : "100%",
           display: rightOpen && chatCollapsed ? "none" : "flex",
         }}
       >
         <div className="flex flex-col h-full min-h-0 w-full">
           {/* 顶栏与左侧导航/会话栏等高（h-12），贯穿统一发丝线 */}
-          <header className="h-12 shrink-0 flex items-center gap-2 px-4 border-b border-white/[0.06] bg-bg-2">
-            <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-accent/[0.10] text-accent shrink-0">
-              {engine === "uking" ? <Sparkles size={13} /> : <Bot size={14} />}
-            </span>
-            <div className="min-w-0 flex items-center gap-2">
-              <span className="text-[13px] font-semibold text-ink-0 truncate max-w-[180px]" title={taskName || "U-Chat"}>
-                {taskName || "U-Chat"}
+          <header
+            ref={headerRef}
+            className={cn(
+              "h-12 shrink-0 flex items-center border-b border-white/[0.06] bg-bg-2",
+              ultraTightHeader ? "gap-1 px-1.5" : "gap-2 px-4",
+            )}
+          >
+            {!ultraTightHeader && (
+              <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-accent/[0.10] text-accent shrink-0">
+                {engine === "uking" ? <Sparkles size={13} /> : <Bot size={14} />}
               </span>
-              {workspace && (
-                <button
-                  onClick={pickWorkspace}
-                  title={wsLocked ? t("工作文件夹：{dir}（会话已开始，已锁定）", { dir: workspace }) : t("点击切换工作文件夹：{dir}", { dir: workspace })}
-                  className="hidden md:inline-flex items-center gap-1 h-6 px-2 rounded-md bg-bg-1 border border-white/[0.08] text-[11px] text-ink-3 hover:text-ink-0 hover:border-accent/40 max-w-[180px] transition-colors"
-                >
-                  <FolderOpen size={11} className="shrink-0 text-ink-4" />
-                  <span className="truncate">{workspace.split(/[\\/]/).filter(Boolean).pop() || workspace}</span>
-                </button>
-              )}
-              {/* 只报到「现在用的是哪个大脑」。**不给按钮**：没装 Claude Code 时后台会自动装，
-                  装好自动切过去（见上方 autoFallbackLight 的 effect）。让用户在两个引擎之间
-                  做选择题，等于把我们的技术债推给他 —— 他只想聊。 */}
-              {engine === "uking" && (
-                <span className="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-accent/[0.08] border border-accent/20 text-[11px] font-medium text-accent">
-                  {t("内置轻助手")}
-                </span>
-              )}
-            </div>
-            <div className="ml-auto flex items-center gap-1.5">
-              <div className="inline-flex items-center rounded-lg border border-white/[0.08] bg-bg-3/70 p-0.5">
+            )}
+            {(() => {
+              const wsName = workspace ? workspace.split(/[\\/]/).filter(Boolean).pop() || workspace : "";
+              const displayTitle = taskName || "U-Chat";
+              const showWsPill = !!workspace && wsName !== displayTitle && !tightHeader;
+              return (
+                <div className="flex-1 min-w-0 flex items-center gap-2">
+                  <span className="text-[13px] font-semibold text-ink-0 truncate min-w-0" title={workspace || displayTitle}>
+                    {displayTitle}
+                  </span>
+                  {showWsPill && (
+                    <button
+                      onClick={pickWorkspace}
+                      title={wsLocked ? t("工作文件夹：{dir}（会话已开始，已锁定）", { dir: workspace }) : t("点击切换工作文件夹：{dir}", { dir: workspace })}
+                      className="hidden md:inline-flex items-center gap-1 h-6 px-2 rounded-md bg-bg-1 border border-white/[0.08] text-[11px] text-ink-3 hover:text-ink-0 hover:border-accent/40 max-w-[160px] shrink min-w-0 transition-colors"
+                    >
+                      <FolderOpen size={11} className="shrink-0 text-ink-4" />
+                      <span className="truncate">{wsName}</span>
+                    </button>
+                  )}
+                  {/* 只报到「现在用的是哪个大脑」。**不给按钮**：没装 Claude Code 时后台会自动装，
+                      装好自动切过去（见上方 autoFallbackLight 的 effect）。让用户在两个引擎之间
+                      做选择题，等于把我们的技术债推给他 —— 他只想聊。 */}
+                  {engine === "uking" && !tightHeader && (
+                    <span className="shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-accent/[0.08] border border-accent/20 text-[11px] font-medium text-accent">
+                      {t("内置轻助手")}
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
+            <div className={cn("ml-auto flex items-center shrink-0", ultraTightHeader ? "gap-1" : "gap-1.5")}>
+              <div className="inline-flex items-center shrink-0 rounded-lg border border-white/[0.08] bg-bg-3/70 p-0.5">
                 <button
                   onClick={showChatMode}
                   title={t("U-Chat（对话）")}
-                  className={cn("inline-flex items-center gap-1 h-6 px-2.5 rounded-md text-[11.5px] transition-all",
-                    cliMode ? "text-ink-3 hover:text-ink-0" : "bg-bg-2 text-ink-0 font-medium shadow-sm")}>
-                  <MessageSquare size={12} /> {t("对话")}
+                  className={cn(
+                    "inline-flex items-center gap-1 h-6 rounded-md text-[11.5px] whitespace-nowrap shrink-0 transition-all",
+                    compactHeader ? "px-1.5" : "px-2.5",
+                    cliMode ? "text-ink-3 hover:text-ink-0" : "bg-bg-2 text-ink-0 font-medium shadow-sm",
+                  )}
+                >
+                  <MessageSquare size={12} className="shrink-0" />
+                  {!compactHeader && t("对话")}
                 </button>
                 <button
                   onClick={showCliMode}
                   disabled={!workspace}
                   title={t("U-CLI（终端）")}
-                  className={cn("inline-flex items-center gap-1 h-6 px-2.5 rounded-md text-[11.5px] transition-all disabled:opacity-40",
-                    cliMode ? "bg-bg-2 text-ink-0 font-medium shadow-sm" : "text-ink-3 hover:text-ink-0")}>
-                  <Terminal size={12} /> {t("终端")}
+                  className={cn(
+                    "inline-flex items-center gap-1 h-6 rounded-md text-[11.5px] whitespace-nowrap shrink-0 transition-all disabled:opacity-40",
+                    compactHeader ? "px-1.5" : "px-2.5",
+                    cliMode ? "bg-bg-2 text-ink-0 font-medium shadow-sm" : "text-ink-3 hover:text-ink-0",
+                  )}
+                >
+                  <Terminal size={12} className="shrink-0" />
+                  {!compactHeader && t("终端")}
                 </button>
               </div>
               {RIGHT_META.filter((m) => m.kind !== "terminal" && !(cliMode && m.kind === "files")).map(({ kind, label, title, icon: Icon, lab }) => (
@@ -1322,7 +1336,8 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                     onClick={() => setHeaderMenuOpen((v) => !v)}
                     title={t("更多选项（字号 / 切换引擎）")}
                     className={cn(
-                      "inline-flex items-center justify-center h-7 w-7 rounded-lg border transition-colors",
+                      "inline-flex items-center justify-center rounded-lg border transition-colors",
+                      ultraTightHeader ? "h-6 w-6" : "h-7 w-7",
                       headerMenuOpen
                         ? "bg-bg-3 border-accent/40 text-ink-0"
                         : "border-transparent text-ink-3 hover:bg-bg-3/70 hover:text-ink-0",
@@ -1386,8 +1401,14 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                 </div>
               )}
               {rightOpen && (
-                <button onClick={() => setChatCollapsed(true)} title={t("收起对话列，终端/预览全屏")}
-                  className="inline-flex items-center justify-center h-7 w-7 rounded-lg bg-bg-1 border border-white/[0.08] text-ink-2 hover:border-accent/40 hover:text-ink-0">
+                <button
+                  onClick={() => setChatCollapsed(true)}
+                  title={t("收起对话列，终端/预览全屏")}
+                  className={cn(
+                    "inline-flex items-center justify-center rounded-lg bg-bg-1 border border-white/[0.08] text-ink-2 hover:border-accent/40 hover:text-ink-0",
+                    ultraTightHeader ? "h-6 w-6" : "h-7 w-7",
+                  )}
+                >
                   <PanelLeftClose size={13} />
                 </button>
               )}
@@ -1740,9 +1761,9 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       {/* 拖条（仅面板展开且对话列未收起时） */}
       {rightOpen && !chatCollapsed && <div onMouseDown={startDrag} className="w-1.5 shrink-0 cursor-col-resize bg-white/[0.06] hover:bg-accent/40 rounded-full mx-0.5" />}
 
-      {/* 右：面板区（挂载过就一直在，靠 display 切换保 PTY / 浏览历史） */}
+      {/* 右：面板区（挂载过就一直在，靠 display 切换保 PTY / 浏览历史；flex-1 吃掉剩余宽度，不反向挤压左列 124px 下限） */}
       {opened.size > 0 && (
-        <div ref={panelRef} className="flex flex-col min-h-0 h-full bg-bg-1/40 rounded-xl border border-white/[0.06] overflow-hidden" style={{ width: rightOpen ? (chatCollapsed ? "100%" : `${(1 - ratio) * 100}%`) : 0, display: rightOpen ? "flex" : "none" }}>
+        <div ref={panelRef} className="flex flex-col flex-1 min-w-0 min-h-0 h-full bg-bg-1/40 rounded-xl border border-white/[0.06] overflow-hidden" style={{ display: rightOpen ? "flex" : "none" }}>
           <div className="flex items-center gap-1 h-9 px-2 border-b border-white/[0.06] bg-bg-1 shrink-0">
             {/* 对话列收起时：面板头最左给一个「展开对话」按钮，随时回到聊天 */}
             {chatCollapsed && (

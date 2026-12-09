@@ -96,6 +96,7 @@ export const workbench: Record<string, string> = {
   "删除整个项目（移除其下所有会话，不动磁盘文件夹）":
     "Delete the whole project (removes all its sessions, leaves the disk folder untouched)",
   "在此项目新开一个 AI 会话": "Open a new AI session in this project",
+  "在此项目新建对话": "New chat in this project",
   "再点一次确认关闭（不会删除磁盘文件夹）": "Click again to confirm closing (won't delete the disk folder)",
   "关闭会话": "Close session",
   "插件（即将上线）": "Plugins (coming soon)",

@@ -293,6 +293,18 @@ export const settings: Record<string, string> = {
   // 「我的 AI」页顶部那张「AI 设置」入口卡（2026-08-25）
 
   // ToolProviderList
+  "{tool} 还没安装，可以先配好驱动，或到「我的 AI」安装。":
+    "{tool} is not installed yet — you can pre-configure its driver now, or install it in “My AI”.",
+  "{tool} 还没安装，请先到「我的 AI」安装后再回来配驱动。":
+    "{tool} is not installed yet — install it in “My AI” first, then come back to configure its driver.",
+  "去我的 AI 安装": "Install in My AI",
+  "会从**全部 AI 工具**的列表里拿掉，连同它的地址和已保存的 API Key 一起删除，之后只能重新填一次。":
+    "It will be removed from **all AI tools**, deleting its endpoint and saved API Key. You will need to enter it again if needed later.",
+  "⚠️ AI 作图正在用它。删除后下次作图会自动回落到内置虾盘云，原作图模型设置也会失效。":
+    "⚠️ AI Drawing is currently using it. After deletion, the next drawing will fall back to built-in Xiapan Cloud and the custom drawing model will be cleared.",
+  "注意：若 AI 作图正在用它，删除后下次作图会自动回落到内置虾盘云。":
+    "Note: If AI Drawing is using it, the next drawing will automatically fall back to built-in Xiapan Cloud after deletion.",
+  "其他已配好的 AI 工具不受影响。": "Other already-configured AI tools will not be changed.",
   "还没安装 —— 先在这里选好驱动，再点下面的「装好并启动」，装完即按这套配置生效。":
     "Not installed yet — pick a driver here, then hit “Install and launch” below; it takes effect with this setup right after the install.",
   还原官方直连: "Restore official direct",

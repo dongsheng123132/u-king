@@ -573,7 +573,7 @@ export function Draw({
                 {t("例如：一只穿宇航服的橘猫站在月球上，赛博朋克风，霓虹光")}
               </p>
               <p className="text-[12px] text-ink-5 mt-2">{t("想改一张已有的图？把它拖进来当参考图")}</p>
-              <p className="text-[12px] text-accent/90 mt-3">{t("↓ 不知道画什么？点下方「场景模板」一键套用专业提示词")}</p>
+              <p className="text-[12px] text-accent/90 mt-3">{t("↓ 不知道画什么？点下方「场景预设」一键套用专业提示词")}</p>
             </div>
           </div>
         )}
@@ -930,7 +930,7 @@ export function Draw({
                 ? t("描述要怎么改这张图（回车发送）")
                 : t("描述要画的画面，回车即画（Shift+Enter 换行；可拖/粘贴参考图）")
             }
-            rows={1}
+            rows={2}
             // 拖过就记下来，从此这个框归你管（见上面 manualH 那段注释）
             onMouseUp={(e) => {
               const h = e.currentTarget.offsetHeight;

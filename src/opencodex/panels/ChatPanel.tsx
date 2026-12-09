@@ -13,7 +13,7 @@ import { DiffView } from "./DiffView";
 import { copyToClipboard } from "../../lib/clipboard";
 import { useDropZone, pathsToText } from "../../lib/fileDrop";
 import { describeImages, fileLabel, ImageDescribeError, isImageFile, visionErrorText } from "../../lib/vision";
-import { PendingImageChips, usePendingImages } from "../PendingImages";
+import { PendingImageChips, usePasteImages, usePendingImages } from "../PendingImages";
 import { MiniMd } from "../../lib/miniMd";
 import { QuickPrompts, type Best } from "../QuickPrompts";
 import { useComposerMenu } from "../ComposerMenu";
@@ -562,6 +562,12 @@ export function ChatPanel({
     setTimeout(() => inputRef.current?.focus(), 0);
   }, [addImages]);
   const { ref: dropRef, over: dragOver } = useDropZone<HTMLDivElement>(insertPaths);
+  // 粘贴图片：跟拖入同一条 attach 路（落盘副本 → pendingImages → 识图）。
+  // 以前这里没挂，工作台里用 Claude Code / Codex 的会话粘图毫无反应；判据在两个对话面共用的 hook 里。
+  const handleComposerPaste = usePasteImages({
+    insertPaths,
+    onError: (e) => setItems((prev) => [...prev, { kind: "text", role: "assistant", text: t("粘贴图片失败: {e}", { e }) }]),
+  });
   const [busy, setBusy] = useState(false);
   const [describing, setDescribing] = useState(false);
   const describingCountRef = useRef(0);
@@ -1150,6 +1156,7 @@ export function ChatPanel({
             textareaRef={inputRef}
             menu={composer.menu}
             onKeyDown={composer.onKeyDown}
+            onPaste={handleComposerPaste}
             onBlur={composer.onBlur}
             /* 🔴 **一句话**（2026-08-18 按 DSH 收）。原来一个占位符同时教了四件事
                （@ 引用文件 / 调指令 / Enter 发送 / Shift+Enter 换行），而占位符是**打第一个字
