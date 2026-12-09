@@ -5,6 +5,18 @@
 > 版本号四处同步：`src/version.ts` / `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml`，
 > 外加官网下发的更新说明（自升级判据）。
 
+## 1.5.3（2026-12-09）
+
+这版修「U-Chat 回车误发」，并把影核动作接口拉到 0.5.0 契约：
+
+- **U-Chat 回车只换行**（`7109676`）：`Composer.tsx` 增加 `enterToSend`，Claude Code/Codex 面板与内置轻助手都传 `false`；发送改走按钮或 ⌘/Ctrl+Enter；`isComposing` / `keyCode 229` 时直接放行，中文输入法选词按回车不再把半截话发出去。提示文案与发送按钮 title 同步，i18n 中英文补齐。
+- **`action run` 统一信封**：成功/失败都返回 `{ok, execution_id, data, error, meta}`；失败也带 execution_id，可直接作为上游幂等键。`lib.rs::run_action_cli` 统一分派。
+- **退出码分档**：运行/一致性失败 `1`，调用方式错误（`unknown_action` / `invalid_input` / `confirmation_required`）`2`；`actions::exit_code` 有单测。
+- **Manifest 补 `mcp` surface**：每个动作生成 `mcp:tool/<下划线名>` 绑定；验证器要求 required surface 的每个动作都有绑定。仓库清单不再按前缀投影，文件与 `action manifest` 同为 89 条（此前 63 条）。
+- **`--version --json` 补字段**：`application.id` / `spec_version`；未使用影核生成器时 `toolchain_version: null`。帮助与 `llms.txt` 同步信封/退出码约定。
+
+验证：`cargo test --lib` 662 passed / 0 failed / 2 ignored；`action-parity:verify` 89 Actions、23 GUI binding、89 CLI/MCP binding、conformance 72 pass / 0 fail / 17 skip / 5 not-ready；`tsc --noEmit`、泄漏闸门通过；macOS 真机辅助功能实测回车不发送、⌘Enter 发送。
+
 ## 1.5.2（2026-12-09）
 
 这版修掉客户实拍的**「聊天框里贴不进图」**与**「左侧会话栏自己动来动去」**：
