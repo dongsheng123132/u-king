@@ -175,16 +175,26 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
   // 启动：拉取持久化任务（旧 tasks.json 补 project/kind 默认，向后兼容）
   useEffect(() => {
     invoke<Task[]>("list_tasks")
-      .then((tasks) =>
-        dispatch({
-          type: "load",
-          tasks: tasks.map((t) => ({
-            ...t,
-            kind: t.kind ?? "task",
-            project: t.project ?? normDir(t.dir),
-          })),
-        }),
-      )
+      .then((tasks) => {
+        const loaded = tasks.map((t) => ({
+          ...t,
+          kind: t.kind ?? "task",
+          project: t.project ?? normDir(t.dir),
+        }));
+        // 一次性迁移：历史上建的终端会话全叫「新对话」，一列里六个同名，分不出谁是谁。
+        // 只改纯标签、不碰内容；改完落盘，下次启动不会再跑。用户手动改过的名字不动。
+        for (const t of loaded) {
+          // 只动工具型会话的默认名：聊天会话可能被用户手动改成「新对话」，不能误覆盖。
+          const defaultToolName = t.kind === "tool" && (t.name === "新对话" || t.name === "New chat");
+          if (defaultToolName && t.dir) {
+            t.name = `${t.tool || "claude"} · ${dirBasename(t.dir)}`;
+            // 用 rename_task 而不是 upsert_task：后者会刷新 last_opened_at，
+            // 一次性迁移会把多年前的老会话全顶到「最近」列表最前面。
+            void invoke("rename_task", { id: t.id, name: t.name }).catch(() => {});
+          }
+        }
+        dispatch({ type: "load", tasks: loaded });
+      })
       .catch(() => dispatch({ type: "load", tasks: [] }));
   }, []);
 
@@ -346,9 +356,10 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       dispatch({ type: "upsert", task });
       if (!isDurableSession(task)) return; // 临时工具会话（无文件夹）只改内存名
       // 对话会话（含「新建对话」）的改名要落盘，否则重启后客户改的名字又回到「新对话」。
-      // 经 diskTask：工具型会话内存里是 running，不能顺着 `{ ...cur }` 漏进 tasks.json。
+      // 走 rename_task 而不是 upsert_task：改名只是换标签，不该刷新 last_opened_at、
+      // 把会话顶到「最近」最前面（那会让改名像「刚打开过」一样插队）。
       // 失败不回滚内存：名字是纯展示，下次重启顶多回到旧名，不值得为它闪一次 UI。
-      await invoke("upsert_task", { task: diskTask(task) }).catch(() => {});
+      await invoke("rename_task", { id, name: next }).catch(() => {});
     },
     [state.tasks],
   );

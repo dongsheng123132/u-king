@@ -482,7 +482,10 @@ pub fn embedded_tool_ids() -> Vec<String> {
 /// 1.4.13 及更老的客户端会从同一个地址拉这份文件；那边「我的 AI」里还挂着这些工具卡，
 /// 一旦它们的 steps 被删，客户点安装就变成「skill 清单里没有工具 xxx」——点了没反应的死入口。
 /// 所以：**清单保留步骤（老客户端照常用），新客户端在代码里一律过滤**，谁都别想再装回来。
-pub const RETIRED_TOOL_IDS: &[&str] = &["magpie", "opencode", "muse-code", "antigravity-cli"];
+/// 2026-12-11：`antigravity-cli` 从这份名单移出，重新上架。
+/// 和 claude / codex 一样按「自带账号」处理：客户有订阅就用订阅，没有就自己解决；
+/// U-King 只装、检测、启动，不接管它的登录态。它此前下架的理由（前后端零引用）已不成立。
+pub const RETIRED_TOOL_IDS: &[&str] = &["magpie", "opencode", "muse-code"];
 
 fn is_retired_tool(id: &str) -> bool {
     RETIRED_TOOL_IDS.iter().any(|r| r.eq_ignore_ascii_case(id.trim()))

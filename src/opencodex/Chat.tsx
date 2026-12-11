@@ -882,7 +882,14 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     const turnId = `${sessionId}-${Date.now()}-${gen}`;
     activeTurnIdRef.current = turnId;
     const baseItems = latestItemsRef.current;
-    if (baseItems.length === 0) onTitle?.(text.length > 18 ? text.slice(0, 18) + "…" : text); // 首条消息当会话标题
+    // 首条消息当会话标题：去掉代码块/换行/标记后再截断，别让标题变成一坨 `\n\n` 或 ```。
+    if (baseItems.length === 0) {
+      const clean = text.replace(/```[\s\S]*?```/g, " ").replace(/\s+/g, " ").trim() || text.trim();
+      // 按码点截断：slice 会把 emoji / 生僻字劈成两半，标题出现「�」。
+      const chars = Array.from(clean);
+      const title = chars.slice(0, 28).join("");
+      onTitle?.(chars.length > 28 ? title + "…" : title);
+    }
     const history: Item[] = [...baseItems, { type: "text", role: "user", content: text }];
     latestItemsRef.current = history;
     setItems(history);

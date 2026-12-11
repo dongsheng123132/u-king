@@ -20,6 +20,7 @@ import type { Task, WorkView } from "./types";
 import { dirBasename, normDir } from "./types";
 import { useWorkbench } from "./store";
 import { useI18n } from "../i18n";
+import { AnchoredMenu } from "../components/AnchoredMenu";
 import { askConfirm } from "../lib/confirm";
 import { useWorkbenchOffer } from "./useWorkbenchOffer";
 import { clearSessionMemory, clearSessionUiState, flushSessionBeforeArchive, isSessionBusy, releaseSessionArchiveLock } from "./sessionSaveBus";
@@ -156,7 +157,8 @@ export function SessionList({ view = "chat", onView, onToast }: {
   const [moreOpen, setMoreOpen] = useState(false);
   // 实时搜索过滤（会话多了以后必须一秒搜到，不翻几十屏）
   const [query, setQuery] = useState("");
-  // 项目分组展开/折叠覆盖（key -> true 展开 / false 折叠）；未手动点过的，默认只展开前 5 个最近活跃项目与曾经点开/活跃过的项目。
+  // 项目分组展开/折叠覆盖（key -> true 展开 / false 折叠）；未手动点过的，默认只展开**第一个**
+  // （最近活跃）项目，当前正在看/正在跑的项目也会自动展开。项目多了不再一屏铺开。
   const [groupOpenOverride, setGroupOpenOverride] = useState<Record<string, boolean>>({});
   // 锁存因 active/live 自动展开过的旧项目：切去别的项目时不自动合回去，防止整列突然上下跳动。
   const [autoExpanded, setAutoExpanded] = useState<Record<string, boolean>>({});
@@ -326,19 +328,41 @@ export function SessionList({ view = "chat", onView, onToast }: {
   // 在指定项目下直接新开一个 Claude Code 对话（U-Chat 不再弹出 OpenClaw/Codex/Hermes 等多余 CLI 选择）
   const newChatInProject = (dir: string) => {
     onView?.("chat");
-    addSession(dir, "claude", tr("新对话"), "claude");
+    // 🔴 不再叫「新对话」：终端型会话不经过 Chat.onTitle，永远改不了名，
+    // 一个项目里能堆出六个同名「新对话」（客户截图实锤）。用「工具 · 目录」起名，
+    // 读得懂、能区分；聊天型会话发第一句话后仍会被内容标题覆盖（见 Chat.onTitle）。
+    addSession(dir, "claude", `claude · ${dirBasename(dir)}`, "claude");
   };
 
-  // 新建对话：在当前激活项目下开一个 claude 会话；没有激活项目则先选文件夹建项目
-  const newChat = async () => {
+  // 新建对话 = DSH 式选择：这个项目里有历史就先问「继续上次 / 新建」，没有就直接建。
+  // 不做成两个永远露出的按钮（小白会做选择题），而是只在真有历史时弹一次。
+  const [newChatPick, setNewChatPick] = useState<{ dir: string } | null>(null);
+  const chooserAnchorRef = useRef<HTMLElement | null>(null);
+  const newChatRecent = useMemo(() => {
+    if (!newChatPick) return [];
+    const key = normDir(newChatPick.dir);
+    return state.tasks
+      .filter((t) => normDir(t.dir || "") === key)
+      .sort((a, b) => (b.last_opened_at ?? 0) - (a.last_opened_at ?? 0))
+      .slice(0, 4);
+  }, [newChatPick, state.tasks]);
+
+  const openNewChat = async (ev: React.MouseEvent<HTMLElement>) => {
     onView?.("chat");
     const active = state.tasks.find((t) => t.id === state.activeId);
     const dir = active?.dir;
-    if (dir) {
-      newChatInProject(dir);
-    } else {
+    if (!dir) {
       await pickFolder();
+      return;
     }
+    const key = normDir(dir);
+    const hasHistory = state.tasks.some((t) => normDir(t.dir || "") === key);
+    if (!hasHistory) {
+      newChatInProject(dir);
+      return;
+    }
+    chooserAnchorRef.current = ev.currentTarget;
+    setNewChatPick({ dir });
   };
 
   /** 点会话 = 回到对话视图（否则点了半天没反应，因为护照面板盖在上面）。 */
@@ -403,7 +427,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
   useEffect(() => {
     const toOpen: string[] = [];
     groups.forEach(([projKey, tasks], idx) => {
-      if (idx < 5) return;
+      if (idx < 1) return;
       if (groupOpenOverride[projKey] !== undefined || autoExpanded[projKey]) return;
       if (tasks.some((t) => t.id === state.activeId || isLive(t))) {
         toOpen.push(projKey);
@@ -507,6 +531,11 @@ export function SessionList({ view = "chat", onView, onToast }: {
   );
   // 2026-12-02：同主侧栏（Sidebar.tsx），会话栏只认用户手动点击的 collapsed，不再随终端宽度/切会话自动收放（解决左栏来回动来动去）。
   const railed = collapsed;
+  // 收起态和展开态是两套布局，菜单锚在各自的「新建对话」按钮上：
+  // 切换布局必须关掉菜单，否则 anchorRef 指向已卸载的按钮，下次展开时菜单会飘到左上角。
+  useEffect(() => {
+    setNewChatPick(null);
+  }, [railed]);
   const widthRef = useRef(width);
   widthRef.current = width;
   const toggleCollapsed = () => {
@@ -551,6 +580,57 @@ export function SessionList({ view = "chat", onView, onToast }: {
     document.body.style.userSelect = "none";
   };
 
+  // 「继续上次 / 新建」——DSH 式新会话入口。只在当前项目有历史时出现，
+  // 不把两个按钮常驻在界面上（那是逼小白做选择题）。
+  // 提前定义成变量：收起态（44px rail）和展开态各有一个「新建对话」按钮，
+  // 菜单必须两处都能渲染，否则收起态点了按钮没反应。
+  const newChatPicker = newChatPick ? (
+    <AnchoredMenu
+      anchorRef={chooserAnchorRef}
+      onClose={() => setNewChatPick(null)}
+      minWidth={248}
+      header={<span className="text-[10.5px] text-ink-4">{tr("在这个项目里")}</span>}
+      t={tr}
+    >
+      <div className="p-1 space-y-0.5">
+        {/* 主操作放第一项：点「新建对话」的人默认就是想新建，别让他先读一列历史。 */}
+        <button
+          onClick={() => {
+            const dir = newChatPick.dir;
+            setNewChatPick(null);
+            newChatInProject(dir);
+          }}
+          className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-[12px] text-accent-400 hover:bg-accent/[0.12] text-left"
+        >
+          <MessageSquarePlus size={12} />
+          {tr("新建对话")}
+        </button>
+        {newChatRecent.length > 0 && (
+          <>
+            <div className="h-px bg-white/[0.06] my-1" />
+            <div className="px-2 pt-0.5 pb-0.5 text-[10.5px] text-ink-4">{tr("继续上次")}</div>
+            {newChatRecent.map((t) => (
+              <button
+                key={t.id}
+                onClick={() => {
+                  setNewChatPick(null);
+                  openSession(t.id);
+                }}
+                className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-[12px] text-ink-1 hover:bg-white/[0.06] text-left"
+              >
+                <span className={"w-1.5 h-1.5 rounded-full shrink-0 " + (activeStatusDot(t) || "bg-white/30")} />
+                <span className="flex-1 truncate">{t.name || dirBasename(t.dir)}</span>
+                <span className="text-[10px] text-ink-4 shrink-0">
+                  {relativeTimeLabel(t.last_opened_at, Date.now(), tr)}
+                </span>
+              </button>
+            ))}
+          </>
+        )}
+      </div>
+    </AnchoredMenu>
+  ) : null;
+
   // 折叠态：窄条 rail —— 只留展开 + 新建对话 + 新建项目三个图标，把空间全让给终端
   if (railed) {
     return (
@@ -579,7 +659,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
           )}
         </button>
         <button
-          onClick={newChat}
+          onClick={openNewChat}
           title={tr("新建对话")}
           className="w-8 h-8 grid place-items-center rounded text-accent-400 hover:bg-accent/[0.16]"
         >
@@ -607,6 +687,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
           </button>
         ))}
         {/* 收起态照样能点「新建项目」，弹窗就得跟着渲染 —— 少挂一处 = 那条路上按钮点了没反应 */}
+        {newChatPicker}
         {workbenchOffer}
       </aside>
     );
@@ -637,7 +718,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
       {/* 新建对话 + 新建项目：克制质感，不与右侧主区抢焦 */}
       <div className="px-2.5 pt-2.5 pb-2 shrink-0 flex items-center gap-1.5">
         <button
-          onClick={newChat}
+          onClick={openNewChat}
           className="flex-1 inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-lg border border-white/[0.10] bg-bg-2 text-ink-0 shadow-sm hover:border-accent/45 hover:text-accent active:scale-[0.99] transition-all text-[12px] font-medium"
         >
           <MessageSquarePlus size={13} className="text-accent" />
@@ -651,6 +732,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
           <FolderPlus size={14} />
         </button>
       </div>
+      {newChatPicker}
       {state.tasks.length > 0 && (
         <div className="px-2.5 pb-2 shrink-0">
           <div className="relative flex items-center">
@@ -745,7 +827,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
               !!projKey &&
               tasks.length === 1 &&
               sessionLabel(tasks[0], projName) === projName;
-            const defaultOpen = groupIndex < 5 || !!autoExpanded[projKey] || hasActive || liveInGroup > 0;
+            const defaultOpen = groupIndex < 1 || !!autoExpanded[projKey] || hasActive || liveInGroup > 0;
             const isOpen = query.trim().length > 0 ? true : (groupOpenOverride[projKey] ?? defaultOpen);
 
             return (

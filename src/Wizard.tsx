@@ -156,6 +156,7 @@ export const TOOL_NAMES: Record<string, string> = {
   opencode: "OpenCode",
   clawx: "ClawX",
   workbuddy: "WorkBuddy",
+  "antigravity-cli": "Antigravity CLI（agy）",
   "uu-remote": "UU 远程",
 };
 

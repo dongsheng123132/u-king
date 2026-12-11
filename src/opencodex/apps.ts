@@ -13,7 +13,7 @@
 // 注意：codex 用 "codex-cli" 避免和现有 TabId 的 "codex"（Codex 专区）冲突。
 // 「openclaw」仍留在联合类型里只为兼容存量代码（ToolAppView / SessionList 里还有它的比较
 // 字面量），TUI_APPS 里已无该条目 —— OpenClaw CLI 按用户要求不出现在「我的 AI」。
-export type TuiAppId = "claude" | "codex-cli" | "openclaw" | "hermes" | "dsh" | "pi";
+export type TuiAppId = "claude" | "codex-cli" | "openclaw" | "hermes" | "dsh" | "pi" | "agy";
 
 export type TuiApp = {
   id: TuiAppId; // 路由 key + PTY tool tag
@@ -124,6 +124,21 @@ export const TUI_APPS: TuiApp[] = [
       { label: "只读模式", cmd: "pi --tools read" },
     ],
     configTargets: ["pi"],
+    group: "cli",
+  },
+  {
+    // 2026-12-11 上架。和 claude / codex 一类：**自带账号**，有订阅就用订阅。
+    // configTargets 故意为空 —— 不接驱动切换，`apply_provider` 永远写不到它的配置。
+    id: "agy",
+    toolId: "antigravity-cli",
+    name: "Antigravity CLI（agy）",
+    tool: "agy",
+    prompts: [
+      { label: "启动", cmd: "agy" },
+      { label: "继续上次", cmd: "agy --continue" },
+      { label: "查看额度", cmd: "agy usage" },
+    ],
+    configTargets: [],
     group: "cli",
   },
 ];

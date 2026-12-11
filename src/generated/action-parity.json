@@ -3725,6 +3725,7 @@
             "description": "Tool id from the home page cards, e.g. claude-code, codex, openclaw, hermes.",
             "enum": [
               "agent-browser",
+              "antigravity-cli",
               "claude-code",
               "codex",
               "codex-app",

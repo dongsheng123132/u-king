@@ -189,6 +189,24 @@ pub fn upsert_task(mut task: Task) -> Result<Task, String> {
     Ok(task)
 }
 
+/// 只改显示名，**不刷新 `last_opened_at`** —— 改名/迁移改名都不该把会话顶到最前。
+/// `upsert_task` 每次都 touch（那是「打开过」的语义），拿它做改名会顺带打乱最近排序。
+#[tauri::command]
+pub fn rename_task(id: String, name: String) -> Result<Task, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("任务名为空".into());
+    }
+    let mut f = read_file();
+    let Some(t) = f.tasks.iter_mut().find(|t| t.id == id) else {
+        return Err("任务不存在".into());
+    };
+    t.name = name.to_string();
+    let out = t.clone();
+    write_file(&f)?;
+    Ok(out)
+}
+
 /// 删除一个任务（仅从列表移除，不动文件夹本身）。
 #[tauri::command]
 pub fn remove_task(id: String) -> Result<(), String> {

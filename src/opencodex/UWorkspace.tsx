@@ -143,7 +143,20 @@ function Inner({ visible, onToast, pendingChatPrompt, onConsumedChat, onInstallC
                   onKeepAliveChange={(pin) => setPinned(t.id, pin)}
                   onStatus={(s) => setTaskStatus(t.id, s)}
                   /* 自动命名接线：Chat 首条消息会调 onTitle 当会话标题；只改首条，用户手动改过的不覆盖。 */
-                  onTitle={(title) => { if (t.name === dirBasename(t.dir) || t.name === tr("新对话")) void renameTask(t.id, title); }} />
+                  /* 只覆盖「还没人起过名」的会话：目录名、旧默认「新对话」、
+                     以及终端会话的「工具 · 目录」初始名（如 claude · my-project）。 */
+                  onTitle={(title) => {
+                    // 两种语言的默认名都认：切过语言的客户端里，旧会话名可能是「新对话」或「New chat」。
+                    // 自动名用精确比对（`工具 · 目录`），不用前缀正则 —— 用户手动改成的
+                    // 「claude · 修登录 bug」不该被首条消息覆盖。
+                    const auto =
+                      t.name === dirBasename(t.dir) ||
+                      t.name === tr("新对话") ||
+                      t.name === "新对话" ||
+                      t.name === "New chat" ||
+                      t.name === `${t.tool || "claude"} · ${dirBasename(t.dir)}`;
+                    if (auto) void renameTask(t.id, title);
+                  }} />
               </div>
             );
           })

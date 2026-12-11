@@ -72,6 +72,9 @@ export const workbench: Record<string, string> = {
   "窗口太窄，已自动让位给终端 —— 点这里展开（窗口拉宽会自己还原）":
     "Window too narrow — collapsed to give the terminal room. Click to expand; widening the window restores it.",
   "新建对话": "New chat",
+  // 新会话入口（DSH 式「继续上次 / 新建」）
+  "在这个项目里": "In this project",
+  "继续「{name}」": "Continue “{name}”",
   // 活动指示（会话行小圆点 / 项目组头汇总 / 收起态角标）
   "正在干活中": "Working right now",
   "在线 · 终端开着": "Online · terminal is open",

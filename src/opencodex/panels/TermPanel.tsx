@@ -16,6 +16,7 @@ import { useTermGroup, type RunOutcome } from "../term/useTermGroup";
 import { copyToClipboard } from "../../lib/clipboard";
 import { isWindows } from "../../lib/platform";
 import { AnchoredMenu } from "../../components/AnchoredMenu";
+import { ToolIcon } from "../../components/ToolIcon";
 import { useI18n } from "../../i18n";
 import "@xterm/xterm/css/xterm.css";
 
@@ -23,17 +24,36 @@ import "@xterm/xterm/css/xterm.css";
  *  首次使用播种 claude / codex / hermes（**不含 openclaw cli**：产品线已收窄，龙虾走 ClawX 桌面版），
  *  之后完全由用户管理，落 localStorage、所有终端面板共享一份（工作台/各 TUI 应用都显示、都可编辑）。 */
 type QuickItem = { label: string; cmd: string };
-/** 托管列表存储键（v2）。v1（uking:term-quick-custom）只是用户自定义项，这里首次会迁移进来。 */
-const QUICK_KEY = "uking:term-quick-v2";
+
+/** 快捷词的品牌图标：取命令第一个词交给 ToolIcon（它自己归一；未知命令回落首字母块）。
+ *  为什么值得加：纯文字按钮看着像快捷键说明，加上官方彩色 logo 才像「可点的工具」。 */
+function quickIconKey(q: QuickItem): string {
+  return (q.cmd.trim().split(/\s+/)[0] || q.label).toLowerCase();
+}
+
+/** 页签标题是命令第一个词时才配 logo；`终端 1` 这种默认名不硬塞一个「终」字方块。 */
+const TAB_TOOL_LOGOS = new Set(["claude", "codex", "hermes", "pi", "dsh", "agy", "opencode", "qwen", "crush"]);
+/** 托管列表存储键（v3）。v2 = 纯数组；v1（uking:term-quick-custom）只是用户自定义项。 */
+const QUICK_KEY = "uking:term-quick-v3";
+const LEGACY_V2_KEY = "uking:term-quick-v2";
 const LEGACY_CUSTOM_KEY = "uking:term-quick-custom";
 const QUICK_EVT = "uking:term-quick-changed";
 const MAX_QUICK = 24;
+const SEED_VERSION = 3;
+/** 本版新增的默认项。迁移时**只追加这些**，不拿整个 DEFAULT_QUICK 回填 ——
+ *  后者会把用户当年删掉的项又塞回来（「删了又出现」的客诉就是这么来的）。 */
+const SEED_ADDITIONS: QuickItem[] = [{ label: "agy", cmd: "agy" }];
 /** 播种默认（老的 QUICK_TOOLS 去掉 openclaw cli）。用户删掉后不再回填（写回完整列表）。 */
 const DEFAULT_QUICK: QuickItem[] = [
   { label: "claude", cmd: "claude" },
   { label: "codex", cmd: "codex" },
   { label: "hermes", cmd: "hermes" },
+  ...SEED_ADDITIONS,
 ];
+
+const cmdKey = (cmd: string) => (cmd.trim().split(/\s+/)[0] || "").toLowerCase();
+const SEED_COMMANDS = new Set(DEFAULT_QUICK.map((q) => cmdKey(q.cmd)));
+type QuickStore = { seedVersion: number; items: QuickItem[]; tombstones: string[] };
 
 function sanitizeQuick(arr: unknown): QuickItem[] {
   if (!Array.isArray(arr)) return [];
@@ -49,39 +69,112 @@ function sanitizeQuick(arr: unknown): QuickItem[] {
     .map((x) => ({ label: String(x.label).slice(0, 24), cmd: String(x.cmd).slice(0, 200) }));
 }
 
-/** 读托管列表。首次（无 v2 键）= 播种默认 + 迁移旧「自定义」列表（按 label 去重）后落盘。 */
-function loadQuick(): QuickItem[] {
+function readStore(): QuickStore | null {
   try {
     const raw = localStorage.getItem(QUICK_KEY);
-    if (raw != null) return sanitizeQuick(JSON.parse(raw));
-    const legacy = sanitizeQuick(JSON.parse(localStorage.getItem(LEGACY_CUSTOM_KEY) || "[]"));
-    const seen = new Set<string>();
-    const merged: QuickItem[] = [];
-    for (const it of [...DEFAULT_QUICK, ...legacy]) {
-      const k = it.label.toLowerCase();
-      if (seen.has(k)) continue;
-      seen.add(k);
-      merged.push(it);
-    }
-    localStorage.setItem(QUICK_KEY, JSON.stringify(merged));
-    return merged;
+    if (!raw) return null;
+    const s = JSON.parse(raw) as Partial<QuickStore>;
+    if (!Array.isArray(s.items)) return null;
+    return {
+      seedVersion: Number.isFinite(s.seedVersion) ? Number(s.seedVersion) : 0,
+      items: sanitizeQuick(s.items),
+      tombstones: Array.isArray(s.tombstones)
+        ? s.tombstones.filter((x): x is string => typeof x === "string").map((x) => x.toLowerCase()).slice(0, 32)
+        : [],
+    };
   } catch {
-    return [...DEFAULT_QUICK];
+    return null;
   }
 }
 
-function saveQuick(items: QuickItem[]) {
+function writeStore(store: QuickStore, notify = true) {
+  let ok = false;
   try {
-    localStorage.setItem(QUICK_KEY, JSON.stringify(items));
+    localStorage.setItem(QUICK_KEY, JSON.stringify(store));
+    ok = true;
   } catch {
     /* localStorage 不可用时静默 */
   }
+  if (!ok || !notify) return;
   // 通知其它已挂载的终端面板同步（工作台切面板不卸载，靠事件刷新，避免「加/删了别处看不到」）
   try {
     window.dispatchEvent(new Event(QUICK_EVT));
   } catch {
     /* ignore */
   }
+}
+
+/** v2 → v3：保留用户列表，追加本版新增项；旧默认项缺失 = 当年删过 → 记墓碑。
+ *  v1（只有自定义键）没有完整列表，按老逻辑「默认 + 自定义」合并，不能把默认项当删过。
+ *  去重按**完整命令**，不是命令首词——`claude` 和 `claude --continue`、`npm run dev` 和
+ *  `npm run build` 是用户故意并存的两条，按首词去重会把它们悄悄删掉。 */
+function migrateStore(): QuickStore {
+  try {
+    const rawV2 = localStorage.getItem(LEGACY_V2_KEY);
+    const rawCustom = localStorage.getItem(LEGACY_CUSTOM_KEY);
+    // 真·首次使用：直接播种完整默认，别把默认项误判成「用户删过」。
+    if (rawV2 == null && rawCustom == null) {
+      return { seedVersion: SEED_VERSION, items: [...DEFAULT_QUICK], tombstones: [] };
+    }
+    let legacy: QuickItem[] = [];
+    try {
+      legacy = sanitizeQuick(JSON.parse(rawV2 ?? "[]"));
+    } catch {
+      legacy = [];
+    }
+    if (rawV2 == null) {
+      // v1 只有「自定义」项，没有完整列表：沿用老行为 = 默认项 + 自定义项。
+      try {
+        legacy = [...DEFAULT_QUICK.filter((d) => cmdKey(d.cmd) !== "agy"), ...sanitizeQuick(JSON.parse(rawCustom ?? "[]"))];
+      } catch {
+        legacy = DEFAULT_QUICK.filter((d) => cmdKey(d.cmd) !== "agy");
+      }
+    }
+    const seenCmds = new Set<string>();
+    const items: QuickItem[] = [];
+    for (const it of legacy) {
+      const k = it.cmd.trim().toLowerCase();
+      if (!k || seenCmds.has(k)) continue;
+      seenCmds.add(k);
+      items.push(it);
+    }
+    // 墓碑只回答「用户当年删过哪个默认项」，用首词匹配；判断本版新增项是否已存在也用首词。
+    const haveFirstWords = new Set(items.map((it) => cmdKey(it.cmd)));
+    const oldDefaults = DEFAULT_QUICK.filter((d) => cmdKey(d.cmd) !== "agy");
+    const tombstones = oldDefaults.map((d) => cmdKey(d.cmd)).filter((k) => !haveFirstWords.has(k));
+    for (const add of SEED_ADDITIONS) {
+      const k = cmdKey(add.cmd);
+      if (!haveFirstWords.has(k) && !tombstones.includes(k) && items.length < MAX_QUICK) {
+        items.push(add);
+        haveFirstWords.add(k);
+      }
+    }
+    return { seedVersion: SEED_VERSION, items, tombstones };
+  } catch {
+    // localStorage 被禁用（隐私模式 / 组策略）时 getItem 本身会抛：不能让它打崩整个面板。
+    return { seedVersion: SEED_VERSION, items: [...DEFAULT_QUICK], tombstones: [] };
+  }
+}
+
+/** 读托管列表。首次 = 播种默认；从 v2/v1 升级 = 保留用户列表并追加本版新增项。 */
+function loadQuick(): QuickItem[] {
+  const store = readStore();
+  if (store) return store.items;
+  const migrated = migrateStore();
+  // 迁移落盘不广播：这是在 useState 初始化里跑的，且存储不可写时广播会绕成
+  // writeStore → QUICK_EVT → 监听器再 loadQuick 的同步死循环。
+  writeStore(migrated, false);
+  return migrated.items;
+}
+
+function saveQuick(items: QuickItem[], opts?: { tombstone?: string; revive?: string }) {
+  const store = readStore() ?? { seedVersion: SEED_VERSION, items: [], tombstones: [] };
+  store.items = items;
+  if (opts?.tombstone && SEED_COMMANDS.has(opts.tombstone) && !store.tombstones.includes(opts.tombstone)) {
+    store.tombstones.push(opts.tombstone);
+  }
+  if (opts?.revive) store.tombstones = store.tombstones.filter((k) => k !== opts.revive);
+  writeStore(store);
 }
 
 /**
@@ -97,6 +190,7 @@ const TUI_CHEATSHEET: Record<string, string> = {
   claude: "出现 1./2./3. 时按数字选 · esc=打断它 · ctrl+c 连按两次=退出 · /help=命令表 · @=挑文件 · #=让它记住这句",
   codex: "出现 y/n 时按字母 · esc=打断 · ctrl+c 连按两次=退出 · /help=命令表",
   hermes: "esc=打断 · ctrl+c 连按两次=退出 · /help=命令表 · /model=换模型",
+  agy: "esc=打断 · ctrl+c 连按两次=退出 · /help=命令表",
   dsh: "esc=打断 · ctrl+c 连按两次=退出 · /help=命令表",
   qwen: "esc=打断 · ctrl+c 连按两次=退出 · /help=命令表",
   crush: "esc=打断 · ctrl+c 连按两次=退出 · /help=命令表",
@@ -308,16 +402,18 @@ export function TermPanel({
     const cmd = newCmd.trim() || label; // 留空 = 同按钮文字
     const next = [...quickItems, { label: label.slice(0, 24), cmd: cmd.slice(0, 200) }].slice(0, MAX_QUICK);
     setQuickItems(next);
-    saveQuick(next);
+    // 手动加回某个内置项 = 撤销墓碑，以后别再当「他删过」。
+    saveQuick(next, { revive: cmdKey(cmd) });
     setNewLabel("");
     setNewCmd("");
     setAdding(false);
   };
 
   const removeQuick = (i: number) => {
+    const removed = quickItems[i];
     const next = quickItems.filter((_, j) => j !== i);
     setQuickItems(next);
-    saveQuick(next);
+    saveQuick(next, { tombstone: cmdKey(removed?.cmd ?? "") });
   };
 
   // 透出当前标签 / 新标签执行与粘贴给父级。
@@ -372,6 +468,7 @@ export function TermPanel({
             >
               {/* 进程退了要看得出来（绿点原来是写死的），并给一键重开 */}
               <span className={"dot " + (t.dead ? "dot-off" : "dot-on")} />
+              {TAB_TOOL_LOGOS.has(t.title.toLowerCase()) && <ToolIcon tool={t.title} size={12} />}
               <span className={"whitespace-nowrap" + (t.dead ? " text-ink-4 opacity-60" : "")}>{t.title}</span>
               {t.dead && (
                 <button
@@ -457,8 +554,9 @@ export function TermPanel({
               <button
                 onClick={() => runInActive(q.cmd)}
                 title={tr("在终端运行：{cmd}", { cmd: q.cmd })}
-                className="h-6 pl-2 pr-2 rounded text-[11px] text-ink-3 hover:text-ink-0 hover:bg-accent/[0.14] transition-colors"
+                className="inline-flex items-center gap-1 h-6 pl-1.5 pr-2 rounded text-[11px] text-ink-3 hover:text-ink-0 hover:bg-accent/[0.14] transition-colors"
               >
+                <ToolIcon tool={quickIconKey(q)} size={13} />
                 {q.label}
               </button>
               <button

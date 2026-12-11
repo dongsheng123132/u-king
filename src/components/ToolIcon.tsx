@@ -135,6 +135,9 @@ function normTool(tool: string): string {
   // DSH = DeepSeek Harness，用产品自己的官方 favicon（同一只鲸鱼、官方品牌蓝），
   // 不再借用「DeepSeek 模型」那条 provider 图标（两者用途不同：dsh 是工具，deepseek 是供应商）。
   if (t === "dsh" || t.includes("deepseek-harness")) return "dsh";
+  // Antigravity CLI 的官方 mark 暂未随包提供；它跑的是 Google 的 Gemini 模型，
+  // 先用 Gemini 官方 mark 占位（比首字母块更像「官方 CLI」），拿到官方素材再换。
+  if (t === "agy" || t.includes("antigravity")) return "gemini";
   if (t.includes("gemini")) return "gemini";
   if (t.includes("deepseek")) return "deepseek";
   if (t.includes("kimi") || t.includes("moonshot")) return "kimi";

@@ -8590,6 +8590,7 @@ pub fn run() {
             term::openclaw_webui_url,
             tasks::list_tasks,
             tasks::upsert_task,
+            tasks::rename_task,
             tasks::remove_task,
             chatstore::chat_archive_append,
             chatstore::chat_archive_load,

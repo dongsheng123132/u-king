@@ -500,6 +500,20 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         route_tab: None,
     },
     ToolSpec {
+        // Antigravity CLI（agy）：账号归客户自己，U-King 不接驱动切换。
+        // config_target=None 是有意的：一旦有 target，providers.rs 就会写它的配置；
+        // 而客户可能用自己的订阅登录，我们绝不覆盖。
+        // 体检只跑 `agy --version`（本机 0.09s），不进 toolprobe（那要真发一轮，花客户额度）。
+        id: "antigravity-cli",
+        cmd: "agy",
+        config_target: None,
+        in_list_tools: false,
+        in_checkup: Some("Antigravity"),
+        probe_args: None,
+        launch_mode: LaunchMode::EmbeddedPty,
+        route_tab: None,
+    },
+    ToolSpec {
         id: "uu-remote",
         cmd: "",
         config_target: None,
@@ -1558,6 +1572,23 @@ fn catalog_with_probes(
             config_target: None, version: None, launch_mode: LaunchMode::None,
         },
         ToolInfo {
+            // 2026-12-11 上架。和 claude / codex 一样：客户自己有 Antigravity 订阅就用订阅，
+            // 没有就自己解决账号；U-King 只负责装、检测、启动，不接管、不写它的登录态，
+            // 也不把它接进驱动切换（config_target=None）。
+            // 安装步骤一直留在 install-windows.json（v59 起），此前只是被 RETIRED_TOOL_IDS 过滤。
+            id: "antigravity-cli".into(),
+            name: "Antigravity CLI（agy）".into(),
+            summary: "Google Antigravity 的官方命令行 agent。有自家订阅就直接用，没有就用自己的账号；U-King 只负责安装/检测/启动，不碰登录态，登录、配额与计费以 Google 为准。".into(),
+            kind: "standalone".into(),
+            installed: false,
+            action: "install".into(),
+            target: "".into(),
+            launch_cmd: "agy".into(),
+            launch_app: "".into(),
+            hidden: false,
+            config_target: None, version: None, launch_mode: LaunchMode::None,
+        },
+        ToolInfo {
             // OpenClaw 的「桌面版」= ClawX（官方 Electron GUI）。261MB，不在 app 内装，
             // action=url 跳官方国内 OSS 直链下载；装完 U-King 能检测(clawx_app_installed)
             // + 切驱动(providers::apply_clawx 写 ~/.openclaw/openclaw.json) + 一键启动(launch_app=clawx)。
@@ -1734,6 +1765,8 @@ fn probe_tool(id: &str) -> Option<bool> {
         "claude-code" => crate::installer::tool_installed("claude"),
         "codex" => crate::installer::tool_installed("codex"),
         "pi" => crate::installer::tool_installed("pi"),
+        // agy 自带账号：`--version` 只证明壳在，不证明已登录；登录态由客户自己负责。
+        "antigravity-cli" => crate::installer::tool_installed("agy"),
         "clawx" => crate::providers::clawx_app_installed(),
         "hermes" => crate::installer::tool_installed("hermes") || tool_dir_installed("hermes"),
         "dsh" => if cfg!(windows) {

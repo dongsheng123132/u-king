@@ -2038,12 +2038,14 @@ export const LAB_TOOLS = new Set<string>();
  * 「一键全装」队列仍然不含 ClawX，用户点这张卡片才走 `openTool`（已装直开、没装再装）。
  *
  * 准入规矩（方案 §3.2 末）：**没有用量证据的新工具一律先进「更多 AI 工具」折叠区，不进推荐。**
+ * 例外：agy（Antigravity CLI）是 2026-12-11 老板点名的「三大巨头齐全」，明确要求进推荐组，
+ * 按产品决策破例；后续如无用量再考虑降级。
  * 已装的工具自动从推荐组里消失（组内只列未装的），推荐全装完则整组不出现。
  *
  * 纯展示分组，后端 `tools.rs::TOOL_SPECS` 一个没动；只在「分类 = 全部」且非多选时生效，
  * 用户主动筛选 / 多选时一律平铺，什么都不藏。导出给 `toolhub/ToolHub.tsx`。
  */
-export const RECOMMENDED_TOOLS: readonly string[] = ["claude-code", "codex", "hermes", "dsh", "pi", "clawx"];
+export const RECOMMENDED_TOOLS: readonly string[] = ["claude-code", "codex", "antigravity-cli", "hermes", "dsh", "pi", "clawx"];
 
 /**
  * 「日常软件」——不是 AI 编程工具，在「可安装」区单独折叠成一组（方案 §3.2 ③）。

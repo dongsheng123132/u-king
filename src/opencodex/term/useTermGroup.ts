@@ -599,7 +599,33 @@ export type TermGroup = {
  * 只按**用户敲下去的那条命令**认，不去猜屏幕上的内容：猜错了会在人家跑别的东西时
  * 挂一条驴唇不对马嘴的小抄。带参数（`claude -p …`）也算，管道/重定向里的不算。
  */
-const ENGLISH_TUIS = ["claude", "codex", "hermes", "qwen", "crush", "opencode", "dsh", "pi"];
+const ENGLISH_TUIS = ["claude", "codex", "hermes", "qwen", "crush", "opencode", "dsh", "pi", "agy"];
+
+/**
+ * 页签标题：从一条命令里取「用户真正启动的那个工具」。
+ *
+ * 直接 `split(/\s+/)[0]` 在真实命令里不够：`npx claude` / `sudo codex` 会把 `npx`、`sudo`
+ * 当标题，`"C:\Program Files\...\agy.exe"` 会被空格切碎，`FOO=1 claude` 会叫 `FOO=1`。
+ * 这里只做一件事：跳过包装词和环境变量赋值，取第一个可执行文件的名字（去路径、去扩展名）。
+ */
+function tabTitleForCommand(cmd: string): string {
+  const clean = cmd.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trim();
+  // 先剥掉前置环境变量赋值（含带引号/带空格的值）：FOO=1、BAR="hello world"。
+  const noAssign = clean.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+/, "");
+  const tokens = noAssign.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+  const WRAPPERS = new Set(["sudo", "npx", "pnpm", "yarn", "bunx", "env", "command", "exec"]);
+  for (const raw of tokens) {
+    const tok = raw.replace(/^["']|["']$/g, "");
+    if (!tok) continue;
+    if (tok === "&") continue; // PowerShell 的调用符：& "C:\...\agy.exe"
+    if (tok.startsWith("-")) continue; // 包装词自己的选项：npx -y claude / sudo -E codex
+    const base = tok.replace(/^.*[\\/]/, "").replace(/\.(exe|cmd|bat|ps1)$/i, "");
+    if (WRAPPERS.has(base.toLowerCase())) continue;
+    if (/^[A-Z][A-Z0-9_]*$/.test(base)) continue; // env -u HTTP_PROXY agy 里的变量名
+    return base;
+  }
+  return "";
+}
 function tuiOf(cmd: string): string | null {
   const head = cmd.trim().split(/\s+/)[0]?.replace(/\.(exe|cmd|bat)$/i, "").toLowerCase() ?? "";
   return ENGLISH_TUIS.includes(head) ? head : null;
@@ -858,7 +884,7 @@ export function useTermGroup(opts: {
     const launchCmd = rawLaunchCmd ? preserveCodexScrollback(rawLaunchCmd) : null;
     s = {
       key,
-      title: launchCmd?.split(/\s+/)[0] || `终端 ${key}`,
+      title: tabTitleForCommand(launchCmd ?? "") || `终端 ${key}`,
       term,
       fit,
       webgl,
@@ -1086,6 +1112,15 @@ export function useTermGroup(opts: {
       } else {
         const command = preserveCodexScrollback(cmd);
         setActiveTui(tuiOf(command));
+        // 页签身份：空终端原来永远叫「终端 1」，跑起来后也看不出来里面是谁。
+        // 只在还是默认名时改成命令第一个词（claude / codex / agy…），用户看得到、图标也用得上。
+        const first = tabTitleForCommand(command);
+        // 只认默认编号名（终端 3 / Terminal 3）；用户改成「终端 后端」这类自定义名不动。
+        const isDefaultTitle = /^(?:终端|Terminal) \d+$/.test(s.title);
+        if (first && isDefaultTitle) {
+          s.title = first;
+          setTabs((prev) => prev.map((t) => (t.key === s.key ? { ...t, title: first } : t)));
+        }
         s.input.push(command + "\r");
       }
       s.term.focus();
