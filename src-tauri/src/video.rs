@@ -169,10 +169,6 @@ fn set_record_state(id: i64, status: &str, file: Option<String>, error: Option<S
     let _ = write_file(&f);
 }
 
-pub fn stage_submit(prompt: &str, model: &str, image: Option<&str>) -> Result<PendingSubmit, String> {
-    stage_submit_with_id(prompt, model, image, None)
-}
-
 /// 同一 `request_id` 的重放必须回到同一上游任务，不能再次扣费。GUI/CLI/MCP 的
 /// ActionParity execution id 会通过这里落成视频提交幂等键；旧调用不传时仍生成本地键。
 pub fn stage_submit_with_id(prompt: &str, model: &str, image: Option<&str>, request_id: Option<&str>) -> Result<PendingSubmit, String> {
@@ -748,7 +744,7 @@ mod tests {
     #[test]
     fn submit_transaction_survives_response_gap_and_task_record_is_idempotent() {
         let _sb = crate::testsandbox::enter("video-submit-tx", &[".uking"]);
-        let pending = stage_submit("镜头二", "model-fast", Some("data:image/png;base64,AA=="))
+        let pending = stage_submit_with_id("镜头二", "model-fast", Some("data:image/png;base64,AA=="), None)
             .expect("stage submit");
         let loaded = pending_submit().expect("pending submit persisted");
         assert_eq!(loaded.request_id, pending.request_id);

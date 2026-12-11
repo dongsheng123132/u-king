@@ -8398,7 +8398,6 @@ pub struct DeviceKeyIssue {
     pub wallet_id: String,
     /// 服务端生成的随机 key。**只在签发那一次拿得到**，必须立刻落盘。
     pub api_key: String,
-    pub balance_tokens: i64,
 }
 
 /// 迁移第一步的三种结局。**必须分开处理** —— 三种都「没拿到新 key」，
@@ -8551,7 +8550,6 @@ fn parse_key_issue(v: &Value) -> Result<DeviceKeyIssue, String> {
             .unwrap_or_default()
             .to_string(),
         api_key: api_key.to_string(),
-        balance_tokens: v.get("balanceTokens").and_then(|x| x.as_i64()).unwrap_or(0),
     })
 }
 

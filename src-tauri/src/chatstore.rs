@@ -24,13 +24,6 @@ use std::path::PathBuf;
 /// 400KB ≈ 一部中长篇小说，正常对话一辈子摸不到；真摸到说明该开新会话了。
 const MAX_ARCHIVE_BYTES: u64 = 400 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatMessage {
-    /// 前端 Item 的自由结构（text/tool/approval…），这里不解释语义只存字节
-    #[serde(flatten)]
-    pub data: serde_json::Value,
-}
-
 fn uking_home() -> PathBuf {
     // 认 `UKING_TEST_HOME` 沙箱（与 aitasks/automation 同口径）——测试写真实家目录是宪法 10。
     if let Ok(t) = std::env::var("UKING_TEST_HOME") {

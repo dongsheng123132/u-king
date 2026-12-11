@@ -348,7 +348,6 @@ struct Probes {
     clawx_app: bool,
     hermes_app: bool,
     ollama: bool,
-    market: Vec<crate::tools::ToolInfo>,
     kits: Vec<crate::toolbox::ToolStatus>,
 }
 
@@ -400,12 +399,6 @@ fn probe_all() -> Probes {
             { false }
         });
         let ollama = s.spawn(ollama_installed);
-        let market = s.spawn(|| {
-            #[cfg(windows)]
-            { crate::tools::list_tools() }
-            #[cfg(not(windows))]
-            { Vec::new() }
-        });
         let kits = s.spawn(crate::toolbox::list_tools);
 
         // 任何一条线程 panic 都只吞掉它自己那一项（取默认值），不连累整份清单 ——
@@ -432,7 +425,6 @@ fn probe_all() -> Probes {
             clawx_app: clawx_app.join().unwrap_or(false),
             hermes_app: hermes_app.join().unwrap_or(false),
             ollama: ollama.join().unwrap_or(false),
-            market: market.join().unwrap_or_default(),
             kits: kits.join().unwrap_or_default(),
         }
     })
