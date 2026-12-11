@@ -5,6 +5,19 @@
 > 版本号四处同步：`src/version.ts` / `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml`，
 > 外加官网下发的更新说明（自升级判据）。
 
+## 1.6.0（2026-12-11）
+
+这版把 agy 请回工具列表，并让工作台「会话可辨认、按钮有脸」：
+
+- **agy 按普通工具上架**：进入 `TOOL_SPECS` / `TUI_APPS` / 安装名单 /「我的 AI」推荐组，只负责安装、检测、启动；`config_target=None`，不写登录态与模型配置，客户有 Antigravity 订阅就用订阅。`term.rs` 启动白名单补 `agy`。
+- **会话不再全叫「新对话」**：终端会话按「工具 · 目录」命名；聊天会话按首条消息截 28 字（按码点，去代码块与换行）；存量工具型会话启动时一次性改名，只动标签，用户改过的名字不覆盖。新增后端 `rename_task`，改名不再顶掉 `last_opened_at` 排序。
+- **新对话参考 DSH**：当前项目有历史时先弹菜单，「新建对话」在首项，下面列最近 4 个会话可继续；没有历史直接建。收起窄栏与展开布局都能弹出，切换布局时自动关闭。
+- **快捷按钮与终端页签加品牌 logo**：复用 `ToolIcon` 现有素材，零新依赖；agy 暂用 Gemini mark 占位；空终端跑起命令后页签从「终端 1」改为工具名。
+- **会话列表默认只展开第一个项目**：当前正在看 / 正在跑的项目自动展开，用户手动折叠优先。
+- **删除无调用方的死代码**：产出箱写入端、未构造的 `ChatMessage`、`stage_submit` 薄包装、`Probes.market`、`DeviceKeyIssue.balance_tokens`，共 161 行；保留产出箱只读路径，旧会话里的 `uking://artifact/<id>` 仍可显示。Windows-only 与仅测试使用的「未使用」告警全部保留。
+
+验证：`npm run build` 绿；`cargo test --lib` 662 passed / 0 failed / 2 ignored；`action-parity --check` current。
+
 ## 1.5.3（2026-12-09）
 
 这版修「U-Chat 回车误发」，并把影核动作接口拉到 0.5.0 契约：
