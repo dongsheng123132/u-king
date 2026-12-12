@@ -436,14 +436,8 @@ pub fn skill_targets() -> Vec<SkillTarget> {
     // 全列出来（`enabled`、分类 `aigc`），**不需要补 `metadata.hermes.tags`**
     // （对照组：Hermes 自带的 hyperframes 也没有该字段，同样被认）。
     //
-    // 🔴 **落点必须问 Hermes 自己要，别自己猜**（pc-***，2026-08-05）：这里原先写着
-    // 「`HERMES_HOME` 优先，没设才回落 `%LOCALAPPDATA%\hermes`」，还注明「等价于它
-    // `hermes_constants.get_hermes_home()` 的解析顺序」—— **那句是错的**，它的真身只有两档：
-    // `HERMES_HOME` → `~/.hermes`，压根没有 LOCALAPPDATA。于是 13 个包全释放进了 Hermes
-    // 永远不扫的安装目录，`~/.hermes/skills` 下一个 `uking-*` 都没有。当初「实测全被认」
-    // 也是在那个错落点上验的 —— 开发机 shell 里的 `HERMES_HOME` 残留（`Y:\compare-upstream`）
-    // 让两个错误互相抵消了一次。判据统一收口到 `installer::hermes_config_dir()`。
-    //
+    // Hermes 读取 HERMES_HOME，未设置时会探测实际配置目录，最后按平台回退。
+    // Windows 的默认家目录可能与旧版 U-King 的安装目录重合，不能另拼一个投放路径。
     // 全部包落在 `skills/aigc/` 这一个分类下。分类名对 uking-ppt / uking-cad 这些其实不贴切，
     // 但**别顺手改** —— 改了等于把客户机上已释放的那份变成孤儿副本，收益只是分类好看一点。
     let hermes = crate::installer::hermes_config_dir();
@@ -497,10 +491,8 @@ pub fn skill_targets() -> Vec<SkillTarget> {
     ]
 }
 
-/// **只卸不装**的历史错落点：老版本 U-King 把 13 个包释放到过
-/// `%LOCALAPPDATA%\hermes\skills\aigc`（Hermes 的**安装目录**，它运行时从不读）。
-/// 落点已在 pc-*** 修掉，但**存量客户机上那份孤儿副本还躺着** —— 卸载得扫得到它，
-/// 否则「安全卸载」报干净而盘上有残留。新代码永远不该往这里写。
+/// 旧版曾在 Windows 的本地应用数据目录投放技能。若 Hermes 的当前配置
+/// 指向别处，这里只参与清理。若恰好相同，扫描时合并成一个目录。
 fn legacy_skill_parents() -> Vec<PathBuf> {
     let mut v = Vec::new();
     #[cfg(windows)]
@@ -530,7 +522,14 @@ fn legacy_skill_parents() -> Vec<PathBuf> {
 /// `installed` 恒为 true，直接测 `scan_parents()` 时「加个 `.filter(|t| t.installed)`」
 /// 这个改法一点不变红（2026-08-11 变异验证实测过，确实不红）。
 fn combine_scan_parents(targets: Vec<SkillTarget>, legacy: Vec<PathBuf>) -> Vec<PathBuf> {
-    targets.into_iter().map(|t| t.parent).chain(legacy).collect()
+    // 保留工具顺序，同一个实体路径只列出、备份或删除一次。
+    let mut parents = Vec::new();
+    for dir in targets.into_iter().map(|t| t.parent).chain(legacy) {
+        if !parents.contains(&dir) {
+            parents.push(dir);
+        }
+    }
+    parents
 }
 
 /// 卸载扫描要覆盖的**全部**父目录。由 `uninstall_scan_covers_every_install_target` 用例守着。
@@ -952,23 +951,19 @@ mod tests {
         });
     }
 
-    /// 历史错落点只许出现在「卸载要扫的」里，绝不许再回到「装进去的」里。
-    /// 存量客户机上那份孤儿副本还躺着，扫不到就等于「安全卸载」报干净而盘上有残留。
     #[cfg(windows)]
     #[test]
-    fn legacy_localappdata_is_uninstall_only() {
-        let legacy = legacy_skill_parents();
-        if legacy.is_empty() {
-            return; // 没有 LOCALAPPDATA / 沙箱变量的环境，跳过（本条只在 Windows 有意义）
-        }
-        let targets = skill_targets();
-        for p in &legacy {
-            assert!(
-                !targets.iter().any(|t| &t.parent == p),
-                "历史错落点 {} 又回到安装目标里了 —— 它是 Hermes 运行时从不读的安装目录",
-                p.display()
-            );
-        }
+    fn legacy_localappdata_is_uninstall_only_when_hermes_uses_another_home() {
+        crate::testsandbox::with_sandbox("hermes-other-home", &[".hermes"], |home| {
+            let old = home.join("AppData/Local/hermes/skills/aigc");
+            assert_eq!(legacy_skill_parents(), vec![old.clone()]);
+            let targets = skill_targets();
+            let hermes = targets.iter().find(|t| t.label == "Hermes").unwrap();
+            assert_eq!(hermes.parent, home.join(".hermes/skills/aigc"));
+            assert!(hermes.installed);
+            assert!(!targets.iter().any(|t| t.parent == old));
+            assert!(scan_parents().contains(&old));
+        });
     }
 
     // 合成小包，别用真包：真包内容会随发版变，测试就跟着漂。
@@ -1052,6 +1047,14 @@ mod tests {
     /// 已知的 Hermes 错落点。开发机实测：`~/.codex/skills` 14 个包、`~/.agents/skills` 14 个包
     /// **一个都扫不到**，「安全卸载」报干净而盘上留着 28 个目录。
     #[test]
+    fn hermes_current_and_legacy_home_may_be_the_same_directory() {
+        let parent = PathBuf::from("demo").join("hermes").join("skills").join("aigc");
+        let current = SkillTarget { label: "Hermes", parent: parent.clone(), installed: true };
+        let scanned = combine_scan_parents(vec![current], vec![parent.clone()]);
+        assert_eq!(scanned, vec![parent], "同一个目录只能备份或删除一次");
+    }
+
+    #[test]
     fn uninstall_scan_covers_every_install_target() {
         // ① 合成输入，故意让工具「没装」—— 这一段才是真正守住「按 installed 过滤」那个改法的。
         //    拿本机真实那张表测不出来：开发机上多个工具全装着，过滤掉的是空集。
@@ -1095,7 +1098,7 @@ mod tests {
                     t.parent.display()
                 );
             }
-            // ③ 历史错落点只卸不装 —— 扫得到，但永远不该再往里写
+            // ③ 当前沙箱里的 Hermes 目录与历史路径不同，旧目录只参加卸载。
             for legacy in legacy_skill_parents() {
                 assert!(
                     scanned.contains(&legacy),
@@ -1104,7 +1107,7 @@ mod tests {
                 );
                 assert!(
                     !skill_targets().iter().any(|t| t.parent == legacy),
-                    "{} 是已知错落点（Hermes 运行时从不读的安装目录），不该出现在投放表里",
+                    "沙箱中另有 Hermes 家目录，不应投放到 {}",
                     legacy.display()
                 );
             }
@@ -1244,8 +1247,11 @@ mod tests {
         assert!(!pi.join(old.name).exists());
         assert!(install_into_tools().is_empty());
         let dirs = install_pack(old.name).unwrap();
-        assert!(dirs.contains(&edited.display().to_string()));
-        assert!(dirs.contains(&agy.join(old.name).display().to_string()));
+        // Compare path components. Windows can display the same path with mixed separators.
+        let actual: Vec<_> = dirs.iter().map(PathBuf::from).collect();
+        assert!(actual.contains(&edited));
+        assert!(actual.contains(&agy.join(old.name)));
+        assert!(edited.join("scripts/music-job.mjs").is_file());
         assert_eq!(std::fs::read_to_string(edited.join("SKILL.md.uking-bak")).unwrap(), "custom");
     }
 
