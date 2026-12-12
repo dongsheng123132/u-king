@@ -50,7 +50,7 @@ const MAX_SHOTS = 40;
 const LINE_GAP = 0.25;
 
 // ── 参数解析（--flag value；布尔见 BOOL；--shot 可重复）──
-const BOOL = new Set(["json", "quiet", "keep", "i2v", "subtitle", "no-subtitle", "dry-run"]);
+const BOOL = new Set(["json", "quiet", "dry-run", "help", "keep", "i2v", "subtitle", "no-subtitle", "preview-with-audio", "allow-silent-lines"]);
 const REPEAT = new Set(["shot"]);
 function parseArgs(argv) {
   const out = { _: [] };
@@ -94,7 +94,7 @@ function normalizeOut(p) {
 // 跑一个兄弟脚本，解析它 --json 的最后一行 JSON。总是 resolve（失败也给 {ok:false}）。
 function runScript(script, args) {
   return new Promise((res) => {
-    const p = spawn(NODE, [join(HERE, script), ...args, "--json"], { windowsHide: true });
+    const p = spawn(NODE, [join(HERE, script), ...args, "--json"], { env: generatorEnv, windowsHide: true, timeout: 45 * 60_000 });
     let out = "", err = "";
     p.stdout.on("data", (d) => (out += d));
     p.stderr.on("data", (d) => (err += d));
@@ -108,7 +108,7 @@ function runScript(script, args) {
     p.on("error", (e) => res({ ok: false, error: String(e.message || e) }));
   });
 }
-let KEY_ARGS = [];
+let generatorEnv = process.env;
 // 配音重试（R5 会审裁定）：仅当 gen-tts 标记 retriable=true 时重试，同参数不换音色；
 // 最多 2 次重试（共 3 次尝试），退避 1s/3s。400/401/402/未知结果一律不重试。
 function sleepMs(ms) { return new Promise((r) => setTimeout(r, ms)); }
@@ -116,7 +116,7 @@ async function runTtsWithRetry(text, voice, out) {
   let last = null;
   for (let attempt = 0; attempt <= 2; attempt++) {
     if (attempt > 0) logE(`  配音重试 ${attempt}/2（${["", "1s 后", "3s 后"][attempt]}）…`);
-    const r = await runScript("gen-tts.mjs", ["--text", text, "--voice", voice, "--out", out, ...KEY_ARGS]);
+    const r = await runScript("gen-tts.mjs", ["--text", text, "--voice", voice, "--out", out]);
     if (r.ok) return r;
     last = r;
     if (r.retriable !== true) break; // 明确不可重试或未知结果（可能已扣费）→ 不重试
@@ -193,6 +193,7 @@ function loadShots(args) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   QUIET = !!args.quiet; JSONMODE = !!args.json;
+  if (args.help || process.argv.includes("-h")) { console.log("node gen-reel.mjs --shot <画面::运动> 或 --storyboard <分镜文件> [--dry-run] [--json]"); return; }
   PROGRESS = typeof args.progress === "string" ? args.progress : "";
 
   const { cfg, shots } = loadShots(args);
@@ -213,9 +214,15 @@ async function main() {
   let bgm = (typeof args.bgm === "string" && args.bgm) || cfg.bgm || "";
   const bgmPrompt = (typeof args["bgm-prompt"] === "string" && args["bgm-prompt"]) || cfg.bgm_prompt || "";
   const concurrency = Math.max(1, Math.min(4, parseInt(args.concurrency, 10) || 2));
+  if (args["dry-run"]) {
+    const dialogue = shots.reduce((n, shot) => n + (Array.isArray(shot.lines) ? shot.lines.length : 0), 0);
+    console.log(JSON.stringify({ ok: true, dry_run: true, shots: shots.length, dialogue_lines: dialogue,
+      narration: Boolean(narration), generate_bgm: Boolean(bgmPrompt), image_model: imageModel,
+      video_model: videoModel, resolution, note: "仅预览制作计划，未调用生成服务。" }));
+    return;
+  }
   const out = normalizeOut((typeof args.out === "string" && args.out) || cfg.out || `./uking-reel-${Date.now()}.mp4`);
-  const keyArgs = typeof args.key === "string" ? ["--key", args.key] : [];
-  KEY_ARGS = keyArgs;
+  if (typeof args.key === "string") generatorEnv = { ...process.env, XIAPAN_API_KEY: args.key };
   const allowSilentLines = !!args["allow-silent-lines"];
   let degraded = false;
   const warnings = [];
@@ -223,7 +230,7 @@ async function main() {
   // 角色表：{名字: {ref, voice}}。有对白的镜头靠它决定「用谁的脸、用谁的声音」。
   const characters = (cfg.characters && typeof cfg.characters === "object") ? cfg.characters : {};
   const hasDialogue = shots.some((s) => Array.isArray(s.lines) && s.lines.length);
-  const dryRun = !!args["dry-run"];
+  const audioPreview = !!args["preview-with-audio"];
   // 字幕默认：有对白/旁白就开（漫剧不带字幕不能发），--no-subtitle 可关。
   let wantSub = args["no-subtitle"] ? false
     : (args.subtitle || cfg.subtitle !== undefined ? (args.subtitle || cfg.subtitle) : (hasDialogue || !!narration));
@@ -295,14 +302,14 @@ async function main() {
     const i2v = !!(args.i2v || globalRef || anyCast);
     let stills = shots.map((shot, i) => ({ i, shot, png: null }));
 
-    if (dryRun) {
-      logE(`【2/5】--dry-run：跳过出图`);
+    if (audioPreview) {
+      logE(`【2/5】--preview-with-audio：跳过出图`);
     } else if (i2v) {
       logE(`【2/5】出图 ${shots.length} 镜（${imageModel}，${size}，并发 ${concurrency}）…`);
       stills = (await pool(shots, concurrency, async (shot, i) => {
         const prompt = (style ? style + "，" : "") + shot.image;
         const png = join(work, `shot${i + 1}.png`);
-        const a = ["--prompt", prompt, "--model", imageModel, "--size", size, "--out", png, ...keyArgs];
+        const a = ["--prompt", prompt, "--model", imageModel, "--size", size, "--out", png];
         if (quality) a.push("--quality", quality);
         // 本镜出场角色的参考图（可多张融合）；没有 cast 就退回全局 --ref。
         const refs = (shot.cast || []).map((n) => characters[n] && characters[n].ref).filter(Boolean);
@@ -318,13 +325,9 @@ async function main() {
     }
 
     // ── Stage 2：出视频 ──
-    // 主档失败自动换模型再试。**兜底链必须跨厂商**：以前是 fast→mini，两个都是字节 Seedance
-    // 走同一条火山 Ark 渠道 —— 那条渠道整体挂了时两个一起死，兜底等于没有。
-    // 这里只能列出 `gen-video.mjs` 当前真实支持的统一异步协议模型。
-    // Wan 需要 DashScope 专用 adapter；在 adapter 落地前把它伪装成 fallback 只会无谓重试。
-    const DEFAULT_VIDEO_FALLBACKS = ["doubao-seedance-2-0-mini-260615"];
+    // 只使用明确指定的备选模型。已提交或结果不明时不另开一单。
     const vfbRaw = (typeof args["video-fallback"] === "string" && args["video-fallback"]) || cfg.video_fallback || "";
-    const vfbList = vfbRaw ? String(vfbRaw).split(",").map((s) => s.trim()).filter(Boolean) : DEFAULT_VIDEO_FALLBACKS;
+    const vfbList = vfbRaw ? String(vfbRaw).split(",").map((s) => s.trim()).filter(Boolean) : [];
     const videoModels = [videoModel];
     for (const m of vfbList) if (m && !videoModels.includes(m)) videoModels.push(m);
 
@@ -341,12 +344,12 @@ async function main() {
         logE(`  ⚠ 镜${i + 1} 对白 ${a.dur.toFixed(1)}s 超过单镜上限 ${MAX_SHOT}s —— 会被截断，建议把这镜拆成两镜`);
     }
 
-    // --dry-run：不调视频接口，用本地色块顶上。**只花配音那点钱**，
+    // --preview-with-audio：不调视频接口，用本地色块顶上。**配音和配乐仍会计费**，
     // 却能把「镜长对不对、字幕跟不跟得上、混流会不会炸」整条验完。
     // 这是「只校验不落地」的探法 —— 没有它，每验一次编排逻辑都要烧十几块视频钱。
     let clipsOverride = null;
-    if (dryRun) {
-      logE(`【3/5】--dry-run：用本地色块代替视频（时长 ${shotDur.join("/")}s）—— 只验编排，不烧视频额度`);
+    if (audioPreview) {
+      logE(`【3/5】--preview-with-audio：用本地色块代替视频（时长 ${shotDur.join("/")}s）—— 只验编排，不烧视频额度`);
       const { w, h } = { "480p": { w: 854, h: 480 }, "720p": { w: 1280, h: 720 }, "1080p": { w: 1920, h: 1080 } }[resolution] || { w: 1280, h: 720 };
       const COLORS = ["navy", "darkgreen", "maroon", "purple", "teal", "olive"];
       clipsOverride = stills.map((item) => {
@@ -361,7 +364,7 @@ async function main() {
     const clips = clipsOverride || await pool(stills, concurrency, async (item) => {
       const shot = item.shot;
       const mp4 = join(work, `clip${item.i + 1}.mp4`);
-      const base = ["--duration", String(shotDur[item.i]), "--resolution", resolution, "--out", mp4, ...keyArgs];
+      const base = ["--duration", String(shotDur[item.i]), "--resolution", resolution, "--out", mp4];
       const promptArgs = (i2v && item.png)
         ? ["--prompt", String(shot.motion || shot.image).trim(), "--image", item.png]
         : ["--prompt", [style, shot.image, shot.motion].filter(Boolean).join("，")];
@@ -370,6 +373,7 @@ async function main() {
         r = await runScript("gen-video.mjs", [...promptArgs, "--model", m, ...base]);
         if (r.ok) { if (m !== videoModel) logE(`  镜${item.i + 1} 兜底 ${m} ✓`); else logE(`  镜${item.i + 1} 片✓`); break; }
         logE(`  镜${item.i + 1} ${m} ✗ ${r.error || ""}`);
+        if (!r.can_change_model) break;
       }
       return r.ok ? { i: item.i, mp4: r.file || mp4 } : null;
     });
@@ -434,7 +438,7 @@ async function main() {
     if (bgmPrompt) {
       logE("【BGM】生成背景音乐…");
       const bgmOut = join(work, "bgm.mp3");
-      const r = await runScript("gen-bgm.mjs", ["--prompt", bgmPrompt, "--out", bgmOut, ...keyArgs]);
+      const r = await runScript("gen-bgm.mjs", ["--prompt", bgmPrompt, "--out", bgmOut]);
       if (!r.ok) fail("背景音乐生成失败：" + (r.error || "未知错误"));
       bgm = r.file || bgmOut;
       logE("  背景音乐 ✓");

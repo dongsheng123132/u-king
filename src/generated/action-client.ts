@@ -159,9 +159,9 @@ export const ACTION = {
   RUNTIME_READINESS_INSPECT: "runtime.readiness.inspect",
   /** Report every bundled skill pack with a one-line summary and how many tool directories currently hold it. `installed` means the folder is really on disk, not that we once called install. */
   RUNTIME_SKILLPACK_INSPECT: "runtime.skillpack.inspect",
-  /** Export the bundled skill packs and copy them into each detected tool's skills directory. Pass `name` to install just one pack (the reverse of runtime.skillpack.uninstall); omit it to sync all. Scripts carry no keys; they read ~/.uking/device.json at runtime. */
+  /** Install one bundled skill pack in detected tools. With no name, install uking-aigc for images, video, songs and background music. Return the local export separately from tool installs. Scripts read the device wallet locally. */
   RUNTIME_SKILLPACK_INSTALL: "runtime.skillpack.install",
-  /** Delete a single bundled skill pack from every tool's skills directory (current and legacy locations). Only U-King's own packs can be removed; unknown names are rejected rather than glob-matched. */
+  /** Delete a single bundled skill pack from every tool's skills directory (current and legacy locations). Custom copies move to the local skill backup folder. Unknown names are rejected. */
   RUNTIME_SKILLPACK_UNINSTALL: "runtime.skillpack.uninstall",
   /** Probe node / npm / claude / codex / git plus desktop apps and the portable runtime. Reads only. */
   RUNTIME_STACK_INSPECT: "runtime.stack.inspect",

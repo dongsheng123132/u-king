@@ -2,7 +2,7 @@
  * 接入指南 —— 告诉用户怎么把「虾盘云」内置 Key 配到任意第三方平台/工具。
  *
  * 一个 Key 调遍全球大模型：API 地址 + Key + 热门模型 + 各平台接入示例。
- * Key 一键复制（纯 Key / ClawX 导入串）。所有信息基于实测（2026-06-16）。
+ * 设备密钥只允许通过钱包卡片单独复制，配置说明和代码示例不含凭据。
  */
 import { useState } from "react";
 import { Check, CheckCircle2, ClipboardCopy, Copy, ExternalLink, FileText, Globe, KeyRound, Sparkles, Wallet } from "lucide-react";
@@ -16,7 +16,6 @@ import { XIAPAN_MODELS, IMAGE_MODELS, VIDEO_MODELS } from "./lib/models";
 // 国内镜像：裸 api.u-claw.org 国内 GFW SNI reset，客户机连不上（见 providers.rs/device.rs）。
 const BASE_OPENAI = "https://api.u-claw.org.cn/v1";
 const BASE_ANTHROPIC = "https://api.u-claw.org.cn";
-const RECHARGE = "https://u-claw.org.cn/recharge";
 
 /** 热门模型（2026-08-01 逐个真调 `/v1/chat/completions` 验过在线，不是照抄各家发布稿）。
  *
@@ -36,57 +35,19 @@ const HOT_MODELS: { id: string; tag: string }[] = [
   { id: "gpt-image-2.6-1k", tag: "画图" },
 ];
 
-/** 「复制配置文档」生成的 markdown —— 整段粘给任意 AI（ClawX/Claude/Codex/任意聊天框），
- *  它就能照着把自己配好。含：双格式地址 + Key + 全部模型 id 清单 + /v1/models 自发现 + 各工具示例。
- *  这是中转站的通行做法：把模型 id 都列出来，AI/用户照抄即可，不用猜。 */
-function buildConfigBlob(key: string): string {
-  const ids = XIAPAN_MODELS.flatMap((g) => g.items.map((m) => m.id));
-  const imgIds = IMAGE_MODELS.map((m) => m.id);
-  const videoIds = VIDEO_MODELS.map((m) => m.id);
+/** 通用模板可粘贴给其他 AI，不接受密钥参数。 */
+function buildConfigBlob(): string {
   return [
-    "请帮我把下面这个 AI API 接入当前工具（OpenAI 兼容，按量计费、余额永久有效）：",
-    "",
-    "## 接口地址",
-    `- OpenAI 兼容 Base URL（多数工具 / ClawX / Codex）：${BASE_OPENAI}`,
-    `- Anthropic 格式 Base URL（Claude Code 专用）：${BASE_ANTHROPIC}`,
-    `- API Key：${key}`,
-    "",
-    `## 可用模型（直接填模型名；完整清单可 GET ${BASE_OPENAI}/models 拉取）`,
-    `对话模型：${ids.join(", ")}`,
-    `画图模型：${imgIds.join(", ")}`,
-    `视频模型：${videoIds.join(", ")}`,
-    "",
-    "## 选哪个",
-    "- 日常最快最省：deepseek-flash",
-    "- 写代码 / 改 bug：claude-sonnet-5",
-    "- 综合最强：gpt-5.4",
-    "- 作图默认：gpt-image-2.6-1k",
-    "- 文生视频：doubao-seedance-2-0-mini-260615（火山 Seedance，中文好、国内直连）",
-    "- 图生视频 / 让图片动起来：也用 doubao-seedance-2-0-mini-260615（要更清晰换 doubao-seedance-2-0-fast-260128）",
-    "",
-    "## 接入示例",
-    `- ClawX / 多数工具：添加「OpenAI 兼容」供应商 → Base URL=${BASE_OPENAI} → Key=上面的 Key → 模型填上面任一。`,
-    `- Claude Code：设环境变量 ANTHROPIC_BASE_URL=${BASE_ANTHROPIC} 和 ANTHROPIC_AUTH_TOKEN=上面的 Key。`,
-    "",
-    "## 重要：作图 / 视频不是只填 API 就够",
-    "如果要让 ClawX/OpenClaw 自己会「画图、改图、生成视频、图生视频」，需要安装 U-King AIGC 技能包（SKILL.md + scripts），不是只记住上面的模型名。",
-    "在 U-King 里打开「AI 设置 → 账号 · 充值」→ 点「自动配好」会自动释放技能包；也可以打开「AI 技能包」页点「一键装进已装的 AI 工具」。",
-    "技能包常见位置：",
-    "- 主位置：~/.uking/skills/uking-aigc/",
-    "- ClawX / OpenClaw：~/.openclaw/skills/uking-aigc/",
-    "安装后重启 ClawX，再说「用 U-King AIGC 技能包画张图」或「把这张图做成 5 秒视频」。",
-    "",
-    "技能包命令示例：",
-    `- 文生图：node ~/.openclaw/skills/uking-aigc/scripts/gen-image.mjs --prompt "一只橘猫宇航员" --out cat.png --json`,
-    `- 图生视频：node ~/.openclaw/skills/uking-aigc/scripts/gen-video.mjs --prompt "让这张图动起来" --image input.png --out out.mp4 --json`,
-    "",
-    "## SkillHub 图片技能（ch12893719743826428329324）",
-    `- Base URL：${BASE_OPENAI}`,
-    `- Model：gpt-image-2.6-1k`,
-    "- API Type：openai",
-    "- 参考图：这个 SkillHub 技能走 OpenAI/GPT-Image 图片接口；视频不要用它，视频请用 U-King AIGC 的 gen-video.mjs。",
-    "",
-    `充值：${RECHARGE}`,
+    "# 虾盘云配置",
+    "请按我的工具给出接入步骤。密钥由我在本机的凭据设置中单独填写，请勿索取、读取或打印。",
+    `OpenAI 兼容地址为 ${BASE_OPENAI}`,
+    `Claude Code 的 ANTHROPIC_BASE_URL 为 ${BASE_ANTHROPIC}，ANTHROPIC_AUTH_TOKEN 从本机环境变量 XIAPAN_API_KEY 读取。`,
+    "以下为客户端自带的模型示例，使用前请核对账号可用模型和价格。",
+    `对话模型包括 ${XIAPAN_MODELS.flatMap((g) => g.items.map((m) => m.id)).join("、")}`,
+    `图片模型包括 ${IMAGE_MODELS.map((m) => m.id).join("、")}`,
+    `视频模型包括 ${VIDEO_MODELS.map((m) => m.id).join("、")}`,
+    "做歌、配乐、作图或生成视频，可在 U-King 的「AI 创作 → 音乐与技能」里安装 uking-aigc。",
+    "仅给出配置说明。提交付费生成请求前先征得我的同意。",
   ].join("\n");
 }
 
@@ -141,15 +102,14 @@ export function Guide({
   onUseOwnKey?: () => void;
 }) {
   const { t } = useI18n();
-  const key = deviceKey?.key ?? "你的Key";
   const charged = !!deviceKey?.charged;
   const [blobDone, setBlobDone] = useState(false);
 
   const copyBlob = async () => {
     try {
-      await navigator.clipboard.writeText(buildConfigBlob(deviceKey?.key ?? key));
+      await navigator.clipboard.writeText(buildConfigBlob());
       setBlobDone(true);
-      onToast(t("已复制配置串 —— 粘给任何 AI 即可"));
+      onToast(t("已复制配置说明，不含钱包密钥"));
       window.setTimeout(() => setBlobDone(false), 1800);
     } catch {
       onToast(t("复制失败"));
@@ -268,6 +228,7 @@ export function Guide({
             </button>
           )}
           <button
+            data-testid="copy-config-instructions"
             onClick={copyBlob}
             className="group relative min-w-0 flex items-start gap-3 rounded-card border border-white/[0.14] bg-bg-2/80 px-4 py-3.5 text-left hover:bg-white/[0.05] hover:border-white/[0.22] transition-colors"
           >
@@ -285,11 +246,11 @@ export function Guide({
                 </span>
               </span>
               <span className="block text-[11px] text-ink-3 leading-snug mt-0.5">
-                {t("点一下会")}<span className="text-ink-1 font-medium">{t("复制一段说明文字")}</span>{t("到剪贴板——里面是地址+Key+全部模型。粘到任意 AI 对话框（ClawX / 聊天框），它照着自己配。")}
+                {t("复制接口地址和模型清单，供 AI 帮你配置。密钥只在本机填写。")}
               </span>
               {/* 给客户一眼看出"复制的是文本"：缩略示意，不是真要读的内容 */}
               <span className="mt-1.5 block rounded-md bg-bg-0/70 border border-white/[0.06] px-2 py-1 font-mono text-[9.5px] text-ink-4 leading-tight truncate">
-                {t("# 虾盘云配置 · 地址 https://api.u-claw.org.cn/v1 · Key sk-… · 模型 deepseek-flash …")}
+                {t("# 虾盘云配置 · https://api.u-claw.org.cn/v1 · deepseek-flash …")}
               </span>
             </span>
           </button>
@@ -405,10 +366,10 @@ export function Guide({
         <div className="space-y-1.5">
           <div className="text-[12px] font-medium text-ink-1">{t("Claude Code（命令行）")}</div>
           <CodeBlock
-            text={`export ANTHROPIC_BASE_URL=${BASE_ANTHROPIC}\nexport ANTHROPIC_AUTH_TOKEN=${key}`}
+            text={`export ANTHROPIC_BASE_URL=${BASE_ANTHROPIC}\nexport ANTHROPIC_AUTH_TOKEN="$XIAPAN_API_KEY"`}
             onToast={onToast}
           />
-          <div className="text-[11px] text-ink-4">{t("提示：U-King「AI 设置 → 账号 · 充值」里点「自动配好」即可写入 ClawX / OpenClaw，不用手动填。")}</div>
+          <div className="text-[11px] text-ink-4">{t("此示例需要先在本机设置 XIAPAN_API_KEY。请勿把钱包密钥发到聊天框。")}</div>
         </div>
 
         <div className="space-y-1.5">

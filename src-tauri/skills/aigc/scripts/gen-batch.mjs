@@ -11,7 +11,7 @@ import { dirname, join, resolve } from "node:path";
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 // ── 参数解析（--flag value；--json/--quiet 布尔；--prompt 可重复成数组）──
-const BOOL = new Set(["json", "quiet"]);
+const BOOL = new Set(["json", "quiet", "dry-run", "help"]);
 const REPEAT = new Set(["prompt"]);
 function parseArgs(argv) {
   const out = { _: [] };
@@ -70,13 +70,13 @@ function runJob(job, idx) {
     if (job.n != null && job.type === "image") args.push("--n", String(job.n));
     if (job.duration != null && job.type === "video") args.push("--duration", String(job.duration));
     if (job.resolution && job.type === "video") args.push("--resolution", String(job.resolution));
-    if (job.key) args.push("--key", String(job.key));
     if (job.retries != null && job.type === "video") args.push("--retries", String(job.retries));
     if (job.type === "video") { if (job.imgs[0]) args.push("--image", job.imgs[0]); }
     else for (const r of job.imgs) args.push("--ref", r);
 
     logE(`[${idx + 1}] ${job.type} 启动：${job.prompt.slice(0, 40)}…`);
-    const child = spawn(process.execPath, args, { windowsHide: true });
+    const env = job.key ? { ...process.env, XIAPAN_API_KEY: String(job.key) } : process.env;
+    const child = spawn(process.execPath, args, { env, windowsHide: true, timeout: 45 * 60_000 });
     let so = "", se = "";
     child.stdout.on("data", (d) => (so += d));
     child.stderr.on("data", (d) => (se += d));
@@ -108,10 +108,10 @@ async function pool(items, k, fn) {
 function main() {
   const args = parseArgs(process.argv.slice(2));
   QUIET = !!args.quiet; JSONMODE = !!args.json;
+  if (args.help || process.argv.includes("-h")) { console.log("node gen-batch.mjs --jobs <任务文件> 或 --prompt <描述> [--type video] [--dry-run] [--json]"); return; }
 
   const concurrency = Math.max(1, parseInt(args.concurrency, 10) || 3);
   const outdir = resolve(typeof args.outdir === "string" ? args.outdir : `./uking-batch-${Date.now()}`);
-  try { mkdirSync(outdir, { recursive: true }); } catch {}
 
   // 两种喂法：① --jobs jobs.json（每条完整 job）；② --prompt 重复 + --type/--model（同款批量）
   let rawJobs = [];
@@ -131,6 +131,11 @@ function main() {
   if (rawJobs.length > 64) fail("一次最多 64 个任务（避免把额度一次跑空）", 2);
 
   const jobs = rawJobs.map((j, i) => normJob(j, i, outdir, typeof args.key === "string" ? args.key : undefined));
+  if (args["dry-run"]) {
+    console.log(JSON.stringify({ ok: true, dry_run: true, jobs: jobs.map(({ type, out }) => ({ type, out })) }));
+    return;
+  }
+  mkdirSync(outdir, { recursive: true });
   logE(`共 ${jobs.length} 个任务，并发 ${concurrency}，输出目录 ${outdir}`);
 
   pool(jobs, concurrency, runJob).then((results) => {

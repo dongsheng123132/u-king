@@ -68,6 +68,7 @@ const NAV_ALIAS: Partial<Record<TabId, TabId>> = {
   draw: "create",
   qrmerge: "create",
   video: "create",
+  skillpack: "create",
   advanced: "toolhub",
   usbgenie: "toolhub",
   // 2b：「装机 · 体检」(myai) 降为「我的 AI」的子页「体检 · 升级」，装机向导 (setup) 本来就是
@@ -110,7 +111,7 @@ const NAV_ALIAS: Partial<Record<TabId, TabId>> = {
  */
 const CORE: NavItem[] = [
   { id: "workbench", label: "工作台", sub: "对话 · 终端 · 会话", icon: MessageSquare },
-  { id: "create", label: "AI 创作", sub: "作图 · 视频 · 海报二维码", icon: Palette },
+  { id: "create", label: "AI 创作", sub: "作图 · 视频 · 音乐与技能", icon: Palette },
   { id: "toolhub", label: "我的 AI", sub: "装好的 · 点一下用 · 省额度", icon: LayoutGrid },
   { id: "airuntime", label: "AI 优化大师", sub: "体检防翻车 · 省 Token", icon: Wand2 },
   { id: "manage", label: "AI 设置", sub: "换模型 · 充值 · 用量", icon: SlidersHorizontal },

@@ -3086,6 +3086,22 @@ pub fn codex_home_dir() -> PathBuf {
         .unwrap_or_else(|| user_home_dir().join(".codex"))
 }
 
+/// DSH 的真实 home。正常是 `~/.dsh`；用户显式设了 `DSH_HOME` 就必须跟它走。
+///
+/// 沙箱测试优先级更高，否则开发机 shell 里残留的 `DSH_HOME` 会让 selfcheck
+/// 越过 `UKING_TEST_HOME` 去改真配置。
+pub(crate) fn dsh_home_dir() -> PathBuf {
+    if std::env::var("UKING_TEST_HOME").map(|v| !v.is_empty()).unwrap_or(false) {
+        return user_home_dir().join(".dsh");
+    }
+    std::env::var("DSH_HOME")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_home_dir().join(".dsh"))
+}
+
 pub fn hermes_config_dir() -> PathBuf {
     // 沙箱优先（开发机校验时不碰真实配置）。这条是我们自己的，不属于 Hermes 的解析顺序。
     if let Ok(t) = std::env::var("UKING_TEST_HOME") {

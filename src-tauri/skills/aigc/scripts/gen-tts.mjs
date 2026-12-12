@@ -8,12 +8,14 @@
 //   node scripts/gen-tts.mjs --text "你好，欢迎来到虾盘云" --voice Cherry --out hello.mp3 --json
 //   node scripts/gen-tts.mjs --list-voices --json
 //   echo "很长的旁白…" | node scripts/gen-tts.mjs --out narration.mp3
+import { BASE, curlResult, resolveKey } from "./xiapan-http.mjs";
+import { apiError } from "./xiapan-api.mjs";
+import { saveMedia } from "./xiapan-files.mjs";
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, statSync, mkdtempSync, rmSync, mkdirSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 
-const BASE = "https://api.u-claw.org.cn";
 const SPEECH_URL = BASE + "/v1/audio/speech";
 const DEFAULT_MODEL = "minimax-speech-2.8-turbo";
 const DEFAULT_VOICE = "female-tianmei";
@@ -26,7 +28,7 @@ const VERIFIED_VOICES = ["female-tianmei", "male-qn-qingse"];
 // MiniMax 官方音色名；除上面两项外尚未在本通道逐一验过，不能向调用方承诺可用。
 const UNVERIFIED_OFFICIAL_VOICES = ["female-shaonv", "female-yujie", "female-chengshu", "female-mengwa", "male-qn-jingying", "male-qn-badao", "male-qn-daxuesheng"];
 
-const BOOL = new Set(["json", "quiet", "list-voices"]);
+const BOOL = new Set(["json", "quiet", "dry-run", "help", "list-voices"]);
 function parseArgs(argv) {
   const out = { _: [] };
   for (let i = 0; i < argv.length; i++) {
@@ -38,16 +40,6 @@ function parseArgs(argv) {
     } else out._.push(a);
   }
   return out;
-}
-
-function resolveKey(args) {
-  if (args.key && args.key !== true) return String(args.key);
-  if (process.env.XIAPAN_API_KEY) return process.env.XIAPAN_API_KEY;
-  try {
-    const j = JSON.parse(readFileSync(join(homedir(), ".uking", "device.json"), "utf8"));
-    if (j && j.key) return j.key;
-  } catch {}
-  return "";
 }
 
 let QUIET = false, JSONMODE = false;
@@ -70,7 +62,7 @@ function fail(msg, code = 1) {
 function normalizeOut(p) {
   let s = String(p);
   const m = s.match(/^\/([A-Za-z])\/(.*)$/);
-  if (m) s = m[1].toUpperCase() + ":\\" + m[2].replace(/\//g, "\\");
+  if (m && process.platform === "win32") s = m[1].toUpperCase() + ":\\" + m[2].replace(/\//g, "\\");
   const abs = resolve(s);
   try { mkdirSync(dirname(abs), { recursive: true }); } catch {}
   return abs;
@@ -82,13 +74,6 @@ function hasCurl() {
 function isMp3(buf) {
   return buf.length >= 3 && (buf.subarray(0, 3).equals(Buffer.from("ID3"))
     || (buf[0] === 0xff && (buf[1] === 0xfb || buf[1] === 0xf3 || buf[1] === 0xf2)));
-}
-function errorFromBody(buf) {
-  const text = buf.toString("utf8").trim();
-  try {
-    const j = JSON.parse(text);
-    return j?.error?.message || j?.message || JSON.stringify(j);
-  } catch { return text.replace(/\s+/g, " ").slice(0, 280) || "响应不是 MP3"; }
 }
 function billableChars(text) {
   let count = 0;
@@ -107,16 +92,14 @@ function synthesize({ key, model, input, voice, out }) {
   const body = join(dir, "body.json");
   try {
     writeFileSync(body, JSON.stringify({ model, input, voice }));
-    const r = spawnSync("curl", ["-sS", "-L", "-m", String(Math.ceil(GEN_TIMEOUT_MS / 1000)),
-      "--http1.1", "--noproxy", "*",
-      "-X", "POST", SPEECH_URL, "-H", `Authorization: Bearer ${key}`, "-H", "Content-Type: application/json",
-      "--data", `@${body}`, "-o", out, "-w", "%{http_code}\n%{content_type}"],
-    { timeout: GEN_TIMEOUT_MS + 5000, encoding: "utf8" });
-    if (r.error) { const e = new Error(`语音服务进程异常：${r.error.message || r.error}`); e.error_type = "network"; e.retriable = true; e.charge_state = "unknown"; throw e; }
+    const r = curlResult(SPEECH_URL, key, ["--http1.1", "-X", "POST", "-H", "Content-Type: application/json",
+      "--data", `@${body}`, "--max-filesize", "134217728", "-o", out, "-w", "%{http_code}\n%{content_type}"], GEN_TIMEOUT_MS);
+    if (r.error) throw Object.assign(new Error("语音服务请求未完成。请先核对订单。"),
+      { error_type: "network", retriable: false, charge_state: "unknown" });
     const [status = "", contentType = ""] = String(r.stdout || "").trim().split(/\r?\n/);
     if (r.status !== 0) {
       const code = r.status;
-      const e = new Error(`语音服务连接失败（curl 退出码 ${code}）：${String(r.stderr || "").trim().slice(0, 240)}`);
+      const e = new Error(`语音服务连接失败（curl 退出码 ${code}）`);
       e.http_status = 0;
       if ([5, 6, 7, 35].includes(code)) { e.error_type = "network"; e.retriable = true; e.charge_state = "not_charged"; }
       else if ([28, 52, 56].includes(code)) { e.error_type = "unknown"; e.retriable = false; e.charge_state = "unknown"; }
@@ -125,14 +108,16 @@ function synthesize({ key, model, input, voice, out }) {
     }
     let bytes = Buffer.alloc(0);
     try { bytes = readFileSync(out); } catch {}
-    if (!/^2\d\d$/.test(status) || !isMp3(bytes)) {
-      const body = errorFromBody(bytes);
-      const e = new Error(`语音合成失败（HTTP ${status || "?"}，${contentType || "未知类型"}）：${body}`);
+    if (!/^2\d\d$/.test(status) || /html|json|^text\//i.test(contentType) || !isMp3(bytes)) {
+      let response;
+      try { response = JSON.parse(bytes.toString("utf8")); } catch {}
+      const e = apiError(response, Number(status));
+      if (/^2\d\d$/.test(status)) e.message = "未收到有效语音文件，请先核对订单。";
       e.http_status = parseInt(status, 10) || 0;
       const sc = e.http_status;
       if (sc === 400) { e.error_type = "bad_request"; e.retriable = false; e.charge_state = "not_charged"; }
       else if (sc === 401 || sc === 402 || sc === 403) { e.error_type = sc === 402 ? "quota" : "auth"; e.retriable = false; e.charge_state = "not_charged"; }
-      else if (sc >= 500 || /已退款|自动退回/i.test(body)) { e.error_type = "upstream_error"; e.retriable = true; e.charge_state = "charged_refunded"; }
+      else if (/已退款|已自动退回/i.test(response?.error?.message || response?.message || "")) { e.error_type = "upstream_error"; e.retriable = true; e.charge_state = "charged_refunded"; }
       else { e.error_type = "upstream_error"; e.retriable = false; e.charge_state = "unknown"; }
       throw e;
     }
@@ -142,6 +127,7 @@ function synthesize({ key, model, input, voice, out }) {
 function main() {
   const args = parseArgs(process.argv.slice(2));
   QUIET = !!args.quiet; JSONMODE = !!args.json;
+  if (args.help || process.argv.includes("-h")) { console.log("node gen-tts.mjs --text <文字> [--voice <音色>] [--dry-run] [--json]"); return; }
   if (args["list-voices"]) {
     done({ ok: true, model: DEFAULT_MODEL, voices: VERIFIED_VOICES,
       aliases: VOICE_ALIASES, unverified_official_voices: UNVERIFIED_OFFICIAL_VOICES });
@@ -157,20 +143,20 @@ function main() {
   if (charged > MAX_BILLABLE_CHARS)
     fail(`文本计费字符超限（${charged} > ${MAX_BILLABLE_CHARS}；汉字按 2、其他按 1 计）`, 2);
 
+  if (args["dry-run"]) { console.log(JSON.stringify({ ok: true, dry_run: true, kind: "tts", billable_chars: charged })); return; }
   const key = resolveKey(args);
-  if (!key) fail("找不到 API Key（--key / XIAPAN_API_KEY / ~/.uking/device.json）", 2);
   if (!hasCurl()) fail("语音合成需要系统 curl（Win10+ 自带）。装好 curl 后重试。", 1);
   const model = (typeof args.model === "string" && args.model) || DEFAULT_MODEL;
   const requestedVoice = (typeof args.voice === "string" && args.voice) || DEFAULT_VOICE;
   const voice = VOICE_ALIASES[requestedVoice] || (VERIFIED_VOICES.includes(requestedVoice) ? requestedVoice : DEFAULT_VOICE);
   if (voice !== requestedVoice) logE(`音色 ${requestedVoice} 未验证或为旧名，已映射/回退为 ${voice}`);
-  const out = normalizeOut((typeof args.out === "string" && args.out) || `./uking-tts-${Date.now()}.mp3`);
+  const target = normalizeOut((typeof args.out === "string" && args.out) || `./uking-tts-${Date.now()}.mp3`);
 
   const t0 = Date.now();
-  try { synthesize({ key, model, input: text, voice, out }); } catch (e) { fail(e); }
+  const out = saveMedia(target, "audio", temp => synthesize({ key, model, input: text, voice, out: temp }));
   let bytes = 0; try { bytes = statSync(out).size; } catch {}
   if (bytes < 3) fail("语音合成结果异常（文件为空）");
   done({ ok: true, file: resolve(out), model, voice, chars: text.length, billable_chars: charged,
     bytes, duration: durationOf(out), elapsed: ((Date.now() - t0) / 1000).toFixed(1) + "s" });
 }
-main();
+try { main(); } catch (e) { fail(e, e.exitCode || 1); }

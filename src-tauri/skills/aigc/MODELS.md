@@ -1,58 +1,15 @@
-# 模型选型手册（全球最强 · 2026-07）
+# 创作脚本与模型
 
-> 这份是**选型指南**——「哪个活该用哪个模型 + 挂了切谁」。
-> **真相源永远是 `node scripts/list-models.mjs`**（实时拉 `/v1/models`，看当前真正能调的）。
-> 本文标 ✅=现在就能调、🔜=待服务端加渠道后自动出现在 list-models 里（无需改技能包/发版）。
-> 用 `--model <id>` 把首选换成任意 id；**挂了别硬刚同一个，按下面的「替补链」自动降级**。
+这是随包提供的默认参数。用 `node scripts/list-models.mjs --json` 查询当前账户能看到的模型。可用性和价格会变化，调用前核对模型名称和预算。切换模型可能新建计费任务。
 
-## 🖼️ 图像（gen-image.mjs）
-| 档位 | 模型 id | 什么时候用 |
-|------|---------|-----------|
-| 首选·通用 | `gpt-image-2` ✅ | 改图/文字渲染/多图融合最稳，默认就它 |
-| 首选·极致画质 | `google/gemini-3-pro-image`（Nano Banana Pro）🔜 | 4K、多模态推理编辑最强 |
-| 国产·强 | `seedream-4-0` ✅ / `doubao-seedream-4-0-250828` ✅ | 国产最强、18 种比例，国内快 |
-| 写实/质感 | `black-forest-labs/flux.2-pro` 🔜 | 商业写实、材质顶级 |
-| 快省 | `wanx2.1-t2i-turbo` ✅ | 便宜批量 |
+| 需要做什么 | 脚本 | 默认设置 |
+|---|---|---|
+| 文字作图、参考图编辑 | `gen-image.mjs` | `gpt-image-2`。文生图可选 1 至 4 张，参考图用 `--ref` |
+| 文生视频、图生视频 | `gen-video.mjs` | `doubao-seedance-2-0-mini-260615`，默认 5 秒、480p。时长范围 5 至 15 秒，分辨率可选 480p、720p 或 1080p |
+| 歌曲、歌词成曲 | `gen-music.mjs` | `suno_music`，默认 `--mv chirp-v5-5`。同一单可能返回多首，以下载到的作品为准 |
+| 云端写歌词 | `gen-music.mjs --gen-lyrics` | `suno_lyrics`。本地拟稿无需调用 |
+| 纯配乐 | `gen-bgm.mjs` | `minimax-music-v2.6` |
+| 配音 | `gen-tts.mjs` | `minimax-speech-2.8-turbo`，默认音色 `female-tianmei`，用 `--list-voices` 查音色 |
+| 转写 | `gen-asr.mjs` | `qwen3-omni-flash`，需要本机 FFmpeg |
 
-**替补链**：`gpt-image-2` → `seedream-4-0` → `doubao-seedream-4-0-250828`（换渠道，避开单一上游欠费）。
-> ⚠️ `--size` 只填 `宽x高` 像素（`1024x1024`），别填 `16:9`。带字的海报先出背景图再叠字。
-
-## 🎬 视频（gen-video.mjs）
-| 档位 | 模型 id | 什么时候用 |
-|------|---------|-----------|
-| 首选·综合最强 | `google/veo-3.1` 🔜 | 4K + 原生 48kHz 音频，成片天花板（贵）|
-| 首选·带音效图生视频 | `grok-imagine` 🔜 | 图生视频**自带同步音效/对白** |
-| 性价比·运动 | 可灵 `kling-3.0` 🔜 | 人物动作/运镜最强，性价比高 |
-| 国产·长视频角色一致 | `doubao-seedance-2-0-260128` ✅（+mini/fast 档）| 已有 Ark，多镜头人物不换脸 |
-| 快省 | `doubao-seedance-2-0-mini-260615` ✅（默认）| 日常短视频/表情包 |
-
-**替补链**：`doubao-seedance-2-0-fast-260128` → `mini` → `veo-3.1`（成片要音频时首选 veo/grok）。
-> ⚠️ 别新建 Sora 2 管线——OpenAI 已确认 **2026-09-24 API 停服**。
-
-## 🎙️ 配音 / 人声克隆（gen-tts.mjs · gen-voiceclone.mjs🔜）
-| 档位 | 模型 | 什么时候用 |
-|------|------|-----------|
-| 预设配音·现役 | `gpt-4o-mini-tts` ✅（6 音色）| 已有，旁白/漫剧配音够用 |
-| 预设配音·榜首性价比 | `gemini-3.1-flash-tts` 🔜 | 70+ 语言 + `[whispers]/[laughs]` 情感标签 |
-| 人声克隆·天花板 | ElevenLabs v3 + IVC 🔜 | 音质/相似度最强，商用清晰（海外专线）|
-| 人声克隆·国产 | 火山声音复刻 2.0 🔜 | 跟 Seedance 同厂，国内快（**先加这个**）|
-| 人声克隆·性价比 | Fish Audio S2 Pro 🔜 | $15/1M，开源可自托管 |
-| 人声克隆·多语种便宜 | MiniMax speech 2.6 🔜 | 10s 克隆，50+ 语言 |
-
-> 克隆是「传参考音→出音色 id→合成」两步；服务端加克隆代理后走 `gen-voiceclone.mjs`，客户端只认统一 key，参考音在本地。
-
-## 🎵 音乐（gen-music.mjs · gen-bgm.mjs · 需专线，OpenRouter 不含音乐）
-| 档位 | 模型 | 什么时候用 |
-|------|------|-----------|
-| 带人声整曲·现役 | `suno_music` ✅（`gen-music.mjs`，一次出 2 首；歌词模式/描述模式/纯音乐）| 有歌词的完整歌曲 |
-| 背景配乐·现役 | `minimax-music-v2.6` ✅（`gen-bgm.mjs`）| 短视频/漫剧的无人声配乐 |
-| 商用授权最干净 | ElevenLabs Music 🔜 | 跟唱片公司合作，商用无忧 |
-| API-first 最快 | Google Lyria 3 Pro 🔜 | REST，纯 REST 快出 |
-| 背景纯音乐/BGM | Stable Audio / Mubert 🔜 | 短视频卡点 BGM |
-
-## 降级/路由铁律（写进调用逻辑）
-1. **默认调该模态首选**；报错先看 `list-models.mjs` 确认模型还在。
-2. **上游欠费/5xx/超时** → 按替补链换**下一个模型**（多半换了渠道），别对同一个死重试。
-3. **「余额不足」先分清**：是你的虾盘云钱包，还是上游渠道欠费（后者非客户的事，稍后重试或换模型即可）。
-4. 海外模型（veo/eleven/suno）走虾盘云 SG 中转，国内客户也能用；能用国产（seedance/kling/海螺/火山）就优先，国内更快更稳。
-5. **key 只认虾盘云统一 key**——所有 provider 的真 key 在服务端渠道里，客户端零配置、不外泄。
+歌曲版本用 `--mv`，其他支持选型的生成脚本用 `--model`。技能包支持的是表中对应的接口格式，仅在模型清单中出现并不能保证兼容该脚本。下载中断时用原任务号取回，避免为了下载而换模型。

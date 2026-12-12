@@ -40,7 +40,6 @@ import { UWorkspace } from "./opencodex/UWorkspace";
 import { WorkbenchProvider } from "./opencodex/store";
 import { ResumeSession, SessionJump } from "./opencodex/SessionJump";
 import { Sidebar, type TabId } from "./components/Sidebar";
-import { SkillPackList } from "./components/SkillPackList";
 import { ToolIcon } from "./components/ToolIcon";
 import { TUI_APPS, isTuiAppId } from "./opencodex/apps";
 import type { Engine } from "./opencodex/types";
@@ -190,7 +189,7 @@ export function App() {
   const [tab, setTab] = useState<TabId>("toolhub");
   const [detectingTools, setDetectingTools] = useState(true);
   // 「AI 创作」深链要落到哪个子页（作图 / 视频 / 海报二维码）。
-  const [createInitialSub, setCreateInitialSub] = useState<"draw" | "video" | "qrmerge">("draw");
+  const [createInitialSub, setCreateInitialSub] = useState<"draw" | "video" | "qrmerge" | "skillpack">("draw");
   // 旧 tab id 安全回退：外部 route_tab、书签、残留深链喂旧 id 时统一落到仍存在的页。
   // 旧 chat/termwb/maintenance 统一落工作台；localllm 落 AI 设置；draw/video/qrmerge 是 AI 创作的子页。
   useEffect(() => {
@@ -206,7 +205,7 @@ export function App() {
     };
     const next = LEGACY_TAB_FALLBACK[tab];
     if (next) setTab(next);
-    if (tab === "draw" || tab === "video" || tab === "qrmerge") {
+    if (tab === "draw" || tab === "video" || tab === "qrmerge" || tab === "skillpack") {
       setCreateInitialSub(tab);
       setTab("create");
     }
@@ -1248,8 +1247,14 @@ export function App() {
                 deviceKey={deviceKey}
                 onToast={flash}
                 onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)}
-                onGoSkillPack={() => setTab("skillpack")}
                 initialSub={createInitialSub}
+                skills={
+                  <div className="space-y-6">
+                    <SkillPack deviceKey={deviceKey} onToast={flash} onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)} />
+                    <div className="border-t border-white/[0.06]" />
+                    <Tutorial onGoMyAI={() => setTab("toolhub")} />
+                  </div>
+                }
               />
             ) : tab === "manage" ? (
               <Manager
@@ -1290,20 +1295,6 @@ export function App() {
                   </Suspense>
                 )}
               />
-            ) : tab === "skillpack" ? (
-              // 技能包页：一键装自带能力(作图/视频/协同) + 自带技能包逐包装/删清单 + 图文上手教程。
-              //
-              // 🔴 1.0.3 删掉了原来夹在中间的「技能市场」那一段（`Skills.tsx` + `Feed.tsx`）。
-              // 逐包装/删清单（`SkillPackList`，客户点名要的「能删」）曾挂在 U-Workspace 左栏的
-              // 「AI 专家」那一屏；2026-10-04 专家墙下线前先搬到这里，行为不变。
-              // `Tutorial` 没跟着删：它是给完全不懂的小白看的图文上手，`Skills.tsx` 是它**唯一**的挂载点，
-              // 一起删就成了静默移除新手引导 —— 所以直接挂在这里。
-              <div className="space-y-6">
-                <SkillPack deviceKey={deviceKey} onToast={flash} onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)} />
-                <SkillPackList onToast={flash} />
-                <div className="border-t border-white/[0.06]" />
-                <Tutorial onGoMyAI={() => setTab("toolhub")} />
-              </div>
             ) : tab === "airuntime" ? (
               <AiRuntime
                 onToast={flash}

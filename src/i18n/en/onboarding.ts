@@ -11,7 +11,7 @@ export const onboarding: Record<string, string> = {
   "已复制": "Copied",
   "复制失败": "Copy failed",
   "复制": "Copy",
-  "已复制配置串 —— 粘给任何 AI 即可": "Config text copied — just paste it to any AI",
+  "已复制配置说明，不含钱包密钥": "Setup instructions copied without your wallet key",
 
   // Top recharge section
   "虾盘云充值 · 免费装工具，充值用 AI": "Xiapan Cloud top-up · Install tools free, top up to use AI",
@@ -49,12 +49,9 @@ export const onboarding: Record<string, string> = {
   "一段文字": "A block of text",
   "② 复制配置文档": "② Copy config document",
   "进阶": "Advanced",
-  "点一下会": "One click ",
-  "复制一段说明文字": "copies a block of instructions",
-  "到剪贴板——里面是地址+Key+全部模型。粘到任意 AI 对话框（ClawX / 聊天框），它照着自己配。":
-    " to the clipboard — it contains the URL + key + all models. Paste it into any AI chat box (ClawX / a chat window) and it configures itself.",
-  "# 虾盘云配置 · 地址 https://api.u-claw.org.cn/v1 · Key sk-… · 模型 deepseek-flash …":
-    "# Xiapan Cloud config · URL https://api.u-claw.org.cn/v1 · Key sk-… · Model deepseek-flash …",
+  "复制接口地址和模型清单，供 AI 帮你配置。密钥只在本机填写。": "Copy the API addresses and model list for AI-assisted setup. Enter your key only on your device.",
+  "# 虾盘云配置 · https://api.u-claw.org.cn/v1 · deepseek-flash …":
+    "# Xiapan Cloud setup · https://api.u-claw.org.cn/v1 · deepseek-flash …",
 
   // Relay-station section
   "下面是进阶手动配置，普通用户不用看": "Below is advanced manual setup — regular users can skip it",
@@ -91,8 +88,8 @@ export const onboarding: Record<string, string> = {
   // Integration examples
   "③ 各平台接入示例": "③ Integration examples per platform",
   "Claude Code（命令行）": "Claude Code (command line)",
-  "提示：U-King「AI 设置 → 账号 · 充值」里点「自动配好」即可写入 ClawX / OpenClaw，不用手动填。":
-    "Tip: in U-King’s “AI Settings → Account · Top up”, click “Auto-configure” to write it into ClawX / OpenClaw — no manual entry needed.",
+  "此示例需要先在本机设置 XIAPAN_API_KEY。请勿把钱包密钥发到聊天框。":
+    "Set XIAPAN_API_KEY locally before using this example. Keep your wallet key out of chat.",
   "Codex（~/.codex/config.toml）": "Codex (~/.codex/config.toml)",
   "ClawX / 其它 OpenAI 兼容工具": "ClawX / other OpenAI-compatible tools",
   "添加供应商 → 接入模式选「纯 API / OpenAI 兼容」→ Base URL 填":

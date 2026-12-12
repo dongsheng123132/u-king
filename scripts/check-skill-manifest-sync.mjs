@@ -44,18 +44,18 @@ console.log(`热下发（部署到服务器）: v${vb}`);
 let bad = 0;
 
 // 🔴 AIGC 客户机实际拿的是 skillpack.rs 里的 include_str! 表，不是仓库的源目录。
-// 新增 gen-*.mjs 却忘记进表时，开发机脚本仍能跑、客户机调用必 ENOENT（gen-bgm 曾真实漏过）。
+// 新增脚本或其共用模块 却忘记进表时，开发机脚本仍能跑、客户机调用必 ENOENT（gen-bgm 曾真实漏过）。
 // 这条进 pnpm build，直接比较源目录与 AIGC include 清单，不让遗漏等到客户机才暴露。
 const skillpack = readFileSync("src-tauri/src/skillpack.rs", "utf8");
 const generatorFiles = readdirSync("src-tauri/skills/aigc/scripts")
-  .filter((name) => /^gen-.*\.mjs$/.test(name))
+  .filter((name) => /^.+\.mjs$/.test(name))
   .map((name) => `scripts/${name}`)
   .sort();
-const includedGenerators = [...skillpack.matchAll(/\("(scripts\/gen-[^"]+\.mjs)",\s*include_str!\("\.\.\/skills\/aigc\/scripts\/[^"\n]+"\)\)/g)]
+const includedGenerators = [...skillpack.matchAll(/\("(scripts\/[^"]+\.mjs)",\s*include_str!\("\.\.\/skills\/aigc\/\1"\)\)/g)]
   .map((match) => match[1])
   .sort();
 if (JSON.stringify(generatorFiles) !== JSON.stringify(includedGenerators)) {
-  console.error(`\n❌ AIGC 的 gen-*.mjs 源目录与 skillpack include 清单不一致。`);
+  console.error(`\n❌ AIGC 的 *.mjs 源目录与 skillpack include 清单不一致。`);
   console.error(`   源目录: ${generatorFiles.join(", ")}`);
   console.error(`   清单:   ${includedGenerators.join(", ")}`);
   bad++;

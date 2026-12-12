@@ -1194,21 +1194,7 @@ fn codex_dir() -> PathBuf {
     config_home().join(".codex")
 }
 
-/// DSH 的真实 home。正常是 `~/.dsh`；用户显式设了 `DSH_HOME` 就必须跟它走。
-///
-/// 沙箱测试优先级更高，否则开发机 shell 里残留的 `DSH_HOME` 会让 selfcheck
-/// 越过 `UKING_TEST_HOME` 去改真配置。
-fn dsh_dir() -> PathBuf {
-    if std::env::var("UKING_TEST_HOME").map(|v| !v.is_empty()).unwrap_or(false) {
-        return config_home().join(".dsh");
-    }
-    std::env::var("DSH_HOME")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| config_home().join(".dsh"))
-}
+use crate::installer::dsh_home_dir as dsh_dir;
 
 /// 原子写文件:写到同目录临时文件再 rename 覆盖目标。
 /// 防"写到一半进程崩/断电 → 配置半截损坏"(对齐 cc-switch 的 atomic_write，

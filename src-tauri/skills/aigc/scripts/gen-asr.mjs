@@ -14,12 +14,14 @@
 // ⚠️ 它给的是**纯文本，没有逐句时间戳**（Omni 是理解模型不是对齐模型）。
 //    要做漫剧字幕别用它 —— 字幕应该来自剧本（你本来就知道每句话是什么、配音多长），
 //    从 ASR 反推时间戳是把确定的事变成不确定的。ASR 的位置是「转写别人给的音视频」。
+import { BASE, curlResult, resolveKey } from "./xiapan-http.mjs";
+import { apiError } from "./xiapan-api.mjs";
+import { publish, staging } from "./xiapan-files.mjs";
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, statSync, mkdtempSync, rmSync, mkdirSync, existsSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve, dirname, extname } from "node:path";
 
-const BASE = "https://api.u-claw.org.cn";
 const CHAT_URL = BASE + "/v1/chat/completions";
 const REQ_TIMEOUT_MS = 240000;
 const DEFAULT_MODEL = "qwen3-omni-flash";
@@ -28,7 +30,7 @@ const SEG_SECONDS = 120;
 // 直接能当 input_audio 传的容器；其余（含所有视频）一律先用 ffmpeg 抽成 mp3。
 const AUDIO_OK = new Set([".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"]);
 
-const BOOL = new Set(["json", "quiet"]);
+const BOOL = new Set(["json", "quiet", "dry-run", "help"]);
 function parseArgs(argv) {
   const out = { _: [] };
   for (let i = 0; i < argv.length; i++) {
@@ -40,16 +42,6 @@ function parseArgs(argv) {
     } else out._.push(a);
   }
   return out;
-}
-
-function resolveKey(args) {
-  if (args.key && args.key !== true) return String(args.key);
-  if (process.env.XIAPAN_API_KEY) return process.env.XIAPAN_API_KEY;
-  try {
-    const j = JSON.parse(readFileSync(join(homedir(), ".uking", "device.json"), "utf8"));
-    if (j && j.key) return j.key;
-  } catch {}
-  return "";
 }
 
 let QUIET = false, JSONMODE = false;
@@ -72,7 +64,7 @@ function has(bin) {
 function normalizePath(p) {
   let s = String(p);
   const m = s.match(/^\/([A-Za-z])\/(.*)$/);
-  if (m) s = m[1].toUpperCase() + ":\\" + m[2].replace(/\//g, "\\");
+  if (m && process.platform === "win32") s = m[1].toUpperCase() + ":\\" + m[2].replace(/\//g, "\\");
   return resolve(s);
 }
 
@@ -125,33 +117,27 @@ function transcribeOne(mp3, { key, model, prompt }) {
     }],
   }));
   try {
-    const r = spawnSync("curl",
-      ["-sS", "-m", String(Math.ceil(REQ_TIMEOUT_MS / 1000)), "-X", "POST", CHAT_URL,
-        "-H", `Authorization: Bearer ${key}`, "-H", "Content-Type: application/json",
-        "--data", `@${bf}`, "-o", rf],
-      { timeout: REQ_TIMEOUT_MS + 5000, encoding: "utf8" });
-    if (r.error) throw r.error;
-    // curl 非 0 退出时 -o 只留空文件 —— 必须看退出码，否则「没连上」会被误报成「转写为空」。
-    if (r.status !== 0) {
-      const err = String(r.stderr || "").trim().slice(0, 200);
-      throw new Error(`转写服务连接失败（curl 退出码 ${r.status}）：${err || "无法连接 api.u-claw.org.cn，检查网络/代理后重试"}`);
-    }
+    const r = curlResult(CHAT_URL, key, ["-X", "POST", "-H", "Content-Type: application/json",
+      "--data", `@${bf}`, "--max-filesize", "16777216", "-o", rf, "-w", "%{http_code}"], REQ_TIMEOUT_MS);
+    if (r.error || r.status !== 0) throw new Error("转写服务连接未完成，请先核对订单。");
     const body = readFileSync(rf, "utf8");
-    let text = "", errMsg = "";
+    let json;
+    try { json = JSON.parse(body); } catch {}
+    if (!/^2\d\d$/.test(r.stdout.trim()) || json?.error) throw apiError(json, Number(r.stdout));
+    const direct = json?.choices?.[0]?.message?.content;
+    if (typeof direct === "string" && direct.trim()) return direct.trim();
+    let text = "";
     for (const line of body.split(/\r?\n/)) {
       if (!line.startsWith("data:")) continue;
       const payload = line.slice(5).trim();
       if (!payload || payload === "[DONE]") continue;
       let j = null;
       try { j = JSON.parse(payload); } catch { continue; }
-      if (j && j.error) { errMsg = j.error.message || JSON.stringify(j.error); continue; }
+      if (j?.error) throw apiError(j);
       const c = j && j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
       if (typeof c === "string") text += c;
     }
-    if (!text.trim()) {
-      if (errMsg) throw new Error("转写失败：" + errMsg.slice(0, 300));
-      throw new Error("转写失败：响应里没有文本 —— " + body.replace(/\s+/g, " ").slice(0, 250));
-    }
+    if (!text.trim()) throw new Error("转写服务没有返回文本，请检查音轨。");
     return text.trim();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
@@ -159,14 +145,15 @@ function transcribeOne(mp3, { key, model, prompt }) {
 function main() {
   const args = parseArgs(process.argv.slice(2));
   QUIET = !!args.quiet; JSONMODE = !!args.json;
+  if (args.help || process.argv.includes("-h")) { console.log("node gen-asr.mjs --in <音频或视频文件> [--dry-run] [--json]"); return; }
 
   const inRaw = (typeof args.in === "string" && args.in) || (typeof args.input === "string" && args.input) || args._[0];
   if (!inRaw) fail("缺少输入（--in 录音.mp3 / 视频.mp4）", 2);
   const src = normalizePath(inRaw);
   if (!existsSync(src)) fail(`找不到输入文件：${src}`, 2);
 
+  if (args["dry-run"]) { console.log(JSON.stringify({ ok: true, dry_run: true, kind: "asr", input: src })); return; }
   const key = resolveKey(args);
-  if (!key) fail("找不到 API Key（--key / XIAPAN_API_KEY / ~/.uking/device.json）", 2);
   const model = (typeof args.model === "string" && args.model) || DEFAULT_MODEL;
   const prompt = typeof args.prompt === "string" ? args.prompt : "";
   if (!has("curl")) fail("转写需要系统 curl（Win10+ 自带）。", 1);
@@ -201,8 +188,12 @@ function main() {
     if (typeof args.out === "string") {
       const out = normalizePath(args.out);
       try { mkdirSync(dirname(out), { recursive: true }); } catch {}
-      writeFileSync(out, text, "utf8");
-      result.file = out;
+      const dir = staging(out);
+      try {
+        const file = join(dir, "transcript.txt");
+        writeFileSync(file, text, { mode: 0o600 });
+        result.file = publish(file, out);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
     }
   } catch (e) {
     errored = e;
@@ -212,4 +203,4 @@ function main() {
   if (errored) fail(errored);
   done(result);
 }
-main();
+try { main(); } catch (e) { fail(e, e.exitCode || 1); }

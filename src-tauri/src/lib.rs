@@ -2562,41 +2562,32 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
         actions::write(
             actions::SKILLPACK_INSTALL,
             "Install U-King's skill packs into the installed AI tools",
-            "Export the bundled skill packs and copy them into each detected tool's skills directory. Pass `name` to install just one pack (the reverse of runtime.skillpack.uninstall); omit it to sync all. Scripts carry no keys; they read ~/.uking/device.json at runtime.",
+            "Install one bundled skill pack in detected tools. With no name, install uking-aigc for images, video, songs and background music. Return the local export separately from tool installs. Scripts read the device wallet locally.",
             120_000,
             "required",
-            serde_json::json!({ "name": { "type": "string", "description": "Optional. Install only this pack, e.g. uking-ppt. Omit to sync all packs." } }),
+            serde_json::json!({ "name": { "type": "string", "description": "Optional pack name, e.g. uking-ppt. Defaults to uking-aigc." } }),
             &[],
-            &["default_dir", "installed"],
+            &["default_dir", "installed", "local_only"],
             |_, input, _| {
-                // 带 name = 只装这一个（按包卸载的反面）；不带 = 老按钮「一键装进已装的 AI 工具」。
-                if let Some(name) = input.get("name").and_then(|v| v.as_str()) {
-                    let dirs = skillpack::install_pack(name)?;
-                    return Ok(serde_json::json!({ "default_dir": dirs.first().cloned().unwrap_or_default(), "installed": dirs }));
-                }
-                // 🔴 2026-10-22：开箱默认包已归零（DEFAULT_PACKS 为空），**不能再走
-                // `install_into_tools()`** —— 那会「说装好了、实际一个都没铺」。这个按钮的业务
-                // 含义本来就是「显式装 AIGC 包（作图/视频）」；显式安装走 `install_pack`，
-                // 会记进 `skills-user.json`，启动清理时不删。
-                let dirs = skillpack::install_pack("uking-aigc")?;
-                let default_dir = skillpack::export_to(None)?;
+                let named = input.get("name").and_then(|v| v.as_str());
+                let dirs = skillpack::install_pack(named.unwrap_or("uking-aigc"))?;
+                let default_dir = dirs.first().cloned().unwrap_or_default();
                 let targets = skillpack::skill_targets();
-                let installed: Vec<serde_json::Value> = dirs
-                    .into_iter()
-                    .map(|path| {
-                        let parent = std::path::Path::new(&path).parent().map(|p| p.to_path_buf());
-                        let tool = targets
-                            .iter()
-                            .find(|t| Some(t.parent.clone()) == parent)
-                            .map(|t| t.label.to_string())
-                            .unwrap_or_else(|| "~/.uking/skills".to_string());
-                        serde_json::json!({ "tool": tool, "path": path, "experimental": false })
-                    })
-                    .collect();
-                // 技能装进 OpenClaw/ClawX 了，顺手把 commands.text 打开——否则聊天框里打
-                // `/uking-aigc` 只是纯文本发给模型，容易被当成陌生指令格式而拒绝执行。
-                let _ = providers::ensure_openclaw_text_commands();
-                Ok(serde_json::json!({ "default_dir": default_dir, "installed": installed }))
+                let installed: Vec<_> = dirs.iter().skip(1).filter_map(|path| {
+                    let parent = std::path::Path::new(path).parent()?;
+                    let target = targets.iter().find(|t| t.parent == parent)?;
+                    Some(serde_json::json!({ "tool": target.label, "path": path, "experimental": false }))
+                }).collect();
+                let local_only = installed.is_empty();
+                if named.is_some() {
+                    // Keep the original path array for existing CLI clients.
+                    return Ok(serde_json::json!({ "default_dir": default_dir, "installed": dirs,
+                        "tools": installed, "local_only": local_only }));
+                }
+                if installed.iter().any(|i| i["tool"] == "OpenClaw/ClawX") {
+                    let _ = providers::ensure_openclaw_text_commands();
+                }
+                Ok(serde_json::json!({ "default_dir": default_dir, "installed": installed, "local_only": local_only }))
             },
             None,
         ),
@@ -2617,22 +2608,23 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
                 Ok(serde_json::json!({
                     "packs": packs,
                     "ready": any,
-                    "blockers": if any { vec![] } else { vec!["一个自带技能包都没装 —— AI 现在做不了作图/办公那些活".to_string()] },
+                    "blockers": if any { vec![] } else { vec!["尚未向外部 AI 工具安装技能包。需要时请在「AI 创作 → 音乐与技能」里安装。".to_string()] },
                 }))
             },
         ),
         actions::write(
             actions::SKILLPACK_UNINSTALL,
             "Remove one of U-King's skill packs from the AI tools",
-            "Delete a single bundled skill pack from every tool's skills directory (current and legacy locations). Only U-King's own packs can be removed; unknown names are rejected rather than glob-matched.",
+            "Delete a single bundled skill pack from every tool's skills directory (current and legacy locations). Custom copies move to the local skill backup folder. Unknown names are rejected.",
             30_000,
             "required",
             serde_json::json!({ "name": { "type": "string", "description": "Pack name, e.g. uking-ppt. Must be one of U-King's bundled packs." } }),
             &["name"],
-            &["removed"],
+            &["removed", "backups"],
             |_, input, _| {
                 let name = input["name"].as_str().unwrap_or_default();
-                Ok(serde_json::json!({ "removed": skillpack::uninstall_pack(name)? }))
+                let (removed, backups) = skillpack::uninstall_pack(name)?;
+                Ok(serde_json::json!({ "removed": removed, "backups": backups }))
             },
             None,
         ),
@@ -4913,8 +4905,8 @@ async fn export_skill_pack(app: AppHandle, dest: Option<String>) -> Result<Strin
 /// 一键装进已装的 AI 工具：先释放到默认 `~/.uking/skills/uking-aigc`，再探测已装工具
 /// （Claude Code / OpenClaw·ClawX / Hermes）拷进各自 skills 目录，让 AI 直接发现脚本。
 /// 治「客户只复制了说明、没手动拷文件夹 → AI 找不到 gen-*.mjs」的路径发现痛点。
-/// 返回 `{ default_dir, installed:[{tool,path,experimental}] }`（含绝对路径，供前端回显 + 拼说明文档；
-/// experimental=true 的工具（如 Hermes）前端如实标「实验性」，不与已验证工具混列）。
+/// 返回 `{ default_dir, installed:[{tool,path,experimental}], local_only }`，路径供前端回显。
+/// local_only 标明只生成本地副本，未写入任何 AI 工具。
 #[tauri::command]
 async fn install_skill_pack() -> Result<serde_json::Value, String> {
     run_write_action(actions::SKILLPACK_INSTALL, serde_json::json!({})).await

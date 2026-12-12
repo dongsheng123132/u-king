@@ -2,13 +2,17 @@
 //! （OpenClaw / ClawX / Hermes / Claude Code 等）CLI 调用作图/视频。
 //!
 //! **独立可插拔模块**：纯 std、自带 reveal，删它只动 lib.rs（去 mod + command + handler）。
-//! 对外只依赖 `installer`（问它要 Hermes 落点 / pi 装没装）和 `ulog`，方向是「新模块 → 老公共助手」，
+//! 复用 `installer`（问它要 Hermes 落点 / pi 装没装）、`fs::confined` 的原子写和 `ulog`，方向是「新模块 → 老公共助手」，
 //! 不反向。`cleanup` 反过来依赖本模块的 [`all_skill_dirs_on_disk`] —— 目录表是本模块的事实，
 //! 别让它在别处再存一份。`#[tauri::command]` 全在 lib.rs 转调
 //! （本模块不碰 AppHandle）。技能包文件**不含任何人的 Key** —— 脚本运行时自己从
 //! `~/.uking/device.json` 读，所以导出的文件夹可随意分发。
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+// Serialize the startup sweep and explicit changes to the same installation ledger.
+static PACK_WRITES: Mutex<()> = Mutex::new(());
 
 /// 一个技能包：文件夹名（= Claude/ClawX 的「技能名」）+ 内含文件清单。
 struct Pack {
@@ -16,15 +20,14 @@ struct Pack {
     files: &'static [(&'static str, &'static str)],
 }
 
-/// AIGC 包：作图 / 视频。文件夹名 = `uking-aigc`。
+/// AIGC 包：图片、视频、音频和歌曲。文件夹名 = `uking-aigc`。
 const AIGC: Pack = Pack {
     name: "uking-aigc",
     files: &[
         ("SKILL.md", include_str!("../skills/aigc/SKILL.md")),
         ("README.md", include_str!("../skills/aigc/README.md")),
-        // 🔴 SKILL.md 第 198 行让 AI「选型看 MODELS.md」、第 145 行让它「做漫剧首选 gen-reel.mjs」。
-        // 这两个文件在 skills/aigc/ 里一直是齐的，但漏进 include 清单 —— 客户机上装出来的技能包
-        // 说明书指向两个不存在的文件，AI 照着调必然 ENOENT。**说明书写了的文件必须在这张表里。**
+        // Only load long image and video examples when that part of the skill is needed.
+        ("EXAMPLES.md", include_str!("../skills/aigc/EXAMPLES.md")),
         ("MODELS.md", include_str!("../skills/aigc/MODELS.md")),
         ("scripts/gen-image.mjs", include_str!("../skills/aigc/scripts/gen-image.mjs")),
         ("scripts/gen-video.mjs", include_str!("../skills/aigc/scripts/gen-video.mjs")),
@@ -33,30 +36,16 @@ const AIGC: Pack = Pack {
         ("scripts/gen-stitch.mjs", include_str!("../skills/aigc/scripts/gen-stitch.mjs")),
         ("scripts/gen-tts.mjs", include_str!("../skills/aigc/scripts/gen-tts.mjs")),
         ("scripts/gen-bgm.mjs", include_str!("../skills/aigc/scripts/gen-bgm.mjs")),
+        ("scripts/music-cli.mjs", include_str!("../skills/aigc/scripts/music-cli.mjs")),
+        ("scripts/music-job.mjs", include_str!("../skills/aigc/scripts/music-job.mjs")),
+        ("scripts/xiapan-api.mjs", include_str!("../skills/aigc/scripts/xiapan-api.mjs")),
+        ("scripts/xiapan-files.mjs", include_str!("../skills/aigc/scripts/xiapan-files.mjs")),
+        ("scripts/xiapan-http.mjs", include_str!("../skills/aigc/scripts/xiapan-http.mjs")),
         ("scripts/gen-music.mjs", include_str!("../skills/aigc/scripts/gen-music.mjs")),
         ("scripts/gen-asr.mjs", include_str!("../skills/aigc/scripts/gen-asr.mjs")),
         ("scripts/list-models.mjs", include_str!("../skills/aigc/scripts/list-models.mjs")),
     ],
 };
-
-// 🔴 AIGC 清单是客户机实际拿到的脚本，不是源目录的影子。每个 `gen-*.mjs` 都必须进这张表：
-// 少一个，说明书/编排器在开发机能跑、客户机却会 ENOENT。`aigc_generator_manifest_is_complete`
-// 直接比对源目录，作为这张 include 清单的构建闸门；新增生成器时它会红，不能只改脚本忘了导出。
-#[cfg(test)]
-const AIGC_GENERATORS: &[&str] = &[
-    "scripts/gen-image.mjs",
-    "scripts/gen-video.mjs",
-    "scripts/gen-reel.mjs",
-    "scripts/gen-batch.mjs",
-    "scripts/gen-stitch.mjs",
-    "scripts/gen-tts.mjs",
-    "scripts/gen-bgm.mjs",
-    "scripts/gen-music.mjs",
-    "scripts/gen-asr.mjs",
-];
-
-
-
 
 /// PPT/幻灯片包：`gen-pptx.mjs` 纯 std 出**真 .pptx**（零 npm 依赖，客户机便携 Node 直接跑）
 /// + SKILL.md 教「先大纲后填充」+ HTML 预览兜底。给「PPT·文档专家」用。文件夹名 = `uking-ppt`。
@@ -254,6 +243,19 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     h
 }
 
+fn write_verified(path: &Path, data: &[u8], new_only: bool) -> Result<(), String> {
+    let parent = path.parent().ok_or("缺少技能目录")?;
+    let name = path.file_name().ok_or("缺少技能文件名")?;
+    crate::fs::confined::Directory::root(parent)
+        .and_then(|dir| dir.write_file(name, data, new_only, || Ok(())))
+        .map_err(|e| format!("写入 {} 失败。{e}", path.display()))?;
+    if std::fs::read(path).is_ok_and(|saved| saved == data) {
+        Ok(())
+    } else {
+        Err(format!("技能文件写入后校验失败。{}", path.display()))
+    }
+}
+
 /// 读同步账本：`相对路径<TAB>十六进制哈希` 每行一条。读不到就当空（首次同步）。
 fn read_ledger(root: &Path) -> std::collections::HashMap<String, u64> {
     let mut m = std::collections::HashMap::new();
@@ -277,9 +279,12 @@ fn read_ledger(root: &Path) -> std::collections::HashMap<String, u64> {
 ///   1. 磁盘内容 == 要写的内容 → **跳过**，连 mtime 都不刷（免得每次开机都把全部技能文件改一遍时间戳）；
 ///   2. 磁盘内容 == 账本里「上次我们写的」 → 是我们自己的旧版本，直接覆盖升级；
 ///   3. 其它（客户改过，或首次同步没有账本可对） → 先留底 `<文件>.uking-bak` 再覆盖。
-/// 留底是**单份覆盖式**（同 providers.rs 的 `*.uking-bak` 惯例），不按时间戳堆积。
+/// 已有备份保留，后续备份使用 .2、.3 等编号。
 fn write_pack(pack: &Pack, parent: &Path) -> Result<(String, SyncStat), String> {
     let root = parent.join(pack.name);
+    if root.is_symlink() || root.join("scripts").is_symlink() || root.join(SYNC_LEDGER).is_symlink() {
+        return Err(format!("技能目录存在链接，已跳过 {}", pack.name));
+    }
     std::fs::create_dir_all(&root).map_err(|e| format!("创建技能包目录失败: {e}"))?;
     let ledger = read_ledger(&root);
     let mut stat = SyncStat::default();
@@ -288,7 +293,10 @@ fn write_pack(pack: &Pack, parent: &Path) -> Result<(String, SyncStat), String> 
     for (rel, content) in pack.files {
         let p = root.join(rel);
         if let Some(par) = p.parent() {
-            let _ = std::fs::create_dir_all(par);
+            std::fs::create_dir_all(par).map_err(|e| format!("创建技能目录失败: {e}"))?;
+        }
+        if p.is_symlink() {
+            return Err(format!("技能文件 {rel} 是链接，已跳过"));
         }
         let new_h = fnv1a(content.as_bytes());
         match std::fs::read(&p) {
@@ -301,26 +309,37 @@ fn write_pack(pack: &Pack, parent: &Path) -> Result<(String, SyncStat), String> 
                         stat.written += 1; // 我们上次写的，客户没动过
                     } else {
                         // 客户改过 / 无账本可对：先留底，再覆盖
-                        let bak = p.with_file_name(format!(
-                            "{}.uking-bak",
-                            p.file_name().and_then(|s| s.to_str()).unwrap_or("file")
-                        ));
-                        let _ = std::fs::write(&bak, &cur);
+                        let file = p.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                        let mut bak = p.with_file_name(format!("{file}.uking-bak"));
+                        for n in 2..=1000 {
+                            if !bak.is_symlink() && !bak.try_exists().map_err(|e| e.to_string())? {
+                                break;
+                            }
+                            bak = p.with_file_name(format!("{file}.uking-bak.{n}"));
+                        }
+                        if bak.is_symlink() || bak.try_exists().map_err(|e| e.to_string())? {
+                            return Err(format!("无法为 {rel} 保留新备份，已停止更新。"));
+                        }
+                        write_verified(&bak, &cur, true)?;
                         stat.preserved += 1;
                     }
-                    std::fs::write(&p, content).map_err(|e| format!("写入 {rel} 失败: {e}"))?;
+                    write_verified(&p, content.as_bytes(), false)?;
                 }
             }
-            Err(_) => {
-                std::fs::write(&p, content).map_err(|e| format!("写入 {rel} 失败: {e}"))?;
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                write_verified(&p, content.as_bytes(), false)?;
                 stat.written += 1;
             }
+            Err(e) => return Err(format!("读取 {rel} 失败: {e}")),
         }
         lines.push_str(&format!("{rel}\t{new_h:016x}\n"));
     }
 
     // 账本写在最后：中途失败就不更新，下次仍按「客户可能改过」保守处理
-    let _ = std::fs::write(root.join(SYNC_LEDGER), lines);
+    let ledger_path = root.join(SYNC_LEDGER);
+    if std::fs::read(&ledger_path).ok().as_deref() != Some(lines.as_bytes()) {
+        write_verified(&ledger_path, lines.as_bytes(), false)?;
+    }
     Ok((root.display().to_string(), stat))
 }
 
@@ -328,6 +347,7 @@ fn write_pack(pack: &Pack, parent: &Path) -> Result<(String, SyncStat), String> 
 /// 返回 **AIGC 包**根目录绝对路径——前端 blob 依赖它拼 `scripts/` 路径，必须是 aigc 那个，别改。
 /// 纯函数，不弹对话框（对话框/reveal 由 lib.rs 转调）。
 pub fn export_to(dest: Option<&Path>) -> Result<String, String> {
+    let _guard = PACK_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let parent = match dest {
         Some(d) => d.to_path_buf(),
         None => uking_home().join("skills"),
@@ -406,9 +426,10 @@ pub fn skill_targets() -> Vec<SkillTarget> {
     // 系统技能 `.system/skill-installer/SKILL.md` 里白纸黑字写着「Installs into
     // `$CODEX_HOME/skills/<skill-name>` (defaults to `~/.codex/skills`)」，且 `.system/` 下有
     // 它自己放的 `.codex-system-skills.marker`。所以认 `CODEX_HOME`，没设才回落 `~/.codex`。
+    let sandboxed = std::env::var_os("UKING_TEST_HOME").is_some_and(|p| !p.is_empty());
     let codex = std::env::var("CODEX_HOME")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !sandboxed && !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"));
     // Hermes：认 `skills/<分类>/<名字>/` 的嵌套约定，`hermes skills list` 能把我们释放进去的包
@@ -426,6 +447,8 @@ pub fn skill_targets() -> Vec<SkillTarget> {
     // 全部包落在 `skills/aigc/` 这一个分类下。分类名对 uking-ppt / uking-cad 这些其实不贴切，
     // 但**别顺手改** —— 改了等于把客户机上已释放的那份变成孤儿副本，收益只是分类好看一点。
     let hermes = crate::installer::hermes_config_dir();
+    let dsh = crate::installer::dsh_home_dir();
+    let agy = home.join(".gemini").join("config");
     vec![
         // Claude Code：~/.claude/skills/uking-aigc（官方 skills 目录，已验证）
         SkillTarget {
@@ -451,7 +474,20 @@ pub fn skill_targets() -> Vec<SkillTarget> {
         SkillTarget {
             label: "pi（Agent Skills 标准目录）",
             parent: home.join(".agents").join("skills"),
-            installed: home.join(".pi").is_dir() || crate::installer::tool_installed("pi"),
+            installed: home.join(".pi").is_dir() || (!sandboxed && crate::installer::tool_installed("pi")),
+        },
+        // DSH loads its own skills before the shared Agent Skills directory.
+        SkillTarget {
+            label: "DSH",
+            installed: dsh.is_dir() || (!sandboxed && crate::installer::tool_installed("dsh")),
+            parent: dsh.join("skills"),
+        },
+        // Google Antigravity shares this global directory between the app and agy.
+        SkillTarget {
+            label: "Antigravity (agy)",
+            installed: agy.is_dir() || home.join(".gemini/antigravity-cli").is_dir()
+                || (!sandboxed && crate::installer::tool_installed("agy")),
+            parent: agy.join("skills"),
         },
         SkillTarget {
             label: "Hermes",
@@ -490,7 +526,7 @@ fn legacy_skill_parents() -> Vec<PathBuf> {
 /// 纯组合：投放点 + 历史错落点 → 卸载要扫的父目录。
 /// 🔴 **不许按 `installed` 过滤** —— 工具被卸了、我们的包还躺在盘上，正是最需要扫到的情况。
 ///
-/// 之所以把它拆成一个吃参数的纯函数，是为了能**脱离本机环境**测：开发机上五个工具全装着，
+/// 之所以把它拆成一个吃参数的纯函数，是为了能**脱离本机环境**测：开发机上多个工具全装着，
 /// `installed` 恒为 true，直接测 `scan_parents()` 时「加个 `.filter(|t| t.installed)`」
 /// 这个改法一点不变红（2026-08-11 变异验证实测过，确实不红）。
 fn combine_scan_parents(targets: Vec<SkillTarget>, legacy: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -541,24 +577,37 @@ pub fn pack_dirs_on_disk(name: &str) -> Vec<PathBuf> {
 ///
 /// **只删我们自己铺的包**（`pack_names()` 白名单，未知名字直接返回 0），
 /// 绝不按 `uking-*` 泛匹配 —— 客户或第三方自己放的同前缀目录不归我们删。
-pub fn uninstall_pack(name: &str) -> Result<Vec<String>, String> {
+pub fn uninstall_pack(name: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let _guard = PACK_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     if !pack_names().contains(&name) {
         return Err(format!("不认识这个技能包：{name}（只能卸载 U-King 自带的那几个）"));
     }
+    let mut user = user_installed()?;
     let mut removed = Vec::new();
-    let mut user = user_installed();
+    let mut backups = Vec::new();
+    for d in pack_dirs_on_disk(name) {
+        if pristine_tree(&d) {
+            std::fs::remove_dir_all(&d).map_err(|e| format!("无法移除 {}，请重试。{e}", d.display()))?;
+        } else {
+            // Preserve custom scripts, prior backups and any user output outside skill search paths.
+            let parent = uking_home().join("skill-backups");
+            std::fs::create_dir_all(&parent).map_err(|e| format!("创建技能备份目录失败。{e}"))?;
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?.as_nanos();
+            let dest = parent.join(format!("{name}-{stamp}-{}", backups.len()));
+            if dest.is_symlink() || dest.try_exists().map_err(|e| e.to_string())? {
+                return Err("技能备份路径被占用，请重试。".to_string());
+            }
+            std::fs::rename(&d, &dest).map_err(|e| format!("无法备份 {}，已保留原目录。{e}", d.display()))?;
+            backups.push(dest.display().to_string());
+        }
+        removed.push(d.display().to_string());
+    }
     if user.iter().any(|u| u == name) {
         user.retain(|u| u != name);
-        set_user_installed(&user);
+        set_user_installed(&user)?;
     }
-    for d in pack_dirs_on_disk(name) {
-        match std::fs::remove_dir_all(&d) {
-            Ok(()) => removed.push(d.display().to_string()),
-            // 单个失败不挡其它落点（同 install 的 best-effort 纪律），但要记下来
-            Err(e) => crate::ulog::write("skillpack", &format!("删 {} 失败: {e}", d.display())),
-        }
-    }
-    Ok(removed)
+    Ok((removed, backups))
 }
 
 /// 2026-10-21 做减法：这 6 个技能包已下线（客户口径「不要那些 skill，作减法」）。
@@ -575,13 +624,49 @@ pub const RETIRED_PACKS: &[&str] = &[
     "uking-pdf",
 ];
 
+/// 自动清理只处理能逐项证明仍是发行原样的目录。用户添加的作品、备份和链接均保留。
+fn pristine_tree(root: &Path) -> bool {
+    fn check(dir: &Path, prefix: &str, ledger: &std::collections::HashMap<String, u64>) -> bool {
+        let Ok(mut entries) = std::fs::read_dir(dir) else { return false };
+        entries.all(|entry| {
+            let Ok(entry) = entry else { return false };
+            let Ok(kind) = entry.file_type() else { return false };
+            let rel = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if kind.is_dir() {
+                let child = format!("{rel}/");
+                return ledger.keys().any(|k| k.starts_with(&child)) && check(&entry.path(), &child, ledger);
+            }
+            kind.is_file() && (rel == SYNC_LEDGER || ledger.get(&rel).is_some_and(|h|
+                std::fs::read(entry.path()).is_ok_and(|data| fnv1a(&data) == *h)))
+        })
+    }
+    if root.is_symlink() || root.join(SYNC_LEDGER).is_symlink() { return false; }
+    let ledger = read_ledger(root);
+    ledger.contains_key("SKILL.md") && check(root, "", &ledger)
+}
+
+/// 启动仅升级用户已经装过、仍有同步记录的副本。整包跳过手改版本，避免半新半旧。
+fn can_refresh(root: &Path, pack: &Pack) -> bool {
+    if !root.join("SKILL.md").is_file() || root.is_symlink() || root.join("scripts").is_symlink()
+        || root.join(SYNC_LEDGER).is_symlink() { return false; }
+    let ledger = read_ledger(root);
+    ledger.contains_key("SKILL.md") && pack.files.iter().all(|(rel, content)| {
+        let file = root.join(rel);
+        if file.is_symlink() { return false; }
+        match std::fs::read(&file) {
+            Ok(data) => data == content.as_bytes() || ledger.get(*rel) == Some(&fnv1a(&data)),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound && !ledger.contains_key(*rel),
+        }
+    })
+}
+
 /// 把已下线技能包从本机各落点清掉，返回删掉的目录数。幂等，失败只记日志不拦启动。
 pub fn prune_retired() -> usize {
     let mut removed = 0usize;
     for parent in scan_parents() {
         for name in RETIRED_PACKS {
             let d = parent.join(name);
-            if !d.is_dir() {
+            if !d.is_dir() || !pristine_tree(&d) {
                 continue;
             }
             match std::fs::remove_dir_all(&d) {
@@ -610,20 +695,25 @@ const DEFAULT_PACKS: &[&str] = &[];
 /// 客户自己装的东西被我们每次启动清掉，比多装坏得多。
 const USER_PACKS_FILE: &str = "skills-user.json";
 
-fn user_installed() -> Vec<String> {
+fn user_installed() -> Result<Vec<String>, String> {
     let p = uking_home().join(USER_PACKS_FILE);
-    std::fs::read_to_string(p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-        .unwrap_or_default()
+    // Only a missing ledger means "no previous choices". Never prune on corrupt/unreadable data.
+    if p.is_symlink() {
+        return Err("技能安装记录是链接，已保留原文件。".to_string());
+    }
+    match std::fs::read(&p) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| format!("技能安装记录损坏，已暂停修改。请检查 {}", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("读取技能安装记录失败，已暂停修改。{e}")),
+    }
 }
 
-fn set_user_installed(list: &[String]) {
+fn set_user_installed(list: &[String]) -> Result<(), String> {
     let dir = uking_home();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(s) = serde_json::to_string(list) {
-        let _ = std::fs::write(dir.join(USER_PACKS_FILE), s);
-    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec(list).map_err(|e| e.to_string())?;
+    write_verified(&dir.join(USER_PACKS_FILE), &bytes, false)
 }
 
 /// 1.4.7–1.4.9 期间**开箱默认铺过**的包 —— 升级时必须从 AI 工具目录里清掉
@@ -642,34 +732,36 @@ const LEGACY_DEFAULT_PACKS: &[&str] = &["uking-aigc", "uking-office-read", "ukin
 ///  ② 只清 [`LEGACY_DEFAULT_PACKS`]（1.4.7–1.4.9 默认铺过的那 3 个）；其余一律保留。
 ///
 /// 只删精确包名，绝不 `uking-*` 泛匹配（同 uninstall_pack 的纪律）。
-fn prune_non_default() -> usize {
+fn prune_non_default(user: &mut Vec<String>, parents: &[PathBuf]) -> usize {
     // ① 先「认领」：1.4.9 之前手装的包没有账本，按磁盘存在与否认作客户自己装的。
-    let mut user = user_installed();
     let mut adopted = 0usize;
     for name in pack_names() {
         if user.iter().any(|u| u == name) || LEGACY_DEFAULT_PACKS.contains(&name) {
             continue;
         }
-        if pack_dirs_on_disk(name).is_empty() {
+        if !parents.iter().any(|p| p.join(name).join("SKILL.md").is_file()) {
             continue;
         }
         user.push(name.to_string());
         adopted += 1;
     }
     if adopted > 0 {
-        set_user_installed(&user);
+        if let Err(e) = set_user_installed(user) {
+            crate::ulog::write("skillpack", &format!("无法记录已装技能，已跳过清理。{e}"));
+            return 0;
+        }
         crate::ulog::write("skillpack", &format!("认领 {adopted} 个客户自装技能包（保护，不参与清理）"));
     }
 
     // ② 只清历史默认包（客户后来自己手装回来的跳过）。
     let mut removed = 0usize;
-    for parent in scan_parents() {
+    for parent in parents {
         for name in LEGACY_DEFAULT_PACKS {
             if user.iter().any(|u| u == *name) {
                 continue;
             }
             let d = parent.join(name);
-            if !d.is_dir() {
+            if !d.is_dir() || !pristine_tree(&d) {
                 continue;
             }
             match std::fs::remove_dir_all(&d) {
@@ -689,49 +781,41 @@ fn prune_non_default() -> usize {
 /// 返回 (工具名, 安装路径, experimental) 成功列表。`experimental=true` 表示「文件拷进去了，
 /// 但尚未真机验证该工具是否认这个 skills 目录/SKILL.md 机制」——前端据此如实标注，不对客户假承诺。
 pub fn install_into_tools() -> Vec<(String, String, bool)> {
+    let _guard = PACK_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let mut done = Vec::new();
+    let mut user = match user_installed() {
+        Ok(user) => user,
+        Err(e) => {
+            crate::ulog::write("skillpack", &e);
+            return done;
+        }
+    };
     let pruned = prune_retired();
     if pruned > 0 {
         crate::ulog::write("skillpack", &format!("启动同步：清掉 {pruned} 个已下线技能包目录"));
     }
-    let slimmed = prune_non_default();
+    let slimmed = prune_non_default(&mut user, &scan_parents());
     if slimmed > 0 {
         crate::ulog::write(
             "skillpack",
             &format!("启动同步：清掉 {slimmed} 个历史默认技能包目录（客户自装的已认领，不动）"),
         );
     }
-    crate::ulog::section("skillpack", "把 AI 技能包装进已装的工具");
-    for t in skill_targets() {
-        if !t.installed {
-            continue;
-        }
-        // 2026-10-22：开箱**不再铺任何包**（DEFAULT_PACKS 为空）—— 这里只剩清理职责。
-        // 一个包都不铺 = 客户每个会话的上下文里少掉我们这几份 SKILL.md。
-        if DEFAULT_PACKS.is_empty() {
-            crate::ulog::write("skillpack", &format!("{} · 开箱不铺技能包（省上下文）", t.label));
-            continue;
-        }
-        // 成败都记：装进去了才是真装了。此前这里**失败是静默吞掉的**（`if let Ok` 没有 else），
-        // 客户说「AI 找不到技能包」时根本查不到是没装还是装错地方。
-        // 只铺 DEFAULT_PACKS —— 全量同步请走 `export_to`（那是 ~/.uking/skills 的源目录），
-        // 或让用户在清单上按需装。**这里少铺的每一份，就是客户上下文里少的每一份 SKILL.md。**
-        let mut ok = 0usize;
-        for name in DEFAULT_PACKS {
-            let Some(pack) = PACKS.iter().find(|p| p.name == *name) else { continue };
-            match write_pack(pack, &t.parent) {
-                Ok((p, _)) => {
-                    crate::ulog::write("skillpack", &format!("{} ✓ {name} → {p}", t.label));
-                    if ok == 0 {
-                        done.push((t.label.to_string(), p, false));
-                    }
-                    ok += 1;
+    for target in skill_targets().into_iter().filter(|t| t.installed) {
+        for pack in PACKS {
+            let root = target.parent.join(pack.name);
+            if !DEFAULT_PACKS.contains(&pack.name) {
+                if !user.iter().any(|name| name == pack.name) || !root.is_dir() { continue; }
+                if !can_refresh(&root, pack) {
+                    crate::ulog::write("skillpack", &format!("{} · {} 保留本地版本", target.label, pack.name));
+                    continue;
                 }
-                Err(e) => crate::ulog::write("skillpack", &format!("{} ✗ {name}: {e}", t.label)),
             }
-        }
-        if ok == 0 {
-            crate::ulog::write("skillpack", &format!("{} ✗ 一个默认包都没铺成", t.label));
+            match write_pack(pack, &target.parent) {
+                Ok((path, stat)) if stat.written > 0 => done.push((target.label.to_string(), path, false)),
+                Ok(_) => {}
+                Err(e) => crate::ulog::write("skillpack", &format!("{} · {} 更新失败: {e}", target.label, pack.name)),
+            }
         }
     }
     done
@@ -744,27 +828,29 @@ pub fn install_into_tools() -> Vec<(String, String, bool)> {
 ///
 /// 复用 `write_pack` / `skill_targets`：落点口径只此一份，别再写第二套。
 pub fn install_pack(name: &str) -> Result<Vec<String>, String> {
+    let _guard = PACK_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let pack = PACKS
         .iter()
         .find(|p| p.name == name)
         .ok_or_else(|| format!("不认识这个技能包：{name}"))?;
-    let mut done = Vec::new();
-    // 先落 ~/.uking/skills（脚本的规范位置，SKILL.md 里的命令都按它写），再拷进各工具
-    for parent in std::iter::once(uking_home().join("skills"))
-        .chain(skill_targets().into_iter().filter(|t| t.installed).map(|t| t.parent))
-    {
-        match write_pack(pack, &parent) {
-            Ok((p, _)) => done.push(p),
-            Err(e) => crate::ulog::write("skillpack", &format!("装 {name} 到 {} 失败: {e}", parent.display())),
+    let mut user = user_installed()?;
+    let targets: Vec<_> = skill_targets().into_iter().filter(|t| t.installed).collect();
+    let (default_dir, _) = write_pack(pack, &uking_home().join("skills"))?;
+    // Persist the choice before writing tool copies. Startup never installs absent folders.
+    if !targets.is_empty() && !user.iter().any(|u| u == name) {
+        user.push(name.to_string());
+        set_user_installed(&user)?;
+    }
+    let mut done = vec![default_dir];
+    let mut failures = Vec::new();
+    for target in targets {
+        match write_pack(pack, &target.parent) {
+            Ok((path, _)) => done.push(path),
+            Err(e) => failures.push(format!("{} · {e}", target.label)),
         }
     }
-    // 记下「客户自己装的」：启动同步做减法时不能把它删掉。
-    if !done.is_empty() {
-        let mut user = user_installed();
-        if !user.iter().any(|u| u == name) {
-            user.push(name.to_string());
-            set_user_installed(&user);
-        }
+    if !failures.is_empty() {
+        return Err(format!("已装入 {} 个工具，以下位置未完成。{}", done.len() - 1, failures.join(" / ")));
     }
     Ok(done)
 }
@@ -776,10 +862,11 @@ pub fn install_pack(name: &str) -> Result<Vec<String>, String> {
 /// 单个失败只记日志不报错），而客户看的是「现在到底有没有」。
 pub fn pack_status() -> Vec<(String, String, bool, usize)> {
     let cat: std::collections::HashMap<String, String> = skill_catalog().into_iter().collect();
+    let parents = scan_parents();
     PACKS
         .iter()
         .map(|p| {
-            let dirs = pack_dirs_on_disk(p.name).len();
+            let dirs = parents.iter().filter(|d| d.join(p.name).join("SKILL.md").is_file()).count();
             (
                 p.name.to_string(),
                 cat.get(p.name).cloned().unwrap_or_default(),
@@ -812,26 +899,25 @@ pub fn reveal_dir(path: &str) {
 mod tests {
     use super::*;
 
-    /// 生成器必须同时存在于源目录和客户机导出清单。此处故意读目录而不是重抄文件名：
-    /// 新增 `gen-foo.mjs` 却漏了 AIGC.files 时，测试立即失败，不能等客户机报 ENOENT。
     #[test]
-    fn aigc_generator_manifest_is_complete() {
-        let scripts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("skills/aigc/scripts");
-        let mut on_disk: Vec<String> = std::fs::read_dir(&scripts)
-            .expect("AIGC scripts 目录应存在")
-            .filter_map(Result::ok)
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| name.starts_with("gen-") && name.ends_with(".mjs"))
-            .map(|name| format!("scripts/{name}"))
-            .collect();
-        on_disk.sort();
-        let mut declared = AIGC_GENERATORS.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-        declared.sort();
-        assert_eq!(declared, on_disk, "每个 gen-*.mjs 必须出现在 AIGC include 清单");
-
-        let exported: Vec<&str> = AIGC.files.iter().map(|(path, _)| *path).collect();
-        for generator in AIGC_GENERATORS {
-            assert!(exported.contains(generator), "{generator} 未被 include_str! 导出给客户机");
+    fn every_pack_exports_its_complete_script_directory() {
+        for pack in PACKS {
+            let folder = pack.name.trim_start_matches("uking-").replace('-', "");
+            let scripts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("skills").join(folder).join("scripts");
+            let mut source = vec![];
+            if scripts.exists() {
+                for entry in std::fs::read_dir(&scripts).unwrap().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.ends_with(".mjs") || name.ends_with(".py") || name.ends_with(".js") {
+                        source.push(format!("scripts/{name}"));
+                    }
+                }
+            }
+            let mut bundled: Vec<_> = pack.files.iter().map(|(name, _)| name.to_string())
+                .filter(|name| name.starts_with("scripts/")).collect();
+            source.sort();
+            bundled.sort();
+            assert_eq!(source, bundled, "{} scripts", pack.name);
         }
     }
 
@@ -968,7 +1054,7 @@ mod tests {
     #[test]
     fn uninstall_scan_covers_every_install_target() {
         // ① 合成输入，故意让工具「没装」—— 这一段才是真正守住「按 installed 过滤」那个改法的。
-        //    拿本机真实那张表测不出来：开发机上五个工具全装着，过滤掉的是空集。
+        //    拿本机真实那张表测不出来：开发机上多个工具全装着，过滤掉的是空集。
         let scanned = combine_scan_parents(
             vec![
                 SkillTarget { label: "装了的", parent: PathBuf::from("/x/a"), installed: true },
@@ -1073,12 +1159,14 @@ mod tests {
         assert!(skills.join(theirs).is_dir(), "拒绝了却还是把人家的目录删了");
 
         // ① 真删
-        let removed = uninstall_pack(ours).expect("卸载自家包不该失败");
+        let (removed, backups) = uninstall_pack(ours).expect("卸载自家包不该失败");
         assert!(!removed.is_empty(), "说卸载成功却一个目录都没删：{removed:?}");
         assert!(!skills.join(ours).exists(), "目录还在 —— 「删除」是假的");
 
         // ③ 幂等
-        let again = uninstall_pack(ours).expect("重复卸载必须成功（契约声明了幂等）");
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read_to_string(PathBuf::from(&backups[0]).join("SKILL.md")).unwrap(), "x");
+        let (again, _) = uninstall_pack(ours).expect("重复卸载必须成功（契约声明了幂等）");
         assert!(again.is_empty(), "第二次卸载不该报删了东西：{again:?}");
 
         // 人家的还在
@@ -1104,8 +1192,7 @@ mod tests {
 
         // 造两个「旧版本留下的」目录：一个历史默认包（应清掉）、一个客户手装的包（应保留并记账）。
         let legacy = claude.join("skills").join("uking-aigc");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("SKILL.md"), "旧默认包").unwrap();
+        write_pack(&AIGC, legacy.parent().unwrap()).unwrap();
         let manual = claude.join("skills").join("uking-ppt");
         std::fs::create_dir_all(&manual).unwrap();
         std::fs::write(manual.join("SKILL.md"), "客户手装").unwrap();
@@ -1114,7 +1201,7 @@ mod tests {
         assert!(pack_dirs_on_disk("uking-aigc").is_empty(), "历史默认包没清掉 —— 每轮白背一份 SKILL.md");
         assert_eq!(pack_dirs_on_disk("uking-ppt").len(), 1, "1.4.9 之前手装的包被误删了（1.4.9 的坑）");
         assert!(
-            user_installed().iter().any(|u| u == "uking-ppt"),
+            user_installed().unwrap().iter().any(|u| u == "uking-ppt"),
             "手装包应被认领进账本，下次启动才不会又删"
         );
 
@@ -1127,4 +1214,100 @@ mod tests {
         assert!(!install_pack(optional).unwrap().is_empty(), "技能包装不回来了：{optional}");
         assert!(!pack_dirs_on_disk(optional).is_empty(), "说装上了但磁盘上没有：{optional}");
     }
+
+    #[test]
+    fn startup_updates_only_existing_unmodified_opted_in_tool_copies() {
+        let sb = crate::testsandbox::enter("skillpack-refresh", &[".claude", ".dsh", ".gemini", ".pi"]);
+        let home = sb.root();
+        let claude = home.join(".claude/skills");
+        let dsh = home.join(".dsh/skills");
+        let agy = home.join(".gemini/config/skills");
+        let pi = home.join(".agents/skills");
+        let old = Pack { name: "uking-aigc", files: &[("SKILL.md", "old"), ("scripts/gen-music.mjs", "v1")] };
+        for parent in [&claude, &dsh, &agy, &pi] { write_pack(&old, parent).unwrap(); }
+        set_user_installed(&["uking-aigc".into()]).unwrap();
+        let edited = dsh.join(old.name);
+        std::fs::write(edited.join("SKILL.md"), "custom").unwrap();
+        std::fs::write(claude.join(old.name).join("demo.mp3"), "user data").unwrap();
+        std::fs::remove_dir_all(pi.join(old.name)).unwrap();
+        let synced = install_into_tools();
+        assert_eq!(synced.len(), 2);
+        for parent in [&claude, &agy] {
+            let dir = parent.join(old.name);
+            assert!(dir.join("scripts/music-job.mjs").is_file());
+            assert_eq!(std::fs::read_to_string(dir.join("scripts/gen-music.mjs")).unwrap(),
+                include_str!("../skills/aigc/scripts/gen-music.mjs"));
+        }
+        assert_eq!(std::fs::read_to_string(claude.join(old.name).join("demo.mp3")).unwrap(), "user data");
+        assert_eq!(std::fs::read_to_string(edited.join("SKILL.md")).unwrap(), "custom");
+        assert!(!edited.join("scripts/music-job.mjs").exists());
+        assert!(!pi.join(old.name).exists());
+        assert!(install_into_tools().is_empty());
+        let dirs = install_pack(old.name).unwrap();
+        assert!(dirs.contains(&edited.display().to_string()));
+        assert!(dirs.contains(&agy.join(old.name).display().to_string()));
+        assert_eq!(std::fs::read_to_string(edited.join("SKILL.md.uking-bak")).unwrap(), "custom");
+    }
+
+    #[test]
+    fn damaged_install_ledger_never_counts_as_an_empty_selection() {
+        let sb = crate::testsandbox::enter("skillpack-invalid-ledger", &[".claude", ".uking"]);
+        let parent = sb.root().join(".claude/skills");
+        let (managed, _) = write_pack(&AIGC, &parent).unwrap();
+        let record = uking_home().join(USER_PACKS_FILE);
+        std::fs::write(&record, "[").unwrap();
+        assert!(install_into_tools().is_empty());
+        assert!(install_pack(AIGC.name).is_err());
+        assert!(uninstall_pack(AIGC.name).is_err());
+        assert!(PathBuf::from(managed).join("SKILL.md").is_file());
+        assert_eq!(std::fs::read_to_string(record).unwrap(), "[");
+    }
+
+    #[test]
+    fn removal_preserves_user_files_and_does_not_restore_the_pack_on_restart() {
+        let sb = crate::testsandbox::enter("skillpack-preserve", &[".claude", ".dsh"]);
+        install_pack(AIGC.name).unwrap();
+        let root = sb.root().join(".claude/skills/uking-aigc");
+        for version in ["first edit", "second edit"] {
+            std::fs::write(root.join("SKILL.md"), version).unwrap();
+            install_pack(AIGC.name).unwrap();
+        }
+        std::fs::write(root.join("demo.mp3"), "demo output").unwrap();
+        let (removed, backups) = uninstall_pack(AIGC.name).unwrap();
+        assert_eq!(removed.len(), 2);
+        assert_eq!(backups.len(), 1);
+        let saved = PathBuf::from(&backups[0]);
+        assert_eq!(std::fs::read_to_string(saved.join("demo.mp3")).unwrap(), "demo output");
+        assert_eq!(std::fs::read_to_string(saved.join("SKILL.md.uking-bak")).unwrap(), "first edit");
+        assert_eq!(std::fs::read_to_string(saved.join("SKILL.md.uking-bak.2")).unwrap(), "second edit");
+        assert!(install_into_tools().is_empty());
+        assert!(pack_dirs_on_disk(AIGC.name).is_empty());
+    }
+
+    #[test]
+    fn partial_install_reports_the_tool_that_could_not_be_written() {
+        let sb = crate::testsandbox::enter("skillpack-partial", &[".claude", ".dsh"]);
+        std::fs::write(sb.root().join(".dsh/skills"), "user file").unwrap();
+        let e = install_pack(AIGC.name).unwrap_err();
+        assert!(e.contains("DSH"));
+        assert!(sb.root().join(".claude/skills/uking-aigc/SKILL.md").is_file());
+        assert_eq!(std::fs::read_to_string(sb.root().join(".dsh/skills")).unwrap(), "user file");
+        install_into_tools();
+        assert!(sb.root().join(".claude/skills/uking-aigc/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn cleanup_keeps_unknown_skill_copies_and_extra_artifacts() {
+        let sb = crate::testsandbox::enter("skillpack-foreign", &[".claude", ".dsh"]);
+        let unmanaged = sb.root().join(".claude/skills/uking-aigc");
+        std::fs::create_dir_all(&unmanaged).unwrap();
+        std::fs::write(unmanaged.join("SKILL.md"), "my copy").unwrap();
+        let (managed, _) = write_pack(&AIGC, &sb.root().join(".dsh/skills")).unwrap();
+        let output = PathBuf::from(managed).join("scripts/output.mp3");
+        std::fs::write(&output, "demo audio").unwrap();
+        install_into_tools();
+        assert_eq!(std::fs::read_to_string(unmanaged.join("SKILL.md")).unwrap(), "my copy");
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "demo audio");
+    }
+
 }

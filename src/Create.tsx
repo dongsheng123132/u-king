@@ -1,5 +1,5 @@
 /**
- * AI 创作 —— AI 作图 / 视频片段 / 海报二维码三合一入口。
+ * AI 创作 —— AI 作图 / 视频片段 / 音乐与技能 / 海报二维码。
  *
  * 信息架构梳理：作图、视频片段和海报二维码是可直接使用的创作能力，统一放在核心入口「AI 创作」，
  * 不再散落在侧栏其它位置。（创作画布 2026-10-04 删除，见收敛方案证据表。）
@@ -8,8 +8,8 @@
  * 作图历史/视频轮询等页内状态不丢）。三个原页面（Draw/Video/QrMerge）保持独立、
  * 原路由不动（AI 专家页等深链仍可直达）。删除本页只需动 App.tsx + Sidebar（铁律④）。
  */
-import { lazy, Suspense, useEffect, useState } from "react";
-import { Clapperboard, ExternalLink, Image as ImageIcon, QrCode } from "lucide-react";
+import { lazy, type ReactNode, Suspense, useEffect, useState } from "react";
+import { Clapperboard, ExternalLink, Image as ImageIcon, Music2, QrCode } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { cn } from "./lib/cn";
 import { useI18n } from "./i18n";
@@ -20,12 +20,13 @@ const Video = lazy(() => import("./Video").then((m) => ({ default: m.Video })));
 const QrMerge = lazy(() => import("./QrMerge").then((m) => ({ default: m.QrMerge })));
 
 /** 与 App.tsx 的 DeviceKey 同构（透传，不加工）。 */
-type SubTab = "draw" | "video" | "qrmerge";
+type SubTab = "draw" | "video" | "qrmerge" | "skillpack";
 
 const SUBS: { id: SubTab; label: string; icon: typeof ImageIcon }[] = [
   { id: "draw", label: "AI 作图", icon: ImageIcon },
   // 视频是可被 CLI 编排复用的原子片段；这里直接提供视频片段入口。
   { id: "video", label: "视频片段", icon: Clapperboard },
+  { id: "skillpack", label: "音乐与技能", icon: Music2 },
   { id: "qrmerge", label: "AI 海报二维码", icon: QrCode },
 ];
 
@@ -41,13 +42,13 @@ export function Create({
   deviceKey,
   onToast,
   onRecharge,
-  onGoSkillPack,
+  skills,
   initialSub = "draw",
 }: {
   deviceKey: DeviceKey | null;
   onToast: (s: string) => void;
   onRecharge: () => void;
-  onGoSkillPack: () => void;
+  skills: ReactNode;
   /** 一进来落在哪个子页。给 U-Workspace 的创作面板用：召唤「AI 视频专家」该直接看到视频页，
    *  不该让人先看见作图再自己点一下 —— 那一步是我们的信息架构漏给用户的。 */
   initialSub?: SubTab;
@@ -79,6 +80,8 @@ export function Create({
           return (
             <button
               key={s.id}
+              data-testid={`create-${s.id}`}
+              aria-pressed={on}
               onClick={() => go(s.id)}
               className={cn(
                 "inline-flex shrink-0 items-center gap-1.5 px-3.5 h-9 rounded-lg border text-[13px] font-medium transition-colors md:w-full",
@@ -111,15 +114,20 @@ export function Create({
       {mounted.has("draw") && (
         <div className="flex-1 min-h-0 min-w-0" style={{ display: sub === "draw" ? undefined : "none" }}>
           <Suspense fallback={<Fallback />}>
-            <Draw deviceKey={deviceKey} onToast={onToast} onRecharge={onRecharge} onGoSkillPack={onGoSkillPack} />
+            <Draw deviceKey={deviceKey} onToast={onToast} onRecharge={onRecharge} onGoSkillPack={() => go("skillpack")} />
           </Suspense>
         </div>
       )}
       {mounted.has("video") && (
         <div className="flex-1 min-h-0 min-w-0" style={{ display: sub === "video" ? undefined : "none" }}>
           <Suspense fallback={<Fallback />}>
-            <Video deviceKey={deviceKey} onToast={onToast} onRecharge={onRecharge} onGoSkillPack={onGoSkillPack} />
+            <Video deviceKey={deviceKey} onToast={onToast} onRecharge={onRecharge} onGoSkillPack={() => go("skillpack")} />
           </Suspense>
+        </div>
+      )}
+      {mounted.has("skillpack") && (
+        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto pr-1 pb-5" style={{ display: sub === "skillpack" ? undefined : "none" }}>
+          <Suspense fallback={<Fallback />}>{skills}</Suspense>
         </div>
       )}
       {mounted.has("qrmerge") && (

@@ -1,36 +1,29 @@
-# U-King AIGC 技能包
+# U-King 创作技能
 
-把「AI 作图 + AI 视频」打包成给任意 AI 工具 CLI 调用的技能包。由 U-King「AI 技能包」页一键导出。
+在 U-King 的「AI 创作 → 音乐与技能」里安装后，重开 AI 工具或新建会话。可以直接说「把这段歌词做成一首民谣，先让我看制作计划」或「帮我找回上次没下完的配乐」。
 
-## 里面有什么
+## 第一次试用
 
-```
-uking-aigc/
-├── SKILL.md              # 技能说明（AI 读这个就知道怎么调）
-├── README.md             # 本文件
-└── scripts/
-    ├── gen-image.mjs     # 文生图 / 图生图
-    ├── gen-video.mjs     # 文生/图生视频（提交前持久化 + 幂等防重复扣费 + 中断续跑/下载）
-    ├── gen-music.mjs     # 文生歌曲（Suno：歌词 / 描述 / 纯音乐三种模式，一次出 2 首；提交前落任务单，重跑续跑不重复扣费）
-    └── gen-batch.mjs     # 批量 / 多进程：一次并发出多张图 / 多条视频
+从本目录运行下面两条命令。预览会打印参数，不联网、不写任务单、不扣费。脚本使用 Node.js 和系统 curl，转写及视频拼接还需要 FFmpeg。
+
+```sh
+node scripts/gen-music.mjs --prompt "一首轻快的春游小歌" --dry-run --json
+node scripts/gen-bgm.mjs --prompt "产品介绍片的轻柔钢琴配乐" --dry-run --json
 ```
 
-零 npm 依赖，只用 Node 内置模块 + 系统 curl。
+拿掉 `--dry-run` 会向虾盘云提交生成请求，按钱包实际账单计费。优先使用已有设备钱包。环境变量 `XIAPAN_API_KEY` 会覆盖设备钱包，请先核对使用的是哪个账户。无需把密钥发给 AI。
 
-## 快速测试
+## 想取回作品
 
-```bash
-cd uking-aigc
-node scripts/gen-image.mjs --prompt "一只橘猫宇航员，电影感" --out cat.png --json
-node scripts/gen-video.mjs --prompt "橘猫在月球慢跑，星空" --out cat.mp4 --json
+同一台设备和钱包上先重跑原命令。歌曲、歌词、配乐和视频会利用本地记录继续处理。已有任务号也可以直接取回，下面的 `demo-task` 要换成原任务号。
+
+```sh
+node scripts/gen-music.mjs --task-id demo-task --out song --json
+node scripts/gen-music.mjs --gen-lyrics --task-id demo-task --out lyrics.txt --json
+node scripts/gen-bgm.mjs --task-id demo-task --out background.mp3 --json
+node scripts/gen-video.mjs --task-id demo-task --out video.mp4 --json
 ```
 
-成功会在当前目录生成 `cat.png` / `cat.mp4`，并打印 `{"ok":true,"file":"..."}`。
+换输出位置只影响保存。遇到重名会自动编号。若提示提交结果不明，保留任务号和本地记录，先查原订单。只有明确要重新生成并接受再次计费时才用 `--force-new`。
 
-## API Key 从哪来
-
-脚本自动按 `--key` > 环境变量 `XIAPAN_API_KEY` > `~/.uking/device.json` 取。装了 U-King 的电脑直接有，无需手动配。没充值去 https://u-claw.org.cn/recharge 。
-
-## 装到各工具
-
-见 `SKILL.md` 末尾「把本技能装进各 AI 工具」。一句话：把整个 `uking-aigc/` 文件夹拷进目标工具的 skills 目录，重启即可。
+详见 [使用指南](SKILL.md) 和 [模型说明](MODELS.md)。离线转移时请复制整个文件夹，脚本依赖同目录的共享模块。

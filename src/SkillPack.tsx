@@ -1,9 +1,9 @@
 /**
- * AI 技能包 —— 把「AI 作图 + AI 视频」打包成给任意 AI 工具（OpenClaw / ClawX / Hermes /
+ * AI 技能包 —— 把歌曲、配乐、图片和视频创作打包成给任意 AI 工具（OpenClaw / ClawX / Hermes /
  * Claude Code / WorkBuddy …）CLI 调用的技能包。
  *
  * 两个一键动作：① 导出技能包文件夹（后端 export_skill_pack 释放内嵌的 SKILL.md + 脚本）；
- * ② 复制说明文档（含调用命令 + Key + 模型，粘给任意 AI 即可）。
+ * ② 复制说明文档（只含用法和本机路径，粘给任意 AI 即可）。
  *
  * **整块可插拔**：纯前端，只靠 props（deviceKey/onToast/onRecharge）通信；内联自己的
  * CodeBlock / Chip 小组件，不依赖 Guide.tsx —— 删本页只删这一个文件。
@@ -13,12 +13,12 @@ import { useI18n } from "./i18n";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, Copy, Download, FileText, FolderOpen, Package, Sparkles, Wallet } from "lucide-react";
 import type { DeviceKey } from "./lib/types";
+import { SkillPackList } from "./components/SkillPackList";
 import { CopyKey } from "./components/CopyKey";
 import { IMAGE_MODELS, IMAGE_SIZES, VIDEO_MODELS } from "./lib/models";
 
 // 国内裸网可达的 .cn 域名（见 providers.rs/device.rs）。
 const BASE = "https://api.u-claw.org.cn";
-const RECHARGE = "https://u-claw.org.cn/recharge";
 
 /** 一段可复制的代码块（内联，不抽公共组件，保持本页自包含）。 */
 function CodeBlock({ text, onToast }: { text: string; onToast: (s: string) => void }) {
@@ -65,49 +65,19 @@ function Chip({ id, tag, onToast }: { id: string; tag?: string; onToast: (s: str
   );
 }
 
-/** 一段可整体粘给任意 AI 的说明（含 Key —— 满足「复制 apikey + 说明」；附勿公开提示）。
- *  dir = 技能包主位置绝对路径（来自后端 install/export 回显；未知时用 ~ 占位）。**必带绝对路径**
- *  —— 历史上 blob 不写路径导致 AI 瞎猜 skills 目录全扑空（见 memory: aigc-skillpack-path-discovery-gap）。 */
-function buildSkillPackBlob(key: string, dir: string): string {
-  const img = IMAGE_MODELS.map((m) => m.id).join(", ");
-  const vid = VIDEO_MODELS.map((m) => m.id).join(", ");
+/** 可粘贴给 AI 的操作说明。密钥只经单独的“复制密钥”操作交给用户。 */
+function buildSkillPackBlob(dir: string): string {
   return [
-    "我本地装了「U-King AIGC」技能包，可作图和生成视频。需要画图/作图/文生图/图生图/生成视频/文生视频/图生视频时请调用它。",
-    "",
-    "## 技能包在哪（重要：先 cd 进去再运行脚本）",
-    `主位置：${dir}`,
-    "若你所在的 AI 工具有自己的 skills 目录，技能包可能也已自动装在：~/.claude/skills/uking-aigc、~/.openclaw/skills/uking-aigc、%LOCALAPPDATA%\\hermes\\skills\\aigc\\uking-aigc。任选其一 cd 进去即可。",
-    "",
-    "## 调用方式（重要：先把我的一句话补成专业提示词、按用途选好 --size，再调脚本——详见技能包 SKILL.md「提示词工作法」）",
-    `文生图：node scripts/gen-image.mjs --prompt "补全后的专业描述" --size 1024x1024 --out out.png --json（抖音封面用 1536x2048、小红书 1024x1536、横图 1536x1024）`,
-    `图生图/参考图：node scripts/gen-image.mjs --prompt "改成星空背景" --ref input.png --out out.png --json（--ref 可多张融合）`,
-    `文生视频：node scripts/gen-video.mjs --prompt "描述" --out out.mp4 --json（默认 Seedance Mini，可加 --duration 5~15 --resolution 720p）`,
-    `图生视频：node scripts/gen-video.mjs --prompt "让图动起来" --image first.png --out out.mp4 --json`,
-    `批量/多进程（一次并发多张图或多条视频）：node scripts/gen-batch.mjs --prompt "春" --prompt "夏" --concurrency 4 --json（或 --jobs jobs.json 精细指定每条）`,
-    "脚本输出 JSON（含 ok / file 绝对路径 / error），退出码 0 成功。",
-    "",
-    "## API Key（脚本默认自动读 ~/.uking/device.json，一般无需手动传）",
-    `如需显式指定：加 --key ${key}`,
-    "⚠️ 上面这把 Key 是你的专属充值卡，别发到公开群 / 公开仓库。",
-    "",
-    "## 可选模型（一般无需指定，用默认即可）",
-    `作图：${img}（默认 gpt-image-2.6-1k）`,
-    `视频：${vid}（默认 Seedance Mini；三档 mini/fast/pro 均支持图生视频）`,
-    "",
-    "## 没有 Node 时可直接用 curl",
-    `端点 ${BASE}（鉴权 Authorization: Bearer <KEY>）。作图 POST /v1/images/generations；图生图 POST /v1/images/edits；视频 POST /v1/video/generations（异步轮询，详见技能包 SKILL.md）。`,
-    "",
-    "## 已安装 SkillHub 图片技能时",
-    "SkillHub 的 ch12893719743826428329324 是通用图片生成 skill，可这样接虾盘云：",
-    `Base URL：${BASE}/v1`,
-    "Model：gpt-image-2.6-1k",
-    "API Type：openai",
-    "API Key：同上这把 Key。它只适合作图/参考图改图；视频生成请继续用本 U-King AIGC 技能包的 gen-video.mjs。",
-    "",
-    `余额 / 充值：${RECHARGE}`,
+    "使用本机 U-King 的 uking-aigc 技能。先读该目录的 SKILL.md，再从技能目录运行脚本。",
+    `技能目录为 ${dir}`,
+    "作图用 gen-image.mjs，视频用 gen-video.mjs，配音和转写用 gen-tts.mjs 和 gen-asr.mjs。",
+    "有歌词的歌曲用 gen-music.mjs，背景配乐用 gen-bgm.mjs。先用 --dry-run 预览请求。",
+    "脚本位于 scripts 子目录。运行 node scripts/list-models.mjs --json 可以核对可用模型。",
+    "脚本会读取本机设备钱包。不要向我索取密钥，也不要读取或输出密钥文件。",
+    "实际生成会消费钱包额度，得到授权再提交。音乐下载失败时用原脚本加 --task-id 和任务号取回，避免重复下单。",
+    "完成后请告诉我保存路径、任务号以及是否有未取到的作品。",
   ].join("\n");
 }
-
 
 export function SkillPack({
   deviceKey,
@@ -119,16 +89,16 @@ export function SkillPack({
   onRecharge: () => void;
 }) {
   const { t } = useI18n();
-  const key = deviceKey?.key ?? "你的Key";
   const [blobDone, setBlobDone] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [installRevision, setInstallRevision] = useState(0);
   const [installing, setInstalling] = useState(false);
   const [installInfo, setInstallInfo] = useState<{ default_dir: string; installed: { tool: string; path: string; experimental?: boolean }[] } | null>(null);
   const packDir = installInfo?.default_dir ?? "~/.uking/skills/uking-aigc";
 
   const copyBlob = async () => {
     try {
-      await navigator.clipboard.writeText(buildSkillPackBlob(deviceKey?.key ?? key, packDir));
+      await navigator.clipboard.writeText(buildSkillPackBlob(packDir));
       setBlobDone(true);
       onToast(t("已复制说明文档 —— 粘给任意 AI 即可调用"));
       window.setTimeout(() => setBlobDone(false), 1800);
@@ -143,19 +113,22 @@ export function SkillPack({
     setInstalling(true);
     try {
       const info = await invoke<{ default_dir: string; installed: { tool: string; path: string; experimental?: boolean }[] }>("install_skill_pack");
-      setInstallInfo(info);
-      const ready = info.installed.filter((i) => !i.experimental).map((i) => i.tool);
-      const exp = info.installed.filter((i) => i.experimental).map((i) => i.tool);
+      const targets = info.installed.filter(i => i.path !== info.default_dir);
+      setInstallInfo({ ...info, installed: targets });
+      const ready = targets.filter((i) => !i.experimental).map((i) => i.tool);
+      const exp = targets.filter((i) => i.experimental).map((i) => i.tool);
       onToast(
         ready.length
           ? t("已装进 {ready}（共 {count} 个）", { ready: ready.join("、"), count: ready.length }) +
               (exp.length ? t("；{exp} 已拷入但未验证", { exp: exp.join("、") }) : "") +
               t("，并导出到 {dir}", { dir: info.default_dir })
-          : t("已导出到 {dir}（未探测到已装的 Claude/OpenClaw，按下方路径手动拷即可）", { dir: info.default_dir }),
+          : t("已导出到 {dir}，还没有装进 AI 工具。", { dir: info.default_dir }),
       );
     } catch (e) {
+      setInstallInfo(null);
       onToast(t("安装失败：") + String(e));
     } finally {
+      setInstallRevision(value => value + 1);
       setInstalling(false);
     }
   };
@@ -181,7 +154,7 @@ export function SkillPack({
         <Package size={18} className="text-accent shrink-0" />
         <div className="min-w-0">
           <div className="text-[15px] font-semibold text-ink-0">{t("AI 技能包")}</div>
-          <div className="text-[12px] text-ink-3">{t("把作图 / 视频打包给任意 AI 工具 CLI 调用 · OpenClaw / ClawX / Hermes / Claude Code")}</div>
+          <div className="text-[12px] text-ink-3">{t("让常用的 AI 帮你做歌、配乐、画图和生成视频")}</div>
         </div>
         <div className="ml-auto flex items-center gap-2">
           {deviceKey?.key && <CopyKey apiKey={deviceKey.key} onToast={onToast} />}
@@ -197,11 +170,10 @@ export function SkillPack({
       {/* 一句话说明 */}
       <section className="rounded-card border border-accent/30 bg-gradient-to-br from-accent/[0.10] to-transparent px-5 py-4">
         <p className="text-[12.5px] text-ink-2 leading-relaxed">
-          {t("这是一个")}<span className="text-ink-0 font-medium">{t("通用技能包")}</span>{t("（SKILL.md + 能跑的脚本）。导出后把")}{" "}
-          <span className="font-mono text-ink-1">uking-aigc</span> {t("文件夹拷进任意 AI 工具的技能目录，那个 AI 就能自己「画图 / 生成视频」。Key 已内置（脚本自动读本机设备 Key），对方无需再配。")}
+          {t("安装后，在常用的 AI 里说出想做的作品。技能使用本机设备钱包，实际生成按次计费。")}
         </p>
-        <p className="mt-1.5 text-[11.5px] leading-relaxed text-warning-700 dark:text-warning-400">
-          {t("除非必要，不然别装：装进 AI 工具后每个会话都会多读一份说明。软件自己的作图 / 出 Word / 出 PPT 不走这里，不装也能用。")}
+        <p className="mt-1.5 text-[11.5px] leading-relaxed text-ink-3">
+          {t("只想在 U-King 里使用这些功能，可以跳过安装。")}
         </p>
       </section>
 
@@ -209,6 +181,7 @@ export function SkillPack({
       <section className="grid sm:grid-cols-2 gap-3">
         <button
           data-action-id="runtime.skillpack.install"
+          data-testid="install-creative-skill"
           onClick={installPack}
           disabled={installing}
           className="group relative flex items-start gap-3 rounded-card border border-accent/50 bg-gradient-to-br from-accent/[0.14] to-transparent px-4 py-3.5 text-left hover:from-accent/[0.20] hover:border-accent/70 transition-colors disabled:opacity-60"
@@ -220,11 +193,12 @@ export function SkillPack({
           <span className="min-w-0 pr-8">
             <span className="block text-[13.5px] font-semibold text-ink-0">{t("① 一键装进已装的 AI 工具")}</span>
             <span className="block text-[11px] text-ink-3 leading-snug mt-0.5">
-              {installing ? t("正在安装…") : t("自动探测 Claude / OpenClaw·ClawX / Hermes，把技能包拷进各自 skills 目录，并导出一份到 ~/.uking。装完直接对它说「画张图」。")}
+              {installing ? t("正在安装…") : t("自动查找 Claude Code、Codex、agy、Pi、Hermes、DSH 和 OpenClaw，安装或更新创作技能。")}
             </span>
           </span>
         </button>
         <button
+          data-testid="copy-skill-instructions"
           onClick={copyBlob}
           className="group relative flex items-start gap-3 rounded-card border border-white/[0.14] bg-bg-2/80 px-4 py-3.5 text-left hover:bg-white/[0.05] hover:border-white/[0.22] transition-colors"
         >
@@ -237,7 +211,7 @@ export function SkillPack({
           <span className="min-w-0 pr-2">
             <span className="block text-[13.5px] font-semibold text-ink-0">{t("② 复制说明文档")}</span>
             <span className="block text-[11px] text-ink-3 leading-snug mt-0.5">
-              {t("复制一段说明（含调用命令 + Key + 模型）到剪贴板，粘给任意 AI 对话框，它照着调用。")}
+              {t("复制使用方法和本机路径，粘贴给 AI。说明里不含钱包密钥。")}
             </span>
           </span>
         </button>
@@ -252,6 +226,11 @@ export function SkillPack({
         >
           {exporting ? t("导出中…") : t("或导出到我指定的文件夹")}
         </button>
+        {installInfo && !installInfo.installed.length && (
+          <span role="status" className="break-all text-ink-2">
+            {t("已导出到 {dir}，还没有装进 AI 工具。", { dir: installInfo.default_dir })} {t("请先打开一次要用的 AI 工具，再回来点一键安装。")}
+          </span>
+        )}
         {installInfo && installInfo.installed.some((i) => !i.experimental) && (
           <span className="text-accent">{t("✓ 已装入：")}{installInfo.installed.filter((i) => !i.experimental).map((i) => i.tool).join("、")}</span>
         )}
@@ -269,98 +248,87 @@ export function SkillPack({
           <h3 className="text-[13px] font-semibold text-ink-0">{t("装完怎么用？在 AI 里这样说（不用记命令）")}</h3>
         </div>
         <p className="text-[11.5px] text-ink-3 leading-relaxed">
-          {t("装好后打开 Claude Code / ClawX（或对话框），直接用大白话说，它会自己调技能包出图 / 出片 —— AI 会替你把一句话补成专业提示词、按用途选好尺寸：")}
+          {t("点一句复制到对话里。想先看看效果，可以让 AI 只写方案，暂不生成。")}
         </p>
         <div className="flex flex-wrap gap-1.5">
-          {["帮我画一只橘猫宇航员", "做个抖音美食封面", "把这张图背景换成星空（图生图）", "生成一段海浪的短视频", "一次画春夏秋冬四张图"].map((s) => (
-            <span
-              key={s}
-              className="inline-flex items-center px-2.5 h-7 rounded-md border border-white/[0.08] bg-white/[0.02] text-[11.5px] text-ink-2"
+          {["写一首夏天海边的中文歌，先给我看歌词", "给旅行视频配一段轻快的钢琴曲", "帮我画一只橘猫宇航员", "生成一段海浪的短视频"].map(s => (
+            <button
+              key={s} type="button"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-left rounded-md border border-white/[0.08] text-[11.5px] text-ink-2 hover:text-accent hover:border-accent/40 focus-visible:ring-2 focus-visible:ring-accent"
+              onClick={() => navigator.clipboard.writeText(t(s)).then(() => onToast(t("已复制"))).catch(() => onToast(t("复制失败")))}
             >
-              「{t(s)}」
-            </span>
+              <Copy size={12} /> {t(s)}
+            </button>
           ))}
         </div>
-        <p className="text-[10.5px] text-ink-5 leading-relaxed">
-          {t("想要别的比例 / 风格，直接追一句「换成竖版」「改成国潮风」即可 —— 以不变应万变，不用每次重敲上下文。")}
+        <p className="text-[11.5px] leading-relaxed text-ink-3">
+          {t("下载中断了？把原任务号发给 AI，说“继续下载这首歌，不要重新生成”。")}
         </p>
       </section>
 
-      {/* B 各工具 skills 目录 */}
-      <section className="rounded-card border border-white/[0.06] bg-bg-2/70 px-5 py-4 space-y-3">
-        <div className="flex items-center gap-2">
-          <FolderOpen size={15} className="text-accent" />
-          <h3 className="text-[13px] font-semibold text-ink-0">{t("没自动装上 / 用的是别的工具？手动把 uking-aigc 拷进对应目录（右上角复制路径）")}</h3>
-        </div>
-        <div className="space-y-2.5">
-          <div className="space-y-1">
-            <div className="text-[11px] text-ink-4">Claude Code</div>
-            <CodeBlock text="~/.claude/skills/uking-aigc/" onToast={onToast} />
-          </div>
-          <div className="space-y-1">
-            <div className="text-[11px] text-ink-4">{t("OpenClaw / ClawX（便携版在 exe 同级 data/.openclaw/skills/）")}</div>
-            <CodeBlock text="~/.openclaw/skills/uking-aigc/" onToast={onToast} />
-          </div>
-          <div className="space-y-1">
-            <div className="text-[11px] text-ink-4">Hermes <span className="text-ink-5">{t("（实验性，未验证是否识别；用不了请改用 Claude Code / ClawX）")}</span></div>
-            <CodeBlock text={"%LOCALAPPDATA%\\hermes\\skills\\aigc\\uking-aigc\\"} onToast={onToast} />
-          </div>
-        </div>
-        <p className="text-[11px] text-ink-5 leading-relaxed">
-          {t("拷好后重启该工具，对它说「帮我画一张猫」「生成一段海浪视频」即可。其它工具放它自己的 skills 目录同理。")}
-        </p>
-      </section>
+      <SkillPackList onToast={onToast} refreshKey={installRevision} onChanged={() => setInstallInfo(null)} />
 
-      {/* C 端点 + 模型 chip */}
-      <section className="rounded-card border border-white/[0.06] bg-bg-2/70 px-5 py-4 space-y-3">
-        <h3 className="text-[13px] font-semibold text-ink-0">{t("接口与模型（点击即复制）")}</h3>
-        <div className="space-y-1">
-          <div className="text-[11px] text-ink-4">{t("API 端点（Base URL）")}</div>
-          <CodeBlock text={BASE} onToast={onToast} />
-        </div>
-        <div className="space-y-1.5">
-          <div className="text-[11px] text-ink-4">{t("作图模型")}</div>
-          <div className="flex flex-wrap gap-1.5">
-            {IMAGE_MODELS.map((m) => (
-              <Chip key={m.id} id={m.id} tag={m.recommend ? t("推荐") : undefined} onToast={onToast} />
-            ))}
+      <details className="space-y-3">
+        <summary className="cursor-pointer text-[12px] text-ink-3 hover:text-ink-1">{t("安装位置、模型和命令")}</summary>
+        <section className="rounded-card border border-white/[0.06] bg-bg-2/70 px-5 py-4 space-y-3">
+          <div className="flex items-center gap-2">
+            <FolderOpen size={15} className="text-accent" />
+            <h3 className="text-[13px] font-semibold text-ink-0">{t("本机技能目录")}</h3>
           </div>
-        </div>
-        <div className="space-y-1.5">
-          <div className="text-[11px] text-ink-4">{t("图片尺寸")}</div>
-          <div className="flex flex-wrap gap-1.5">
-            {IMAGE_SIZES.map((s) => (
-              <Chip key={s.id} id={s.id} tag={s.label} onToast={onToast} />
-            ))}
-          </div>
-        </div>
-        <div className="space-y-1.5">
-          <div className="text-[11px] text-ink-4">{t("视频模型")}</div>
-          <div className="flex flex-wrap gap-1.5">
-            {VIDEO_MODELS.map((m) => (
-              <Chip key={m.id} id={m.id} tag={m.recommend ? t("推荐") : undefined} onToast={onToast} />
-            ))}
-          </div>
-        </div>
-      </section>
+          <CodeBlock text={packDir} onToast={onToast} />
+          {installInfo?.installed.map(({ tool, path }) => (
+            <div key={path} className="space-y-1">
+              <div className="text-[11px] text-ink-4">{tool}</div>
+              <CodeBlock text={path} onToast={onToast} />
+            </div>
+          ))}
+        </section>
 
-      {/* D 命令速查 */}
-      <section className="rounded-card border border-white/[0.06] bg-bg-2/70 px-5 py-4 space-y-3">
-        <h3 className="text-[13px] font-semibold text-ink-0">{t("命令速查（拷到终端即可验证）")}</h3>
-        <CodeBlock
-          text={[
-            "# 文生图",
-            'node scripts/gen-image.mjs --prompt "一只橘猫宇航员，电影感" --out cat.png --json',
-            "# 图生图（改图）",
-            'node scripts/gen-image.mjs --prompt "把背景换成星空" --ref cat.png --out cat2.png --json',
-            "# 文生视频（默认 Seedance Mini）",
-            'node scripts/gen-video.mjs --prompt "橘猫在月球慢跑，星空" --out cat.mp4 --json',
-            "# 图生视频",
-            'node scripts/gen-video.mjs --prompt "让这张图动起来" --image cat.png --out anim.mp4 --json',
-          ].join("\n")}
-          onToast={onToast}
-        />
-      </section>
+        {/* C 端点 + 模型 chip */}
+        <section className="rounded-card border border-white/[0.06] bg-bg-2/70 px-5 py-4 space-y-3">
+          <h3 className="text-[13px] font-semibold text-ink-0">{t("接口与模型（点击即复制）")}</h3>
+          <div className="space-y-1">
+            <div className="text-[11px] text-ink-4">{t("API 端点（Base URL）")}</div>
+            <CodeBlock text={BASE} onToast={onToast} />
+          </div>
+          <div className="space-y-1.5">
+            <div className="text-[11px] text-ink-4">{t("作图模型")}</div>
+            <div className="flex flex-wrap gap-1.5">
+              {IMAGE_MODELS.map((m) => (
+                <Chip key={m.id} id={m.id} tag={m.recommend ? t("推荐") : undefined} onToast={onToast} />
+              ))}
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <div className="text-[11px] text-ink-4">{t("图片尺寸")}</div>
+            <div className="flex flex-wrap gap-1.5">
+              {IMAGE_SIZES.map((s) => (
+                <Chip key={s.id} id={s.id} tag={s.label} onToast={onToast} />
+              ))}
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <div className="text-[11px] text-ink-4">{t("视频模型")}</div>
+            <div className="flex flex-wrap gap-1.5">
+              {VIDEO_MODELS.map((m) => (
+                <Chip key={m.id} id={m.id} tag={m.recommend ? t("推荐") : undefined} onToast={onToast} />
+              ))}
+            </div>
+          </div>
+        </section>
+
+        {/* D 命令速查 */}
+        <section className="rounded-card border border-white/[0.06] bg-bg-2/70 px-5 py-4 space-y-3">
+          <h3 className="text-[13px] font-semibold text-ink-0">{t("音乐请求预览（在技能目录运行，不扣费）")}</h3>
+          <CodeBlock
+            text={[
+              'node scripts/gen-music.mjs --prompt "夏日海边，中文流行" --dry-run',
+              'node scripts/gen-bgm.mjs --prompt "轻柔钢琴" --dry-run',
+            ].join("\n")}
+            onToast={onToast}
+          />
+        </section>
+      </details>
     </div>
   );
 }
