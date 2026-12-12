@@ -83,3 +83,15 @@ test("incomplete or stale release inputs fail before making any request", async 
     { ...manifest, modelCatalog: { version: -1 } },
   ]) await assert.rejects(checks(bad));
 });
+
+test("a release with an installer checks its exact script on every website", async () => {
+  const body = await readFile(new URL("../website/install-mac.sh", import.meta.url));
+  const macInstaller = { sha256: sha(body), bytes: body.length };
+  const urls = (await checks({ ...manifest, macInstaller })).filter(t => t.url.endsWith("/install-mac.sh"));
+  assert.ok(urls.length >= 3);
+  assert.ok((await verify(urls, () => body)).ok);
+  const changed = Buffer.from(body);
+  changed[changed.length - 1] ^= 1;
+  assert.equal((await verify(urls, () => changed)).ok, false);
+  await assert.rejects(checks({ ...manifest, macInstaller: { ...macInstaller, sha256: "b".repeat(64) } }));
+});

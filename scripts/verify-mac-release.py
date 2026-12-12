@@ -14,6 +14,7 @@ from pathlib import Path
 
 
 APP_NAME = "U-King.app"
+PUBLIC_KEY = Path(__file__).resolve().parents[1] / "src-tauri/keys/mac-update-v1.pub"
 COMMAND_TIMEOUT_SECONDS = 120
 
 
@@ -69,6 +70,18 @@ def app_metadata(app: Path, expected_version: str) -> tuple[str, str]:
     executable_path = app / "Contents" / "MacOS" / executable
     if not executable_path.is_file() or executable_path.is_symlink():
         raise VerificationError(f"missing {APP_NAME} executable")
+    key = PUBLIC_KEY.read_bytes()
+    if not key.startswith(b"-----BEGIN PUBLIC KEY-----"):
+        raise VerificationError("invalid update public key")
+    archs = run(["lipo", "-archs", str(executable_path)]).decode().split()
+    if set(archs) != {"arm64", "x86_64"}:
+        raise VerificationError("expected both arm64 and x86_64 slices")
+    with tempfile.TemporaryDirectory(prefix="uking-verify-slices-") as temp:
+        for arch in archs:
+            out = Path(temp) / arch
+            run(["lipo", str(executable_path), "-thin", arch, "-output", str(out)])
+            if key not in out.read_bytes():
+                raise VerificationError(f"missing pinned update public key for {arch}")
     return version, sha256(executable_path)
 
 
@@ -169,6 +182,7 @@ def main() -> int:
         "schema": 1,
         "version": args.version,
         "sourceCommit": args.source_commit,
+        "updatePublicKeySha256": sha256(PUBLIC_KEY),
         "signingMode": zip_signing_mode,
         "zip": artifact(args.zip, zip_version, zip_executable_sha256),
         "dmg": artifact(args.dmg, dmg_version, dmg_executable_sha256),

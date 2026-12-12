@@ -13,11 +13,12 @@
  *   "websiteDir": "D:/work/u-king/website",
  *   "targets": [{ "host": "release-host", "downloadDir": "/srv/download", "additionalDownloadDirs": ["/srv/site/uking/download"],
  *     "versionPaths": ["/srv/site/uking/version.json"], "skillPaths": ["/srv/site/uking/install-windows.json"],
- *     "modelCatalogPaths": ["/srv/site/uking/xiapan-models.json"], "sudo": false }],
+ *     "modelCatalogPaths": ["/srv/site/uking/xiapan-models.json", "/srv/site/uking/skills/xiapan-models.json"],
+ *     "macInstallerPaths": ["/srv/site/uking/install-mac.sh"], "sudo": false }],
  *   "oss": { "binary": "ossutil", "bucketPrefix": "oss://example-bucket/uking" }
  * }
  */
-import { createHash, randomUUID, sign } from "node:crypto";
+import { createHash, randomUUID, sign, verify } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -180,21 +181,23 @@ async function readConfig(configArg) {
     if (new Set(downloadDirs).size !== downloadDirs.length) fail(`config.targets[${index}] 下载目录不能重复`);
     if (!Array.isArray(target.versionPaths) || target.versionPaths.length === 0) fail(`config.targets[${index}].versionPaths 至少需要一项`);
     if (target.sudo !== undefined && typeof target.sudo !== "boolean") fail(`config.targets[${index}].sudo 必须是布尔值`);
+    function paths(field, file) {
+      const entries = target[field] === undefined ? [] : target[field];
+      if (!Array.isArray(entries)) fail(`config.targets[${index}].${field} 必须是数组`);
+      const normalized = entries.map((entry, j) => requireRemotePath(entry, `config.targets[${index}].${field}[${j}]`));
+      if (new Set(normalized).size !== normalized.length) fail(`${field} 不能重复`);
+      if (file && normalized.some(dest => path.posix.basename(dest) !== file)) fail(`${field} 必须指向 ${file}`);
+      return normalized;
+    }
     return {
       host,
       downloadDir,
       downloadDirs,
       sudo: target.sudo === true,
-      versionPaths: target.versionPaths.map((entry, pathIndex) => requireRemotePath(entry, `config.targets[${index}].versionPaths[${pathIndex}]`)),
-      skillPaths: target.skillPaths === undefined ? [] : (() => {
-        if (!Array.isArray(target.skillPaths)) fail(`config.targets[${index}].skillPaths 必须是数组`);
-        return target.skillPaths.map((entry, pathIndex) => requireRemotePath(entry, `config.targets[${index}].skillPaths[${pathIndex}]`));
-      })(),
-      // 虾盘云模型目录（xiapan-models.json）的热下发落点，跟 skillPaths 同一套部署路径（线上 /uking/ 目录）。
-      modelCatalogPaths: target.modelCatalogPaths === undefined ? [] : (() => {
-        if (!Array.isArray(target.modelCatalogPaths)) fail(`config.targets[${index}].modelCatalogPaths 必须是数组`);
-        return target.modelCatalogPaths.map((entry, pathIndex) => requireRemotePath(entry, `config.targets[${index}].modelCatalogPaths[${pathIndex}]`));
-      })(),
+      versionPaths: paths("versionPaths"),
+      skillPaths: paths("skillPaths"),
+      modelCatalogPaths: paths("modelCatalogPaths"),
+      macInstallerPaths: paths("macInstallerPaths", "install-mac.sh"),
     };
   });
   if (!isObject(config.oss)) fail("config.oss 必须是对象");
@@ -346,6 +349,10 @@ async function readMacReleaseProof(config, source, artifacts) {
   }
   if (!isObject(proof) || proof.schema !== 1) fail("mac-release-proof.json 必须是 schema=1 的对象");
   if (proof.version !== config.version) fail(`mac-release-proof.json version=${proof.version ?? "缺失"}，期望 ${config.version}`);
+  if (!["ad-hoc", "developer-id"].includes(proof.signingMode)) fail("Mac 签名模式无效");
+  if (proof.updatePublicKeySha256 !== await sha256(path.join(ROOT, "src-tauri/keys/mac-update-v1.pub"))) {
+    fail("Mac 构建证明中缺少匹配的更新验签公钥");
+  }
   if (proof.sourceCommit !== source.commit) fail("mac-release-proof.json sourceCommit 与当前源码提交不一致");
   const zip = artifacts.find((artifact) => artifact.kind === "mac-zip");
   const dmg = artifacts.find((artifact) => artifact.kind === "mac-dmg");
@@ -361,7 +368,10 @@ async function readMacReleaseProof(config, source, artifacts) {
     }
   }
   if (proof.zip.executableSha256 !== proof.dmg.executableSha256) fail("Mac ZIP 与 DMG 的 app 可执行文件哈希不一致");
-  return { sha256: await sha256(proofPath), sourceCommit: proof.sourceCommit, executableSha256: proof.zip.executableSha256 };
+  return {
+    sha256: await sha256(proofPath), sourceCommit: proof.sourceCommit, executableSha256: proof.zip.executableSha256,
+    signingMode: proof.signingMode, updatePublicKeySha256: proof.updatePublicKeySha256,
+  };
 }
 
 async function inspectArtifacts(config, source) {
@@ -463,13 +473,14 @@ async function freezeReleaseInputs(inspected, websiteVersion, config) {
   delete version.mac_manifest_sig;
   if (macZip) {
     version.mac_sha256 = macZip.sha256;
-    // The corresponding PEM public key is embedded via UKING_MAC_MANIFEST_PUBKEY_PEM.
+    // Sign even after migrating to Developer ID so earlier clients can authenticate the transition.
     const signingKeyPath = process.env.UKING_MAC_MANIFEST_PRIVATE_KEY_PATH;
-    if (signingKeyPath) {
-      const key = await fs.readFile(signingKeyPath);
-      const payload = Buffer.from(`v1\n${version.version}\n${macZip.sha256.toLowerCase()}\n`);
-      version.mac_manifest_sig = sign("sha256", payload, key).toString("base64");
-    }
+    if (!signingKeyPath) fail("未指定更新清单签名密钥 UKING_MAC_MANIFEST_PRIVATE_KEY_PATH");
+    const publicKey = await fs.readFile(path.join(ROOT, "src-tauri/keys/mac-update-v1.pub"));
+    const payload = Buffer.from(`v1\n${version.version}\n${macZip.sha256.toLowerCase()}\n`);
+    const signature = sign("sha256", payload, await fs.readFile(signingKeyPath));
+    if (!verify("sha256", payload, publicKey, signature)) fail("签名密钥与应用内的更新公钥不匹配");
+    version.mac_manifest_sig = signature.toString("base64");
   } else {
     delete version.mac_sha256;
   }
@@ -512,7 +523,18 @@ async function freezeReleaseInputs(inspected, websiteVersion, config) {
     await fs.writeFile(catalogPath, hostedBuffer, { flag: "wx" });
     modelCatalog = { name: "xiapan-models.json", path: catalogPath, bytes: hostedBuffer.length, sha256: await sha256(catalogPath), version: parsedCatalog.version };
   }
-  return { snapshotDir, artifacts, metadata, skill, modelCatalog, macZipInfoPlistVersion: inspected.macZipInfoPlistVersion, macReleaseProof: inspected.macReleaseProof };
+  let macInstaller = null;
+  if (config.targets.some(t => t.macInstallerPaths.length)) {
+    const name = "install-mac.sh";
+    const src = await fs.readFile(path.join(ROOT, "website", name));
+    if (!src.toString("utf8").startsWith("#!/bin/sh\n") || !src.equals(await fs.readFile(path.join(config.websiteDir, name)))) {
+      fail("Mac 安装脚本缺少解释器声明、换行符有误或与源码不一致");
+    }
+    const file = path.join(snapshotDir, name);
+    await fs.writeFile(file, src, { flag: "wx" });
+    macInstaller = { name, path: file, bytes: src.length, sha256: createHash("sha256").update(src).digest("hex") };
+  }
+  return { snapshotDir, artifacts, metadata, skill, modelCatalog, macInstaller, macZipInfoPlistVersion: inspected.macZipInfoPlistVersion, macReleaseProof: inspected.macReleaseProof };
 }
 
 async function ossDownloadedHash(oss, objectPath, localDir) {
@@ -563,36 +585,23 @@ async function publish(config, plan, journal, persistJournal) {
     await persistJournal();
   }
 
-  if (plan.skill) {
-    console.log("二进制已核验；同步对应的装机清单…");
-    for (let index = 0; index < config.targets.length; index += 1) {
-      const target = config.targets[index];
-      if (target.skillPaths.length === 0) continue;
+  for (const [file, paths, phase, commits] of [
+    [plan.skill, "skillPaths", "target-skill", journal.skillTargetsCommitted],
+    [plan.modelCatalog, "modelCatalogPaths", "target-model-catalog", journal.modelCatalogTargetsCommitted],
+    [plan.macInstaller, "macInstallerPaths", "target-mac-installer", journal.macInstallerTargetsCommitted],
+  ]) {
+    if (!file) continue;
+    console.log(`同步 ${file.name}…`);
+    for (const [index, target] of config.targets.entries()) {
+      if (!target[paths].length) continue;
       const staged = [];
-      for (const remotePath of target.skillPaths) {
-        staged.push(await remoteStage(target, plan.skill.path, remotePath, plan.skill.sha256, releaseId));
+      for (const remotePath of target[paths]) {
+        staged.push(await remoteStage(target, file.path, remotePath, file.sha256, releaseId));
       }
-      journal.inFlight = { phase: "target-skill", targetIndex: index };
+      journal.inFlight = { phase, targetIndex: index };
       await persistJournal();
       await remoteCommit(target, staged);
-      journal.skillTargetsCommitted.push(index);
-      journal.inFlight = null;
-      await persistJournal();
-    }
-  }
-  if (plan.modelCatalog) {
-    console.log("二进制已核验；同步模型目录 xiapan-models.json…");
-    for (let index = 0; index < config.targets.length; index += 1) {
-      const target = config.targets[index];
-      if (target.modelCatalogPaths.length === 0) continue;
-      const staged = [];
-      for (const remotePath of target.modelCatalogPaths) {
-        staged.push(await remoteStage(target, plan.modelCatalog.path, remotePath, plan.modelCatalog.sha256, releaseId));
-      }
-      journal.inFlight = { phase: "target-model-catalog", targetIndex: index };
-      await persistJournal();
-      await remoteCommit(target, staged);
-      journal.modelCatalogTargetsCommitted.push(index);
+      commits.push(index);
       journal.inFlight = null;
       await persistJournal();
     }
@@ -668,6 +677,7 @@ async function main() {
     macZipInfoPlistVersion: frozen.macZipInfoPlistVersion,
     macReleaseProof: frozen.macReleaseProof,
     ...(frozen.skill ? { installSkill: { bytes: frozen.skill.bytes, sha256: frozen.skill.sha256 } } : {}),
+    ...(frozen.macInstaller ? { macInstaller: { bytes: frozen.macInstaller.bytes, sha256: frozen.macInstaller.sha256 } } : {}),
     ...(frozen.modelCatalog ? { modelCatalog: { version: frozen.modelCatalog.version, bytes: frozen.modelCatalog.bytes, sha256: frozen.modelCatalog.sha256 } } : {}),
     artifacts: frozen.artifacts.map(({ name, kind, bytes, sha256, fileVersion }) => ({ name, kind, bytes, sha256, ...(fileVersion ? { fileVersion } : {}) })),
   };
@@ -679,6 +689,7 @@ async function main() {
   await writeNewJson(manifestPath, manifest);
   console.log(`发布计划就绪：${config.version}，已校验 4 个产物、Windows FileVersion 与 Mac 构建证明。`);
   console.log(`manifest: ${manifestPath}`);
+  if (!frozen.macInstaller) console.log("未配置 macInstallerPaths，本次没有同步 Mac 安装脚本。");
   if (!frozen.modelCatalog) console.log("提示：配置里没有 modelCatalogPaths，本次不发布 xiapan-models.json（模型目录热下发副本不会更新）。");
   else console.log(`模型目录 xiapan-models.json v${frozen.modelCatalog.version} 已校验（源码 / 部署目录 / 内嵌三份一致）。`);
   if (args.mode === "publish") {
@@ -694,6 +705,7 @@ async function main() {
       binaryTargetsCommitted: [],
       skillTargetsCommitted: [],
       modelCatalogTargetsCommitted: [],
+      macInstallerTargetsCommitted: [],
       ossBinariesVerified: [],
       metadataTargetsCommitted: [],
       ossMetadataVerified: false,

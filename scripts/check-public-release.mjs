@@ -53,6 +53,15 @@ export async function checks(manifest) {
     }
   }
   const versions = new Map(installer("VERSION_URLS").map(u => [u.host, u.href]));
+  if (manifest.macInstaller !== undefined) {
+    const script = await readFile(join(root, "website/install-mac.sh"));
+    if (hash(script) !== manifest.macInstaller?.sha256 || script.length !== manifest.macInstaller?.bytes) {
+      throw new Error("Mac 安装脚本与发布快照不一致");
+    }
+    for (const base of versions.values()) {
+      targets.push({ url: new URL("install-mac.sh", base).href, bytes: script.length, sha256: hash(script) });
+    }
+  }
   for (const host of versions.keys()) if (!dirs.has(host)) throw new Error(host + " 缺少 Windows 下载源");
   for (const [host, dir] of dirs) {
     targets.push({ url: versions.get(host) ?? new URL("version.json", dir).href, sha256: websiteVersionSha256, version });

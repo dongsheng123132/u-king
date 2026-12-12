@@ -1543,8 +1543,11 @@ fn download_new_mac_app(
             }
             let zip_hash_verified = check_mac_zip_hash(&zip, info.mac_zip_sha256.as_deref(), deadline)?;
             let manifest_verified = if trusted_team.is_none() && zip_hash_verified {
-                match (option_env!("UKING_MAC_MANIFEST_PUBKEY_PEM"), info.mac_manifest_sig.as_deref(), info.mac_zip_sha256.as_deref()) {
-                    (Some(key), Some(signature), Some(digest)) => {
+                // Official builds always have an anchor, including builds from a clean checkout.
+                let key = option_env!("UKING_MAC_MANIFEST_PUBKEY_PEM")
+                    .unwrap_or(include_str!("../keys/mac-update-v1.pub"));
+                match (info.mac_manifest_sig.as_deref(), info.mac_zip_sha256.as_deref()) {
+                    (Some(signature), Some(digest)) => {
                         verify_mac_manifest_signature(&attempt, &info.latest, digest, signature, key, deadline).is_ok()
                     }
                     _ => false,

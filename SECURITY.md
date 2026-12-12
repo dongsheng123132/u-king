@@ -45,3 +45,7 @@ Get-Content .\SHA256SUMS
 ```
 
 哈希与清单一致，即可确认产物在下载途中未被篡改（本 release 由 `.github/workflows/release.yml` 在 GitHub Actions 的 `windows-latest` 上构建并生成清单）。
+
+## Mac 应用内更新
+
+1.6.0 起，官方通用包的 Apple 芯片和 Intel 版本都内置 [Mac 更新公钥](src-tauri/keys/mac-update-v1.pub)。应用内更新会验证版本、ZIP 的 SHA-256、发布清单的签名和应用签名。清单签名的输入为 UTF-8 编码的 `v1\n<版本号>\n<小写 ZIP 哈希>\n`，换行符为 LF。清单签名不代表 Apple 公证。首次安装请使用官网或 GitHub 正式发布页。1.5.2 的 Mac 客户端缺少公钥，需要手动安装一次。

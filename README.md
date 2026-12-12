@@ -27,7 +27,7 @@ AI CLI 的第一步常常卡在 Node、PATH、镜像、配置文件和模型连�
 安装包从 [最新 Release](https://github.com/dongsheng123132/u-king/releases/latest) 下载——这个链接永远指向最新版本，不用记版本号；历史版本在 [Releases 列表](https://github.com/dongsheng123132/u-king/releases) 里，也可以走 [官网](https://www.u-king.org)。
 
 - Windows：`U-King-Setup.exe` 是安装版（装到当前用户，不需要管理员权限）；`U-King.exe` 是绿色版单文件，双击即用。
-- macOS：提供 dmg / zip。
+- macOS 提供 Apple 芯片和 Intel 通用的 DMG 和 ZIP。1.5.2 的 Mac 客户端缺少更新验签公钥，请从[官网](https://www.u-king.org)重新安装一次。1.6.0 的 Mac 包为本地签名，未经 Apple 公证。
 
 每个 release 都附一份 `SHA256SUMS`（`sha256sum` 格式：`<哈希>  <文件名>`）。下载后先核对再安装：
 
@@ -106,7 +106,7 @@ pnpm run action-parity:verify
 git tag v1.4.10 && git push origin v1.4.10    # 触发 release.yml
 ```
 
-打错了或要重跑某个 tag：`gh workflow run release.yml -f tag=v1.4.10`。产物同时留作 `windows-installer` artifact（Actions 页面保留 14 天）。Mac 包仍走 `.github/workflows/build-mac.yml`（手动触发，产物在 artifacts 与官网），尚未接入这条自动发布链。
+打错了或要重跑某个 tag：`gh workflow run release.yml -f tag=v1.4.10`。产物同时留作 `windows-installer` artifact（Actions 页面保留 14 天）。Mac 包按 `.github/workflows/build-mac.yml` 生成。发布者还需要按[网站发布说明](website/README.md)同步官网及应用内更新源，核对用户实际能下载到的文件。
 
 ## 参与贡献
 
