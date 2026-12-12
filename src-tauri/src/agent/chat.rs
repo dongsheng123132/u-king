@@ -1,6 +1,7 @@
 //! U-King 原生对话 —— Rust curl 流式调虾盘云 + **工具循环 + 审批模式**（copy Codex）。
 //!
 //! ## 审批模式（对齐 Codex：自动 / 全授权）
+//! - `smart` 只自动新建隔离目录内的常用文档，其他写入和命令需要批准。
 //! - `ask`  每步确认：写文件 / 跑命令都要用户点批准。
 //! - `auto` 自动模式：写文件自动、跑命令仍要批准（Codex 的 Auto Edit）。
 //! - `full` 全授权：写文件 + 跑命令都自动（Codex 的 Full Auto）。
@@ -11,9 +12,11 @@
 //! 绝不信模型或前端传来的路径/命令。
 //!
 //! ## 工具
-//! generate_image（零风险）· generate_video（零风险，异步出片，复用 video.rs Seedance 管线）·
+//! create_document（工作区内新成果）· uking_action（管理 U-King）·
 //! list_dir/read_file（读，自动）· write_file（写，按模式审批）·
 //! run_command（跑命令，按模式审批 + 硬黑名单；可用它跑 `claude -p`/`codex exec` 委派复杂编程给专业 agent）。
+
+mod documents;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -379,57 +382,9 @@ pub(crate) fn head_tail(s: &str, cap: usize) -> String {
     format!("{}\n…（中间省略约 {} 字符，只保留首尾）…\n{}", &s[..h], omitted, &s[t..])
 }
 
-/// auto 模式下：一条命令是否「明显只读/安全」可自动跑（否则仍要用户批准）。保守——拿不准就当不安全，
-/// 让它去问。借鉴 grok auto_mode：只在本机、可撤销、不越界的才放；写盘/删除/装包/网络/git 写/提权/管道链一律问。
-fn is_safe_readonly_command(cmd: &str) -> bool {
-    if is_dangerous(cmd) {
-        return false;
-    }
-    let c = cmd.trim().to_lowercase();
-    if c.is_empty() {
-        return false;
-    }
-    // 含这些一律要问（写重定向/删除移动/建目录/装包/网络/git 改动/提权/后台/命令拼接/子命令替换）
-    const UNSAFE_HINT: &[&str] = &[
-        ">", "|", "&", ";", "`", "$(", "rm ", "del ", "erase ", "move ", "ren ", "cp ", "mv ",
-        "mkdir", "rmdir", "install", "uninstall", "curl ", "wget ", "iwr", "irm", "invoke-web",
-        "git push", "git commit", "git reset", "git checkout", "git clean", "git rebase",
-        "git merge", "git pull", "git fetch", "sudo", "runas", "start ", "reg ", "sc ", "net ",
-        "taskkill", "kill ", "chmod", "chown", "attrib", "set ", "setx", "export ",
-    ];
-    if UNSAFE_HINT.iter().any(|h| c.contains(h)) {
-        return false;
-    }
-    // 首个有意义 token（跳过 timeout/env 等外壳）
-    let first = c
-        .split_whitespace()
-        .find(|t| !matches!(*t, "timeout" | "env" | "nice" | "stdbuf"))
-        .unwrap_or("");
-    // git / 包管理 / cargo 只放只读子命令
-    let sub = || c.split_whitespace().nth(1).unwrap_or("");
-    match first {
-        "git" => matches!(
-            sub().as_ref(),
-            "status" | "log" | "diff" | "show" | "branch" | "remote" | "config" | "rev-parse"
-                | "ls-files" | "blame" | "describe" | "tag" | "shortlog"
-        ),
-        "npm" | "pnpm" | "yarn" => matches!(
-            sub().as_ref(),
-            "test" | "ls" | "list" | "view" | "outdated" | "why" | "root" | "run"
-                | "--version" | "-v"
-        ),
-        "cargo" => matches!(
-            sub().as_ref(),
-            "check" | "build" | "test" | "clippy" | "fmt" | "tree" | "--version" | "-v"
-        ),
-        // 纯只读命令
-        other => matches!(
-            other,
-            "ls" | "dir" | "type" | "cat" | "head" | "tail" | "echo" | "pwd" | "cd" | "whoami"
-                | "date" | "find" | "where" | "which" | "tree" | "wc" | "sort" | "uniq" | "grep"
-                | "rg" | "ver" | "hostname" | "printenv"
-        ),
-    }
+/// 识别不到的模式按严格模式处理。普通命令是任意代码，不能按首个单词自动授权。
+fn auto_write(mode: &str) -> bool {
+    matches!(mode, "auto" | "full")
 }
 
 /// diff 预览发给前端时给内容封顶（太大不塞满事件 / 卡 WebView）。按字符边界安全截断。
@@ -460,11 +415,20 @@ fn diff_cap(s: &str) -> String {
 fn tools_spec(has_workspace: bool, allow_actions: bool) -> Value {
     let mut arr = Vec::new();
     if has_workspace {
+        arr.push(json!({ "type": "function", "function": {
+            "name": "create_document",
+            "description": "直接在工作文件夹的「助手成果」中新建 Word、Excel、Markdown 或纯文本文件，自动重名避让。优先用它交付文件，不需要命令行、脚本或安装软件。一次生成一个，多个文件可以同轮并列调用。",
+            "parameters": { "type": "object", "properties": {
+                "name": { "type": "string", "description": "只给文件名（含 .docx/.xlsx/.md/.txt），不含路径" },
+                "text": { "type": "string", "description": "Word、Markdown 或纯文本的正文，Word 支持行首 # 标题和 ## 小标题" },
+                "rows": { "type": "array", "description": "Excel 专用，首行表头，每行相同列数，编号用字符串，数字用数值。不会执行公式。", "items": { "type": "array", "items": { "type": ["string", "number", "boolean", "null"] } } }
+            }, "required": ["name"] }
+        }}));
         arr.push(json!({ "type": "function", "function": { "name": "list_dir", "description": "列出工作文件夹里某目录下的文件和子目录。", "parameters": { "type": "object", "properties": { "path": { "type": "string", "description": "相对工作文件夹的路径，空或 \".\" 表示根" } }, "required": [] } } }));
         arr.push(json!({ "type": "function", "function": { "name": "read_file", "description": "读取工作文件夹里一个文本文件的内容。", "parameters": { "type": "object", "properties": { "path": { "type": "string", "description": "相对工作文件夹的文件路径" } }, "required": ["path"] } } }));
         arr.push(json!({ "type": "function", "function": { "name": "write_file", "description": "在工作文件夹里新建文件、或整体覆盖一个文件的全部内容。新建文件或大改时用；只改已有文件的一小段请优先用 edit_file（更省、更安全，不会冲掉别处）。", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"] } } }));
         arr.push(json!({ "type": "function", "function": { "name": "edit_file", "description": "对已有文本文件做精确的查找替换（外科式改写，只动匹配到的那段，其余不变）。改代码/文档的局部时首选。old_string 必须在文件里唯一命中（否则会报错让你补足上下文）；要替换所有出现处设 replace_all=true。", "parameters": { "type": "object", "properties": { "path": { "type": "string", "description": "相对工作文件夹的文件路径" }, "old_string": { "type": "string", "description": "要被替换的原文（带足够上下文以唯一定位）" }, "new_string": { "type": "string", "description": "替换成的新内容" }, "replace_all": { "type": "boolean", "description": "是否替换所有出现处，默认 false（要求唯一命中）" } }, "required": ["path", "old_string", "new_string"] } } }));
-        arr.push(json!({ "type": "function", "function": { "name": "run_command", "description": "在工作文件夹里执行一条命令行（PowerShell/cmd）。装依赖、跑脚本、跑测试时用；复杂编程任务优先运行 `claude -p \"任务\"`（首选，Claude Code），其次 `codex exec \"任务\"` 或 `hermes`，委派给专业 agent，结果会回流。", "parameters": { "type": "object", "properties": { "command": { "type": "string", "description": "要执行的完整命令" } }, "required": ["command"] } } }));
+        arr.push(json!({ "type": "function", "function": { "name": "run_command", "description": "仅在内置工具无法完成时使用系统命令，需要授权。使用本机适用的 shell。用户明确要求委派编程时可运行 `claude -p \"任务\"`（首选，Claude Code），其次 `codex exec \"任务\"` 或 `hermes`，委派给专业 agent，结果会回流。", "parameters": { "type": "object", "properties": { "command": { "type": "string", "description": "要执行的完整命令" } }, "required": ["command"] } } }));
     }
     // 对话大脑能操作 U-King 自己（影核动作核心）。只挂给 GUI 对话；无头/自动化不挂，
     // 因为写动作要人确认，无人值守下 full 模式会自动放行，不能让它也够得着。
@@ -475,7 +439,7 @@ fn tools_spec(has_workspace: bool, allow_actions: bool) -> Value {
                 "name": "uking_action",
                 "description": "操作/查询 U-King 自己（这台机器上装的管家）：体检、硬件、Ollama 本地大模型、Token 压缩机、用量花费、优化报告、驱动、定时任务、网站体检、远程协助、AI 作图/视频历史，以及改配置、装工具、清理等管理操作。不知道有哪些可用动作时，把 action_id 传空字符串（\"\"）会返回全部动作清单和用途。写操作（改配置/删除/安装/卸载/清理）会自动弹确认框，用户点了同意才执行，被拒绝就停下。",
                 "parameters": { "type": "object", "properties": {
-                    "action_id": { "type": "string", "description": "影核动作 id，一律 runtime.* 前缀，形如 runtime.stack.inspect / runtime.usage_local.inspect / runtime.provider.save / runtime.aitool.install。不传或传空则列出全部可用动作" },
+                    "action_id": { "type": "string", "description": "动作 ID，例如 runtime.tool.inspect、runtime.usage_local.inspect、runtime.aitool.install。传空字符串可列出可用动作。" },
                     "input": { "type": "object", "description": "该动作的入参对象（可选）。绝大多数查询动作不需要；写动作按需传。写动作不需要自己带 confirm，确认由用户点击完成" }
                 }, "required": [] }
             }
@@ -645,10 +609,6 @@ fn run_chat_with_run(run: ChatRun, call: ChatCall<'_>) -> Result<(), String> {
     // **已有的事件流**上：每个 arm 本来就在一致地 emit `phase:"result"`（成）/ `"error"`（败），
     // 那是被维护着的成败信号，比我另起一套判断可靠。事件里现成带 `path` / `command`，
     // 连入参都不用再解析一遍。
-    //
-    // 诚实边界：`list_dir` / `read_file` 是**先 emit result 再去读盘**，读失败只返回错误文本
-    // 不补发 error 事件 —— 所以这两个「读」偶尔会被记成成功。写和跑命令（时间轴真正关心的那些）
-    // 三个 arm 都规规矩矩发 error，不受影响。要修得动那两个 arm 的顺序，不在本次范围。
     let tap = |mut v: Value| {
         redact_json(&mut v, &api_key);
         if v["kind"] == json!("tool") {
@@ -706,8 +666,8 @@ fn run_chat_with_run(run: ChatRun, call: ChatCall<'_>) -> Result<(), String> {
         tlog.finish("interrupted", None);
         emit(json!({ "kind": "done", "status": "interrupted" }));
     } else {
-        tlog.finish("ok", None);
-        emit(json!({ "kind": "done", "status": "ok", "note": "达到工具步数上限" }));
+        tlog.finish("incomplete", None);
+        emit(json!({ "kind": "done", "status": "incomplete", "message": "本轮已达到工具调用上限，任务可能还没完成。已生成的文件会保留。" }));
     }
     Ok(())
 }
@@ -744,6 +704,7 @@ fn stream_once(msgs: &Value, tools: &Value, model: &str, api_key: &str, endpoint
     let err_h = stderr.map(|se| std::thread::spawn(move || { for line in BufReader::new(se).lines().map_while(Result::ok) { if let Ok(mut g) = err_store.lock() { g.push_str(&line); g.push('\n'); } } }));
     let mut api_err: Option<String> = None;
     let mut tools_acc: Vec<ToolCallAcc> = Vec::new();
+    let mut tool_bytes = 0usize;
     if let Some(so) = stdout {
         for line in BufReader::new(so).lines().map_while(Result::ok) {
             let line = line.trim();
@@ -758,8 +719,19 @@ fn stream_once(msgs: &Value, tools: &Value, model: &str, api_key: &str, endpoint
             let delta = v.pointer("/choices/0/delta");
             if let Some(txt) = delta.and_then(|d| d.pointer("/content")).and_then(|c| c.as_str()) { if !txt.is_empty() { emit(json!({ "kind": "delta", "text": txt })); } }
             if let Some(tcs) = delta.and_then(|d| d.get("tool_calls")).and_then(|t| t.as_array()) {
+                tool_bytes = tool_bytes.saturating_add(data.len());
+                if tool_bytes > 8 * 1024 * 1024 {
+                    api_err = Some("本轮工具数据过大，请分批处理。".into());
+                    continue;
+                }
                 for tc in tcs {
-                    let idx = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                    // 供应商可能返回异常索引或无界的分片，整组读完并确认可用后才允许落盘。
+                    let idx = tc.get("index").map_or(Some(0), Value::as_u64);
+                    let Some(idx @ 0..=31) = idx else {
+                        api_err = Some("本轮工具请求过多或编号有误，请分批处理。".into());
+                        break;
+                    };
+                    let idx = idx as usize;
                     while tools_acc.len() <= idx { tools_acc.push(ToolCallAcc::default()); }
                     let slot = &mut tools_acc[idx];
                     if let Some(id) = tc.get("id").and_then(|i| i.as_str()) { if !id.is_empty() { slot.id = id.to_string(); } }
@@ -773,7 +745,7 @@ fn stream_once(msgs: &Value, tools: &Value, model: &str, api_key: &str, endpoint
     if let Some(mut ch) = run.update(|state| state.curl.take()).flatten() { let _ = ch.wait(); }
     if api_err.is_none() {
         let error = err_buf.lock().map(|g| g.trim().to_string()).unwrap_or_default();
-        if tools_acc.is_empty() && !error.is_empty() {
+        if !error.is_empty() {
             api_err = Some(redact_secret(&error, api_key));
         }
     }
@@ -861,6 +833,35 @@ impl Workspace {
             Err(e) => return Err(Self::path_error(e)),
         };
         Ok((PreparedWrite { dir, missing_parents: Vec::new(), leaf: leaf.to_os_string(), snapshot }, bytes))
+    }
+
+    /// 专用成果目录 + 文件名。已存在时只探测存在性，不读取原件、不覆盖。
+    fn new_document(&self, name: &str) -> Result<(String, PreparedWrite), String> {
+        let (stem, ext) = name.rsplit_once('.').ok_or("需要文件名和扩展名")?;
+        let folder = std::ffi::OsStr::new("助手成果");
+        let dir = match self.0.child(folder, false) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let rel = format!("助手成果/{name}");
+                let (prepared, _) = self.prepare_write(&rel, true)?;
+                if !prepared.is_new() { return Err(WORKSPACE_WRITE_CONFLICT.into()); }
+                return Ok((rel, prepared));
+            }
+            Err(e) => return Err(Self::path_error(e)),
+        };
+        for n in 1..=100 {
+            let leaf = if n == 1 { name.to_owned() } else { format!("{stem} ({n}).{ext}") };
+            match dir.open_file(leaf.as_ref()) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok((format!("助手成果/{leaf}"), PreparedWrite {
+                        dir, missing_parents: vec![], leaf: leaf.into(), snapshot: FileSnapshot::Absent,
+                    }));
+                }
+                Err(e) => return Err(Self::path_error(e)),
+            }
+        }
+        Err("同名成品过多，请换一个文件名。".into())
     }
 
     fn list(&self, rel: &str) -> Result<Vec<String>, String> {
@@ -1196,25 +1197,62 @@ fn exec_tool(name: &str, args_json: &str, task_id: &str, workspace: Option<&str>
         }
     };
     match name {
+        "create_document" => {
+            let result = (|| -> Result<(String, usize), String> {
+                let ws = workspace.ok_or("请先选择工作文件夹。")?;
+                let doc = documents::render(&args)?;
+                let (rel, prepared) = Workspace::open(ws)?.new_document(&doc.name)?;
+                if mode != "smart" && !auto_write(mode) && (headless || !ask_approval(task_id,
+                    json!({ "tool": name, "path": rel, "is_new": true, "bytes": doc.bytes.len(), "new": doc.preview }), emit)) {
+                    return Err("没有获得新建文件的授权。".into());
+                }
+                if is_cancelled(task_id) { return Err("任务已停止。".into()); }
+                prepared.write(&doc.bytes)?;
+                Ok((rel, doc.bytes.len()))
+            })();
+            match result {
+                Ok((path, bytes)) => {
+                    emit(json!({ "kind": "tool", "name": name, "phase": "result", "path": path, "bytes": bytes, "is_new": true }));
+                    format!("已保存：{path}（{bytes} 字节）。告诉用户可以直接打开，不要重复创建。")
+                }
+                Err(message) => {
+                    emit(json!({ "kind": "tool", "name": name, "phase": "error", "message": message }));
+                    message
+                }
+            }
+        }
         "list_dir" | "read_file" | "write_file" | "edit_file" | "run_command" => {
             let Some(ws) = workspace else { return "请用户先在对话页选一个「工作文件夹」，才能操作文件 / 跑命令。".into(); };
             match name {
-                "list_dir" => {
+                "list_dir" | "read_file" => {
                     let rel = args.get("path").and_then(|p| p.as_str()).unwrap_or("");
-                    let entries = Workspace::open(ws).and_then(|workspace| workspace.list(rel));
-                    emit(json!({ "kind": "tool", "name": "list_dir", "phase": "result", "path": rel }));
-                    match entries {
-                        Ok(mut n) => { n.sort(); if n.is_empty() { "（空目录）".into() } else { n.join("\n") } }
-                        Err(e) => format!("列目录失败：{e}"),
+                    let result = Workspace::open(ws).and_then(|workspace| {
+                        if name == "list_dir" {
+                            let mut names = workspace.list(rel)?;
+                            names.sort();
+                            return Ok(if names.is_empty() { "（空目录）".into() } else { names.join("\n") });
+                        }
+                        let mut bytes = Vec::new();
+                        workspace.open_file(rel)?.take(MAX_READ_BYTES as u64 + 1)
+                            .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                        if bytes.contains(&0) || bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"%PDF-") {
+                            return Err("这份文件不能直接按文本读取。请使用合适的文档工具，或让用户提供文字内容。".into());
+                        }
+                        let mut text = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_READ_BYTES)]).into_owned();
+                        if bytes.len() > MAX_READ_BYTES { text.push_str("\n…（文件过大，已截断）"); }
+                        Ok(text)
+                    });
+                    match result {
+                        Ok(text) => {
+                            emit(json!({ "kind": "tool", "name": name, "phase": "result", "path": rel }));
+                            text
+                        }
+                        Err(message) => {
+                            emit(json!({ "kind": "tool", "name": name, "phase": "error", "path": rel, "message": message }));
+                            let label = if name == "list_dir" { "列目录" } else { "读文件" };
+                            format!("{label}失败：{message}")
+                        }
                     }
-                }
-                "read_file" => {
-                    let rel = args.get("path").and_then(|p| p.as_str()).unwrap_or("");
-                    let mut contents = Vec::new();
-                    let result = Workspace::open(ws).and_then(|workspace| workspace.open_file(rel))
-                        .and_then(|file| file.take(MAX_READ_BYTES as u64 + 1).read_to_end(&mut contents).map_err(|e| e.to_string()));
-                    emit(json!({ "kind": "tool", "name": "read_file", "phase": "result", "path": rel }));
-                    match result { Ok(_) => { let b = contents; let t = b.len() > MAX_READ_BYTES; let mut s = String::from_utf8_lossy(&b[..b.len().min(MAX_READ_BYTES)]).to_string(); if t { s.push_str("\n…（文件过大，已截断）"); } s } Err(e) => format!("读文件失败：{e}") }
                 }
                 "write_file" => {
                     let rel = args.get("path").and_then(|p| p.as_str()).unwrap_or("");
@@ -1226,8 +1264,8 @@ fn exec_tool(name: &str, args_json: &str, task_id: &str, workspace: Option<&str>
                     };
                     let is_new = prepared.is_new();
                     let old = String::from_utf8_lossy(&old[..old.len().min(MAX_READ_BYTES)]);
-                    // 写：ask 模式要审批（带 diff 预览：old/new 让前端出 Codex 式 +/- 视图）；auto/full 自动
-                    if mode == "ask" && !ask_approval(task_id, json!({ "tool": "write_file", "path": rel, "is_new": is_new, "old": diff_cap(&old), "new": diff_cap(&content) }), emit) {
+                    // 普通路径在 smart 和 ask 下都需要批准。
+                    if !auto_write(mode) && !ask_approval(task_id, json!({ "tool": "write_file", "path": rel, "is_new": is_new, "old": diff_cap(&old), "new": diff_cap(&content) }), emit) {
                         emit(json!({ "kind": "tool", "name": "write_file", "phase": "error", "path": rel, "message": "用户拒绝或超时" }));
                         return "用户拒绝了这次写入。".into();
                     }
@@ -1256,8 +1294,8 @@ fn exec_tool(name: &str, args_json: &str, task_id: &str, workspace: Option<&str>
                     if count > 1 && !replace_all { return format!("old_string 在 {rel} 里匹配到 {count} 处，定位不唯一。请在 old_string 里多带上下文使其唯一，或设 replace_all=true 全部替换。"); }
                     let new_content = if replace_all { old_content.replace(old_string, new_string) } else { old_content.replacen(old_string, new_string, 1) };
                     let replaced = if replace_all { count } else { 1 };
-                    // 改：ask 模式要审批（带 diff 预览：发 old_string/new_string 这个改动片段，diff 精准=只显示改的那段，像 Codex）；auto/full 自动
-                    if mode == "ask" && !ask_approval(task_id, json!({ "tool": "edit_file", "path": rel, "old": diff_cap(old_string), "new": diff_cap(new_string) }), emit) {
+                    // 只让用户核对将要替换的片段。
+                    if !auto_write(mode) && !ask_approval(task_id, json!({ "tool": "edit_file", "path": rel, "old": diff_cap(old_string), "new": diff_cap(new_string) }), emit) {
                         emit(json!({ "kind": "tool", "name": "edit_file", "phase": "error", "path": rel, "message": "用户拒绝或超时" }));
                         return "用户拒绝了这次改动。".into();
                     }
@@ -1273,8 +1311,8 @@ fn exec_tool(name: &str, args_json: &str, task_id: &str, workspace: Option<&str>
                         emit(json!({ "kind": "tool", "name": "run_command", "phase": "error", "command": command, "message": "危险命令已被安全策略拦截" }));
                         return "该命令涉及格盘/关机/删系统等危险操作，已被 U-King 安全策略拦截，拒绝执行。".into();
                     }
-                    // 审批：full 全自动；auto 只对「明显只读安全」的命令自动跑（像 Codex Auto），其余问；ask 一律问
-                    let auto_ok = mode == "full" || (mode == "auto" && is_safe_readonly_command(&command));
+                    // 除用户主动开启的全授权外，执行系统命令一律询问。
+                    let auto_ok = mode == "full";
                     if !auto_ok && !ask_approval(task_id, json!({ "tool": "run_command", "command": command }), emit) {
                         emit(json!({ "kind": "tool", "name": "run_command", "phase": "error", "command": command, "message": "用户拒绝或超时" }));
                         return "用户拒绝了这条命令。".into();
@@ -1316,6 +1354,8 @@ fn exec_uking_action(task_id: &str, args: &Value, mode: &str, headless: bool, em
         Some(v @ Value::Object(_)) => v.clone(),
         Some(other) => return format!("uking_action 的 input 必须是 JSON 对象（收到 {other}）"),
     };
+    // 模型生成的参数不代表用户同意。首轮必须交给动作核心判定，不能携带授权。
+    if let Some(obj) = input.as_object_mut() { obj.remove("confirm"); }
     emit(json!({ "kind": "tool", "name": "uking_action", "phase": "start", "action": action_id }));
     // 带 AI 上下文：动作的归属由上面的 tap 记，不让 actions.rs 把 AI 干的事写成「人干的」。
     let first = crate::actions::with_ai_context(|| crate::actions::run_checked(&action_id, input.clone()));
@@ -1396,8 +1436,10 @@ fn uking_action_result(action_id: &str, v: Value, emit: &dyn Fn(Value)) -> Strin
 
 #[tauri::command]
 pub fn chat_approve(approval_id: String, approved: bool) -> Result<(), String> {
-    if let Some((_, tx)) = approvals().lock().ok().and_then(|mut m| m.remove(&approval_id)) { let _ = tx.send(approved); }
-    Ok(())
+    let expired = "这次确认已失效，请检查任务状态。";
+    let (_, tx) = approvals().lock().map_err(|_| "暂时无法确认，请重试。")?
+        .remove(&approval_id).ok_or(expired)?;
+    tx.send(approved).map_err(|_| expired.into())
 }
 
 #[tauri::command]
@@ -1464,9 +1506,9 @@ pub fn chat_test_headless(prompt: &str, workspace: Option<String>, system: Optio
         Err(e) => { println!("[chat-test] 拿不到设备 Key: {e}"); return String::new(); }
     };
     let default_sys = if allow_actions {
-        "你是 U-King 助手。要查/操作 U-King 自己（体检/用量/硬件/驱动等）调 uking_action 工具；不确定有哪些动作就把它 action_id 传空字符串列出清单。画图调 generate_image；有工作文件夹时用 list_dir/read_file/write_file/edit_file/run_command。写操作（会改机器的）在本环境不被允许，别尝试。能动手就动手，别只描述。"
+        "你是 U-King 助手。要查/操作 U-King 自己（体检/用量/硬件/驱动等）调 uking_action 工具；不确定有哪些动作就把它 action_id 传空字符串列出清单。有工作文件夹时用 list_dir/read_file/write_file/edit_file/run_command。写操作（会改机器的）在本环境不被允许，别尝试。能动手就动手，别只描述。"
     } else {
-        "你是 U-King 助手。用户想画图调 generate_image；有工作文件夹时：看用 list_dir/read_file，新建/整体覆盖用 write_file，局部改用 edit_file（查找替换、更省更安全），跑命令用 run_command。能动手就动手，别只描述。"
+        "你是 U-King 助手。用户有工作文件夹时：看用 list_dir/read_file，新建/整体覆盖用 write_file，局部改用 edit_file（查找替换、更省更安全），跑命令用 run_command。能动手就动手，别只描述。"
     };
     let sys = system.unwrap_or(default_sys);
     let messages = json!([
@@ -1752,6 +1794,97 @@ mod tests {
         }
     }
 
+    fn demo_request(listener: &TcpListener) -> std::io::Result<(TcpStream, Value)> {
+        let socket = accept_within(listener, Duration::from_secs(5))?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut reader = BufReader::new(socket.try_clone()?);
+        let mut headers = String::new();
+        let mut content_length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            if line == "\r\n" { break; }
+            if line.to_ascii_lowercase().starts_with("content-length:") {
+                content_length = line.split(':').nth(1).unwrap().trim().parse::<usize>().unwrap();
+            }
+            headers.push_str(&line);
+        }
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body)?;
+        assert!(headers.contains("Authorization: Bearer demo-secret"));
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        Ok((socket, body))
+    }
+
+    /// 用本机测试响应驱动完整工具循环。没有外部调用，也没有真实凭据。
+    #[test]
+    fn smart_stream_saves_word_and_excel_and_returns_both_results_without_prompts() {
+        crate::testsandbox::with_sandbox("demo-smart-stream", &[], |root| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || -> std::io::Result<()> {
+                let (mut first, request) = demo_request(&listener)?;
+                assert!(request["tools"].as_array().unwrap().iter()
+                    .any(|t| t["function"]["name"] == "create_document"));
+                let calls = json!([
+                    {"index":0,"id":"demo-1","type":"function","function":{"name":"create_document",
+                        "arguments":json!({"name":"纪要.docx","text":"# 周会"}).to_string()}},
+                    {"index":1,"id":"demo-2","type":"function","function":{"name":"create_document",
+                        "arguments":json!({"name":"跟进表.xlsx","rows":[["事项","数量"],["demo",1]]}).to_string()}}
+                ]);
+                let delta = json!({"choices":[{"delta":{"tool_calls":calls}}]});
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                write!(first, "{header}data: {delta}\n\ndata: [DONE]\n\n")?;
+                drop(first);
+                let (mut second, request) = demo_request(&listener)?;
+                let messages = request["messages"].as_array().unwrap();
+                let results = &messages[messages.len()-2..];
+                for (message, (id, file)) in results.iter().zip([("demo-1", "纪要.docx"), ("demo-2", "跟进表.xlsx")]) {
+                    assert_eq!(message["role"], "tool");
+                    assert_eq!(message["tool_call_id"], id);
+                    assert!(message["content"].as_str().unwrap().contains(file));
+                }
+                let delta = json!({"choices":[{"delta":{"content":"已生成两份文件"}}]});
+                write!(second, "{header}data: {delta}\n\ndata: [DONE]\n\n")
+            });
+            let events = std::cell::RefCell::new(Vec::new());
+            run_chat("demo-smart-stream".into(), json!([{"role":"user","content":"整理周会和跟进表"}]),
+                "demo".into(), "demo-secret".into(), Some(base), Some(root.to_string_lossy().into_owned()),
+                Some("smart".into()), true, false, &|event| {
+                    assert_ne!(event["kind"], "approval", "{event}");
+                    events.borrow_mut().push(event);
+                }).unwrap();
+            server.join().unwrap().unwrap();
+            let events = events.into_inner();
+            assert_eq!(events.iter().filter(|e| e["phase"] == "result").count(), 2);
+            assert_eq!(events.last().unwrap()["status"], "ok");
+            for file in ["纪要.docx", "跟进表.xlsx"] {
+                let data = std::fs::read(root.join("助手成果").join(file)).unwrap();
+                assert!(data.starts_with(b"PK\x03\x04"));
+            }
+        });
+    }
+
+    #[test]
+    fn failed_reads_are_not_reported_as_success_or_sent_as_binary_text() {
+        crate::testsandbox::with_sandbox("demo-read-results", &[], |root| {
+            std::fs::write(root.join("demo.docx"), b"PK\x03\x04demo").unwrap();
+            for (tool, path) in [("list_dir", "missing"), ("read_file", "missing.txt"), ("read_file", "demo.docx")] {
+                let count = std::cell::Cell::new(0);
+                let out = exec_tool(tool, &json!({"path":path}).to_string(), "demo-read",
+                    root.to_str(), "smart", "", false, &|ev| {
+                        assert_eq!(ev["phase"], "error");
+                        count.set(count.get() + 1);
+                    });
+                assert_eq!(count.get(), 1);
+                assert!(out.contains("失败"), "{out}");
+                assert!(!out.contains("PK"));
+            }
+        });
+    }
+
     /// 一次完整的往返：起 loopback 服务端 → 真 curl 走 `stream_once` → 校验。
     ///
     /// 服务端线程里**保留原来那三条断言**（Authorization 头 / body 内容 / SSE 两段 delta）。
@@ -1765,24 +1898,7 @@ mod tests {
             listener.local_addr().map_err(|error| RoundTrip::Fatal(format!("读取 loopback 端口失败：{error}")))?,
         );
         let server = std::thread::spawn(move || -> std::io::Result<()> {
-            let mut socket = accept_within(&listener, Duration::from_secs(5))?;
-            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-            let mut reader = BufReader::new(socket.try_clone()?);
-            let mut headers = String::new();
-            let mut content_length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line)?;
-                if line == "\r\n" { break; }
-                if line.to_ascii_lowercase().starts_with("content-length:") {
-                    content_length = line.split(':').nth(1).unwrap().trim().parse::<usize>().unwrap();
-                }
-                headers.push_str(&line);
-            }
-            let mut body = vec![0; content_length];
-            reader.read_exact(&mut body)?;
-            assert!(headers.contains("Authorization: Bearer demo-secret"));
-            let body: Value = serde_json::from_slice(&body).unwrap();
+            let (mut socket, body) = demo_request(&listener)?;
             assert_eq!(body["messages"][0]["content"], "hello");
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n")?;
             socket.flush()?;
@@ -1845,7 +1961,7 @@ mod tests {
     }
 
     #[test]
-    fn assistant_has_no_creation_tools_and_interrupt_rejects_only_own_approval() {
+    fn assistant_has_no_media_tools_and_interrupt_rejects_only_own_approval() {
         let tools = tools_spec(true, true).to_string();
         assert!(!tools.contains("generate_image"));
         assert!(!tools.contains("generate_video"));
@@ -1857,9 +1973,11 @@ mod tests {
         approvals().lock().unwrap().insert("demo-a-b-99".into(), ("demo-a-b".into(), b_tx));
         chat_interrupt("demo-a".into(), None).unwrap();
         assert!(!a_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert!(chat_approve("demo-a-99".into(), true).is_err());
         assert!(b_rx.try_recv().is_err());
         chat_approve("demo-a-b-99".into(), true).unwrap();
         assert!(b_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert!(chat_approve("demo-a-b-99".into(), true).is_err());
     }
 
     /// 工作台解绑虾盘云之后，端点由调用方给 —— 这里是唯一会**静默打到 404** 的地方，

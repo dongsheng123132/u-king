@@ -24,7 +24,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { CornerDownLeft, FileText, Folder, Wand2, Zap } from "lucide-react";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/cn";
-import { ALL_QUICK, type Best } from "./QuickPrompts";
+import { ALL_QUICK, LITE_QUICK } from "./QuickPrompts";
 
 type Trigger = { kind: "at" | "slash"; start: number; query: string };
 type Entry = { name: string; path: string; is_dir: boolean; size: number };
@@ -59,7 +59,7 @@ export function useComposerMenu({
   textareaRef,
   workspace,
   commands = [],
-  onQuickPick,
+  lite = false,
 }: {
   value: string;
   setValue: (v: string) => void;
@@ -67,10 +67,7 @@ export function useComposerMenu({
   /** 工作文件夹；没有时 `@` 只给一句「先选文件夹」的说明 */
   workspace?: string;
   commands?: ComposerCommand[];
-  /** 起手词点到了别的大脑更拿手的活时交给宿主处理（切大脑 + 填词）。
-   *  **必须和 QuickPrompts 那排走同一条路** —— 同一个「画张图」在两个入口行为不一样，
-   *  就是「同一事实两份实现」，迟早漂移。不传则退化成只填输入框。 */
-  onQuickPick?: (template: string, best: Best) => void;
+  lite?: boolean;
 }): { menu: ReactNode; onKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => boolean; onBlur: () => void } {
   const { t } = useI18n();
   const [trig, setTrig] = useState<Trigger | null>(null);
@@ -165,19 +162,12 @@ export function useComposerMenu({
             c.run();
           },
         }));
-      const quickRows: Row[] = ALL_QUICK.filter((q2) => hit(q2.label) || hit(q2.template)).map((q2) => ({
+      const quickRows: Row[] = (lite ? LITE_QUICK : ALL_QUICK).filter((q2) => hit(q2.label) || hit(q2.template)).map((q2) => ({
         key: "quick:" + q2.label,
         label: t(q2.label),
         hint: t(q2.scene),
         icon: Wand2,
-        pick: () => {
-          if (q2.best && onQuickPick) {
-            replaceTrigger(""); // 先把 `/xxx` 从输入框抹掉，再交给宿主填正文
-            onQuickPick(t(q2.template), q2.best);
-            return;
-          }
-          replaceTrigger(t(q2.template));
-        },
+        pick: () => replaceTrigger(t(q2.template)),
       }));
       return [...cmdRows, ...quickRows].slice(0, 40);
     }
@@ -199,7 +189,7 @@ export function useComposerMenu({
           replaceTrigger(quote(atDir + f.name) + " ");
         },
       }));
-  }, [trig, commands, files, atName, atDir, replaceTrigger, onQuickPick, t]);
+  }, [trig, commands, files, atName, atDir, replaceTrigger, lite, t]);
 
   const onKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>): boolean => {

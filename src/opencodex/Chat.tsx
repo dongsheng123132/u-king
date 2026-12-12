@@ -5,8 +5,8 @@
  * 约定与理由见 `components/Sidebar.tsx` 的 CORE 注释 —— 一份真相源，这里只是指路。
  *
  * 【Codex 式工作台】中间对话 + 右侧可滑出「多终端 / 文件树 / 浏览器」。
- * 工具：作图 · 读/列文件（自动）· 写文件 · 跑命令（run_command，可跑 claude -p/codex exec 委派复杂编程）。
- * 审批模式（copy Codex）：每步确认 / 自动（写自动·命令问）/ 全授权（都不问，危险命令仍 Rust 硬拦）。
+ * 工具：读写文件、新建办公成品、检查与管理本机 AI 工具、运行命令。
+ * 默认自动新建成品，其余写操作交给用户确认。
  *
  * 【U-Workspace 模块】本文件是 U-Workspace（AI 工作台）的对话引擎，随工作台一起收进 opencodex/ 独立演进。
  * 右侧面板只剩终端（TermPanel），display 切换保活（切面板不杀 PTY）。
@@ -34,7 +34,7 @@ import { ChatPanel, ProducedFile, deliverableExt, humanizeError, isQuotaErrorTex
 import { resolvePath } from "./term/fileLinks";
 import { ENGINE_TUI_CMD, type Engine } from "./types";
 import { DiffView } from "./panels/DiffView";
-import { QuickPrompts, type Best } from "./QuickPrompts";
+import { QuickPrompts } from "./QuickPrompts";
 import { useComposerMenu } from "./ComposerMenu";
 import { AttachButton, Composer } from "./Composer";
 import { buildSystemPrompt } from "./experts";
@@ -52,7 +52,7 @@ const callAction = createTauriActionClient(invoke, { surface: "gui" });
 
 // 对话大脑：uking=自家虾盘云直连(轻快·作图·小白)；claude=驱动真身 Claude Code(结构化卡片,agent/claude.rs)；
 // codex/hermes=在中间开真身 CLI 的 TUI 终端(组合调用最强工具;需先在装 AI/虾盘云一键配好该工具)
-// 类型本体挪到 `types.ts`（起手词也要用它标 best，从子组件反向 import 本文件会成环）；这里 re-export 保持既有引用不变。
+// 类型定义在 `types.ts`，这里 re-export 保持既有引用不变。
 export type { Engine };
 // 成本提示：claude / codex 底层都走 deepseek-v4-flash(delegation_env 注入,省·免配置)，
 // 模型真相源是 providers.rs 的虾盘云 preset，别在这儿另写一个。Codex 走的是
@@ -60,7 +60,7 @@ export type { Engine };
 // 主力推 Claude Code：同样的钱，它的结构化卡片/工具循环最成熟。
 export const ENGINES: { id: Engine; label: string }[] = [
   { id: "claude", label: "Claude Code（推荐·最强·已免配）" },
-  { id: "uking", label: "U-King 轻助手（省钱兜底·作图快）" },
+  { id: "uking", label: "U-King 轻助手（文档、表格与装机）" },
   { id: "codex", label: "Codex（已免配·换个脑子试试）" },
   // ★ 2026-08-16 补的第二条 Claude 路：以前「对话框底下就是终端」只有 Hermes 有，
   // 而 Hermes 不是大多数人真正想在终端里用的那个 —— 他们想要的是**原味 Claude Code**
@@ -75,7 +75,7 @@ export const PICKABLE_ENGINES: Engine[] = ["claude"];
 
 type TextItem = { type: "text"; role: "user" | "assistant"; content: string; detail?: string; needRecharge?: boolean; isError?: boolean };
 type ToolItem = { type: "tool"; name: string; phase: "running" | "done" | "error"; prompt?: string; path?: string; command?: string; output?: string; b64?: string; url?: string; message?: string; oldStr?: string; newStr?: string; isNew?: boolean };
-type ApprovalItem = { type: "approval"; id: string; tool: string; action?: string; inputKeys?: string[]; path?: string; bytes?: number; command?: string; decided?: "approved" | "rejected"; oldStr?: string; newStr?: string };
+type ApprovalItem = { type: "approval"; id: string; tool: string; action?: string; inputKeys?: string[]; path?: string; bytes?: number; command?: string; decided?: "pending" | "approved" | "rejected" | "expired"; oldStr?: string; newStr?: string };
 type Item = TextItem | ToolItem | ApprovalItem;
 type RightKind = "terminal";
 
@@ -83,7 +83,13 @@ type RightKind = "terminal";
 // 这儿原先自己抄了 5 条，其中 `gpt-5.6-luna` 正是把客户余额打穿的那一档，而抄的那份
 // 既没有「贵/慎用」提示也没有看图模型。同一事实两份实现，迟早漂移（宪法第 8 条）。
 const DEFAULT_MODEL = "deepseek-flash";
+// 只跨会话记住低权限选择，自动编辑和全授权仅本会话有效。
+function preferredLiteMode() {
+  try { return localStorage.getItem("uking.lite.approval") === "ask" ? "ask" : "smart"; }
+  catch { return "smart"; }
+}
 const MODES = [
+  { id: "smart", label: "智能（新建成品免确认）" },
   { id: "ask", label: "每步确认（最安全）" },
   { id: "auto", label: "自动（写文件自动·命令仍问）" },
   { id: "full", label: "全授权（都不问）" },
@@ -117,7 +123,7 @@ function toApiMessages(items: Item[], systemText: string) {
     for (const it of items) if (it.type === "text" && it.content && !it.isError) msgs.push({ role: it.role, content: it.content });
     return trimHistoryForPayload(msgs, systemText);
 }
-const fileToolLabel: Record<string, string> = { list_dir: "列目录", read_file: "读文件", write_file: "写文件", edit_file: "改文件", run_command: "跑命令" };
+const fileToolLabel: Record<string, string> = { create_document: "已生成文件", uking_action: "管理 AI 工具", list_dir: "列目录", read_file: "读文件", write_file: "写文件", edit_file: "改文件", run_command: "跑命令" };
 
 /** 行数（折叠摘要用）。 */
 const lineCount = (s?: string | null) => (s ? s.split("\n").length : 0);
@@ -211,8 +217,6 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   useEffect(() => {
     patchSessionUiState(sessionId, { engine });
   }, [sessionId, engine]);
-  // 轻助手的系统提示（2026-10-04 专家墙删除后只剩基础提示词；老会话里残留的 expert 字段不再注入 persona）。
-  const systemText = useMemo(() => buildSystemPrompt(), []);
   const [items, setItems] = useState<Item[]>(() => loadChatItemsSync(sessionId));
   // 后端水合 + 串行落盘策略：
   // - 水合只在确有 legacy 迁移或本地已有新消息时回写，且等写入成功后才删 legacy key；
@@ -542,9 +546,16 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         },
       }
     : undefined;
-  const [mode, setMode] = useState("ask");
+  const [mode, setMode] = useState<string>(preferredLiteMode);
+  const chooseMode = (next: string) => {
+    setMode(next);
+    if (next === "smart" || next === "ask") {
+      try { localStorage.setItem("uking.lite.approval", next); } catch { /* 本次仍然生效 */ }
+    }
+  };
   const [queue, setQueue] = useState<string[]>([]); // 提示词队列（忙时排队，空闲自动派发）
   const [workspace, setWorkspace] = useState(initialWorkspace);
+  const systemText = useMemo(() => buildSystemPrompt(!!workspace), [workspace]);
   // 右侧面板：rightOpen 显隐；opened 记录挂载过的（保活）；ratio=对话列占比
   const [rightKind, setRightKind] = useState<RightKind>("terminal");
   const [rightOpen, setRightOpen] = useState(false);
@@ -612,13 +623,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   //    以前这里硬编码「自带出图/出片工具」，等办公类也标上 best，同一句话就成了错话。
   // 2. **可一键切回**（顶栏的大脑下拉一直在）
   // 3. 只在真有能力差时切；没标 best 的条目一律不动当前大脑
-  const applyQuick = useCallback((tpl: string, _best?: Best) => {
-    /* 🔴 **不再替用户切大脑**（2026-08-18 客户：「这个提示看起来很吓人，不要提示这个，
-       就用 claudecode 就行了。没切换，就不要切换」）。
-       原来点一条作图类起手词会自动 `setEngine(best.engine)` 并弹一条长 toast 解释理由。
-       问题不在 toast 长 —— 在于**它替他做了一个他没要求的决定**，而且是在他刚点下去、
-       注意力还在输入框上的时候。他要的是「把这句话填进来」，不是「顺便换个引擎」。
-       `best` 保留在类型里（起手词元数据仍标着哪类活谁拿手），只是不再据此自动动手。 */
+  const applyQuick = useCallback((tpl: string) => {
     setInput((v) => (v.trim() ? v : tpl));
     setTimeout(() => inputRef.current?.focus(), 0);
   }, []);
@@ -673,7 +678,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
    * Claude Code 会报「会话不存在」，而且新目录只存在本地 state，LRU 淘汰重挂后会静默退回原目录。
    * 所以这里跟注释对齐：一旦有了历史/在跑的轮次，目录只读。
    */
-  const wsLocked = !hydrated || items.length > 0 || queue.length > 0;
+  const wsLocked = !hydrated || busy || (!!workspace && items.length > 0) || queue.length > 0;
   const pickWorkspace = useCallback(async () => {
     if (wsLocked) {
       onToast?.(t("会话已经开始，工作文件夹不能再改（换了 AI 会接不上上一轮的上下文）"));
@@ -719,7 +724,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     ],
     [togglePanel, pickWorkspace],
   );
-  const composer = useComposerMenu({ value: input, setValue: setInput, textareaRef: inputRef, workspace, commands: slashCommands, onQuickPick: applyQuick });
+  const composer = useComposerMenu({ value: input, setValue: setInput, textareaRef: inputRef, workspace, commands: slashCommands, lite: true });
 
   // 终端面板挂载回调：存接口，并冲刷等待中的文本（writeToActive 会自建 PTY，无需重试）
   const handleTermReady = useCallback((api: TermPanelApi) => {
@@ -867,9 +872,16 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     void copyToClipboard(s).then((ok) => onToast?.(ok ? t("已复制") : t("复制失败，请手动选中复制")));
   }, [onToast, t]);
 
-  const approve = useCallback((id: string, approved: boolean) => {
-    invoke("chat_approve", { approvalId: id, approved }).catch(() => {});
-    setItems((prev) => prev.map((it) => (it.type === "approval" && it.id === id ? { ...it, decided: approved ? "approved" : "rejected" } : it)));
+  const approve = useCallback(async (id: string, approved: boolean) => {
+    const mark = (decided: ApprovalItem["decided"]) => setItems((prev) =>
+      prev.map((it) => it.type === "approval" && it.id === id ? { ...it, decided } : it));
+    mark("pending");
+    try {
+      await invoke("chat_approve", { approvalId: id, approved });
+      mark(approved ? "approved" : "rejected");
+    } catch {
+      mark("expired");
+    }
   }, []);
 
   // 实际发一轮（text 已就绪；仅在历史水合完成后由同步发送槽 submitTurn / 队列出队调用）
@@ -919,7 +931,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         if (ev.phase === "result" || ev.phase === "error") otel.tool(ev.name || "unknown", ev.prompt ?? ev.command, ev.output ?? ev.message);
         setItems((prev) => {
           const n = [...prev];
-          if (ev.phase === "start") { n.push({ type: "tool", name: ev.name, phase: "running", prompt: ev.prompt, path: ev.path, command: ev.command }); return n; }
+          if (ev.phase === "start") { n.push({ type: "tool", name: ev.name, phase: "running", prompt: ev.prompt, path: ev.path ?? ev.action, command: ev.command }); return n; }
           for (let i = n.length - 1; i >= 0; i--) {
             const it = n[i];
             if (it.type === "tool" && it.name === ev.name && it.phase === "running") {
@@ -929,7 +941,10 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
               n[i] = { ...it, phase: "error", message: ev.message }; return n;
             }
           }
-          if (ev.phase !== "output") n.push({ type: "tool", name: ev.name, phase: ev.phase === "result" ? "done" : "error", path: ev.path, command: ev.command, output: ev.output, b64: ev.b64, url: ev.url, message: ev.message, oldStr: ev.old, newStr: ev.new, isNew: ev.is_new });
+          // 把成品绑定到创建时的工作目录，重开会话时卡片仍能找到正确文件。
+          const filePath = ev.path && ["create_document", "write_file", "edit_file"].includes(ev.name)
+            ? resolvePath(ev.path, workspace) : ev.path;
+          if (ev.phase !== "output") n.push({ type: "tool", name: ev.name, phase: ev.phase === "result" ? "done" : "error", path: filePath, command: ev.command, output: ev.output, b64: ev.b64, url: ev.url, message: ev.message, oldStr: ev.old, newStr: ev.new, isNew: ev.is_new });
           return n;
         });
       } else if (ev.kind === "approval") {
@@ -947,8 +962,10 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         sawDone = true;
         otel.response({ id: ev.request_id ?? ev.response_id ?? null });
         // 左侧小圆点的真相源；队列放行统一放到 invoke("chat_send") 真正结束（后端槽位已释放）后执行。
-        onStatus?.(ev.status === "error" ? "error" : "idle");
-        if (ev.status === "error") appendErrorBubble(ev.message || t("对话失败"));
+        const incomplete = ev.status === "error" || ev.status === "incomplete";
+        onStatus?.(incomplete ? "error" : "idle");
+        if (incomplete) appendErrorBubble(ev.message || t("对话失败"));
+        setItems((prev) => prev.map((item) => item.type === "approval" && !item.decided ? { ...item, decided: "expired" } : item));
       }
     };
     try {
@@ -1078,9 +1095,9 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     if (!h) return;
     handoffDone.current = true;
     setEngine(h.engine);
-    // 维护/装机修复交接进入内置轻助手时，默认启用「每步确认」，确保写操作和命令逐项把关。
+    // 维护交接仅沿用低权限选择，不把本会话的全授权给新任务。
     if (h.engine === "uking" && /(repair|doctor|handoff)/i.test(h.passportId ?? "")) {
-      setMode("ask");
+      setMode(preferredLiteMode());
     }
     setSeed(h);
   }, [sessionId]);
@@ -1436,7 +1453,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                   if (status === "running") rememberChatEngine(sessionId, engine);
                   onStatus?.(status);
                 }}
-                onQuickPick={applyQuick} onPreview={openProducedFile}
+                onPreview={openProducedFile}
                 onRecharge={onRecharge}
                 modelPicker={modelPicker}
                 onBusyChange={(b) => { setPanelBusy(b); if (b) setSessionBusy(sessionId, true); }}
@@ -1518,7 +1535,10 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                           <button onClick={() => approve(it.id, true)} className="inline-flex items-center gap-1 h-7 px-3 rounded-lg bg-accent text-white text-[12px]"><Check size={12} /> {t("批准")}</button>
                           <button onClick={() => approve(it.id, false)} className="inline-flex items-center gap-1 h-7 px-3 rounded-lg bg-white/[0.06] text-ink-2 text-[12px]"><X size={12} /> {t("拒绝")}</button>
                         </div>
-                      ) : (<div className={cn("mt-1.5 text-[11px]", it.decided === "approved" ? "text-success-400" : "text-ink-4")}>{it.decided === "approved" ? t("✅ 已批准") : t("已拒绝")}</div>)}
+                      ) : (<div className={cn("mt-1.5 text-[11px]", it.decided === "approved" ? "text-success-400" : "text-ink-4")}>
+                        {it.decided === "pending" ? t("处理中…") : it.decided === "approved" ? t("✅ 已批准")
+                          : it.decided === "expired" ? t("确认已失效，请检查任务状态") : t("已拒绝")}
+                      </div>)}
                     </div>
                   </div>
                 );
@@ -1539,7 +1559,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                           {it.output && <pre className="mt-1 text-[11px] text-ink-2 bg-bg-0/60 rounded-lg px-2 py-1.5 overflow-x-auto max-h-40 whitespace-pre-wrap">{it.output}</pre>}
                         </div>
                       ) : (<div className="flex items-center gap-2 text-ink-2"><Loader2 size={13} className="animate-spin text-accent" /> {isImg ? t("正在作图：{prompt}", { prompt: it.prompt ?? "" }) : isVideo ? t("正在出片，约 1-3 分钟…") + (it.output ? ` ${it.output}` : "") : t("处理中…")}</div>))}
-                      {it.phase === "error" && <div className="text-danger-400 break-all">{t(fileToolLabel[it.name] || it.name)}：{it.message}</div>}
+                      {it.phase === "error" && <div className="text-danger-400 break-all">{it.name === "create_document" ? t("生成文件失败") : t(fileToolLabel[it.name] || it.name)}：{it.message}</div>}
                       {it.phase === "done" && (
                         isImg && dataUrl ? (
                           <div>
@@ -1581,14 +1601,14 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                         : (
                           <div className="text-ink-2 min-w-0">
                             <div className="flex items-center gap-2 flex-wrap">
-                              <span>{t(fileToolLabel[it.name] || it.name)}：<span className="font-mono text-ink-1 break-all">{it.path}</span> ✓</span>
+                              <span>{t(fileToolLabel[it.name] || it.name)}{it.path && <> · <span className="font-mono text-ink-1 break-all">{it.name === "create_document" ? it.path.split(/[\\/]/).slice(-2).join("/") : it.path}</span></>} ✓</span>
                             </div>
                             {/* 成品卡片（预览 / 打开 / 在文件夹中显示 + 体积）。以前这儿只有 `.html` 一个
                                 「预览网页」按钮：AI 写出 .md/.csv/.svg/.pptx 全都点不开。同一个组件，
                                 跟 Claude/Codex 那侧共用，不是第二份实现。 */}
-                            {(it.name === "write_file" || it.name === "edit_file") && deliverableExt(it.path ?? "") && (
+                            {(it.name === "write_file" || it.name === "edit_file" || it.name === "create_document") && deliverableExt(it.path ?? "") && (
                               <div className="-mx-3 mt-1.5">
-                                <ProducedFile path={it.path!} onPreview={openProducedFile} />
+                                <ProducedFile path={resolvePath(it.path!, workspace)} />
                               </div>
                             )}
                             {(it.name === "write_file" || it.name === "edit_file") && (it.oldStr != null || it.newStr != null) && (
@@ -1678,13 +1698,19 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                   {t("U-King")}
                 </div>
                 <div className={cn("font-medium text-ink-2 mt-1", short ? "text-[13.5px]" : "text-[15.5px]")}>
-                  {t("更多 AI，你来指挥")}
+                  {t("写文档、做表格、检查 AI 工具")}
                 </div>
                 <div className="mt-2.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-bg-1 border border-white/[0.08] text-[11px] text-ink-3">
                   <span className="w-1.5 h-1.5 rounded-full bg-success-500" />
-                  <span>{t("内置轻助手 · 充完值直接聊")}</span>
+                  <span>{mode === "smart" ? t("成品另存，改原件和执行命令前会问你") : t(MODES.find((m) => m.id === mode)?.label ?? "每步确认（最安全）")}</span>
                 </div>
               </div>
+            )}
+            {!workspace && !busy && (
+              <button type="button" onClick={pickWorkspace} disabled={wsLocked}
+                className="mb-2 inline-flex items-center gap-2 rounded-lg px-2 py-1 text-[12px] text-accent-400 hover:bg-accent/[0.08]">
+                <FolderOpen size={14} /> {t("选择工作文件夹，保存 Word 和 Excel")}
+              </button>
             )}
             {/* 输入框卡片（WorkBuddy / Codex 式）：左下角能力（+ 附件 · 模型 · 审批档），
                 右下角动作（清空 · 发送）。跟 Claude/Codex 那侧是**同一个外壳组件**。
@@ -1719,13 +1745,10 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                     onMention={() => { setInput((v) => (v && !/\s$/.test(v) ? v + " @" : v + "@")); setTimeout(() => inputRef.current?.focus(), 0); }}
                     onSlash={() => { setInput((v) => (v ? v : "/")); setTimeout(() => inputRef.current?.focus(), 0); }}
                     hasWorkspace={!!workspace}
-                    approval={{ value: mode, onChange: setMode, options: MODES }}
+                    approval={{ value: mode, onChange: chooseMode, options: MODES }}
                     model={modelPicker}
                   />
-                  {/* 🔴 审批档**已折进 `+` 菜单**（客户：「权限……最好是自动模式，也不要让客户选择，
-                      或者折叠进设置」）。默认档没变，改的只是它常驻不常驻 ——
-                      **没有默默改成全自动**：那是产品安全档，静默放宽比多一个下拉危险得多。
-                      它仍然一点就到，只是不再占着工具条。 */}
+
                 </>
               }
               right={
@@ -1749,7 +1772,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                 放下面则是「先看到能打字，再看到可以打什么」—— 顺序对得上人的动作。
                 只在对话为空时出现：它是教学，不是常驻工具条。 */}
             {items.length === 0 && (
-              <QuickPrompts onPick={applyQuick} className="mt-2" />
+              <QuickPrompts lite onPick={applyQuick} className="mt-2" />
             )}
           </div>
           </div>

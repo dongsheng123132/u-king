@@ -23,7 +23,7 @@ async function fixture(options = {}) {
     if (url.hostname !== "fixture.invalid" || !file.startsWith(dist + path.sep)) return route.abort();
     return route.fulfill({ path: file });
   });
-  await page.addInitScript(({ empty, slow, broken, mac, collapsed, legacy }) => {
+  await page.addInitScript(({ empty, slow, broken, mac, collapsed, legacy, lite }) => {
     if (legacy) Object.defineProperty(HTMLDialogElement.prototype, "showModal", { value: undefined });
     localStorage.setItem("uking.lang", mac ? "en" : "zh");
     localStorage.setItem("uking.theme", mac ? "dark" : "light");
@@ -38,6 +38,13 @@ async function fixture(options = {}) {
       id: "demo-" + i, name, dir, tool, order: i + 1, status: "idle", kind: "tool",
       last_opened_at: now - mins * 60000, created_at: now - 10000 * 60000,
     })));
+    if (lite) {
+      localStorage.setItem("uking.lastChatEngine.demo-2", "uking");
+      localStorage.setItem("uking.lite.approval", lite);
+      window.outputs = [];
+      window.opened = [];
+      window.approvalId = 0;
+    }
     if (legacy) {
       while (tasks.length < 346) {
         const n = tasks.length;
@@ -54,6 +61,35 @@ async function fixture(options = {}) {
       invoke: async (cmd, args) => {
         window.calls.push(cmd);
         switch (cmd) {
+          case "chat_send": {
+            if (!lite) throw new Error("unexpected chat");
+            window.lastTurn = [args.approvalMode, args.workspace, args.messages[0].content];
+            for (const path of ["助手成果/纪要.docx", "助手成果/跟进表.xlsx"]) {
+              if (args.approvalMode === "ask") {
+                const approved = await new Promise(resolve => {
+                  window.finishApproval = resolve;
+                  args.onEvent.onmessage({ kind: "approval", id: "demo-" + ++window.approvalId, tool: "create_document", path });
+                });
+                if (!approved) break;
+              }
+              args.onEvent.onmessage({ kind: "tool", name: "create_document", phase: "result", path });
+            }
+            args.onEvent.onmessage({ kind: "done", status: "ok" });
+            return null;
+          }
+          case "chat_approve":
+            if (window.expired) {
+              window.finishApproval(false);
+              throw Error("expired");
+            }
+            window.finishApproval(args.approved);
+            return null;
+          case "produced_file_info":
+            window.outputs.push(args.path);
+            return { exists: true, openable: true, size: 1024 };
+          case "open_produced_file":
+            window.opened.push(args.path);
+            return null;
           case "list_tasks":
             if (failed) { failed = false; throw Error("demo"); }
             return tasks;
@@ -94,6 +130,49 @@ async function fixture(options = {}) {
 }
 
 try {
+  for (const [setting, expected] of [["full", "smart"], ["ask", "ask"]]) {
+    // 连上真实表单和消息卡片，使用沙箱模拟两个助手成品。高权限不能在重开时悄悄恢复。
+    const lite = await fixture({ lite: setting });
+    await lite.getByTestId("resume-session").click();
+    await lite.getByRole("button", { name: /写 Word 纪要/ }).first().click();
+    const editor = lite.locator("textarea:visible").last();
+    assert.match(await editor.inputValue(), /docx/);
+    await editor.fill("/Excel");
+    await lite.getByRole("button", { name: /做 Excel 表格.*日常办公/ }).click();
+    assert.match(await editor.inputValue(), /xlsx/);
+    await editor.fill("demo");
+    await lite.locator('button[title^="发送（"]:visible').last().click();
+    const open = lite.getByTitle("用电脑上的默认程序打开", { exact: true });
+    if (expected === "ask") {
+      const approval = lite.getByRole("button", { name: "批准", exact: true });
+      await approval.waitFor();
+      assert.equal(await open.count(), 0);
+      await approval.click();
+      await open.first().waitFor();
+      await approval.click();
+    }
+    await open.nth(1).waitFor();
+    assert.equal(await lite.evaluate(() => window.calls.filter(c => c === "chat_approve").length),
+      expected === "ask" ? 2 : 0);
+    const [mode, dir, system] = await lite.evaluate(() => window.lastTurn);
+    assert.equal(mode, expected);
+    assert.match(system, /create_document/);
+    assert.doesNotMatch(system, /generate_image|generate_video/);
+    await open.nth(0).click();
+    await open.nth(1).click();
+    assert.deepEqual(await lite.evaluate(() => window.opened), [dir + "/助手成果/纪要.docx", dir + "/助手成果/跟进表.xlsx"]);
+    if (expected === "ask") {
+      await lite.evaluate(() => { window.expired = true; });
+      await editor.fill("demo expired");
+      await lite.locator('button[title^="发送（"]:visible').last().click();
+      await lite.getByRole("button", { name: "批准", exact: true }).click();
+      await lite.getByText("确认已失效，请检查任务状态", { exact: true }).waitFor();
+      assert.equal(await lite.getByText("✅ 已批准", { exact: true }).count(), 2);
+      assert.equal(await open.count(), 2);
+    }
+    await lite.close();
+  }
+
   const p = await fixture({ slow: true });
   const resume = p.getByTestId("resume-session");
   await resume.waitFor();
@@ -212,7 +291,7 @@ try {
   await warning.waitFor();
   await disk.close();
   assert.deepEqual(errors, []);
-  console.log("Session navigation passed: startup, history, overlays, IME, reload, order, rail, first use, read retry, busy disk, save warning");
+  console.log("Session navigation passed: smart and strict approvals, expiry, Word/Excel cards, shortcuts, startup, history, overlays, IME, reload, order, rail, first use, read retry, busy disk, save warning");
 } finally {
   await browser.close();
 }

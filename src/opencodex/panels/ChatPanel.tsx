@@ -16,7 +16,7 @@ import { useDropZone, pathsToText } from "../../lib/fileDrop";
 import { describeImages, fileLabel, ImageDescribeError, isImageFile, visionErrorText } from "../../lib/vision";
 import { PendingImageChips, usePasteImages, usePendingImages } from "../PendingImages";
 import { MiniMd } from "../../lib/miniMd";
-import { QuickPrompts, type Best } from "../QuickPrompts";
+import { QuickPrompts } from "../QuickPrompts";
 import { useComposerMenu } from "../ComposerMenu";
 import { AttachButton, Composer, ComposerSelect } from "../Composer";
 import { priceyModelHint } from "../../lib/models";
@@ -402,7 +402,6 @@ export function ChatPanel({
   onRunInTerminal,
   onStatus,
   onFirstPrompt,
-  onQuickPick,
   brainSlot,
   composerFooter,
   modelPicker,
@@ -441,9 +440,6 @@ export function ChatPanel({
    *  组件自己不认识 store（宪法：模块只靠 props 通信），不传也照常能用。 */
   onStatus?: (s: "running" | "idle" | "error") => void;
   onFirstPrompt?: (text: string) => void;
-  /** 起手词点到了**别的大脑更拿手**的活（如作图/出片）时交回宿主 —— 本组件没有 engine 状态，
-   *  切大脑是宿主的事。不传就退化成「填进自己的输入框」，组件仍自包含可用。 */
-  onQuickPick?: (template: string, best: Best) => void;
   /** 宿主建好的「大脑 + 模型」合并选择器。不传则退回本地的模型下拉。 */
   brainSlot?: ReactNode;
   /** 输入框正下方那条轻行（工作文件夹）—— 由宿主建好传进来，两个分支一份实现。 */
@@ -969,7 +965,6 @@ export function ChatPanel({
     textareaRef: inputRef,
     workspace: cwd,
     commands: useMemo(() => [{ label: "清空对话", hint: "这个会话从头开始", run: reset }], [reset]),
-    onQuickPick,
   });
 
   // 只在「没装 claude」时拦一条引导（少干涉：原版 claude code 用户有自己的官方授权，
@@ -1277,20 +1272,9 @@ export function ChatPanel({
             }
             footer={composerFooter}
           />
-          {/* 起手词在**输入框下面**（2026-08-18 按 MiniMax Code 的排法）：
-              放上面会把 slogan 和输入框隔开，放下面才是「先看到能打字，再看到可以打什么」。 */}
-          {/* 🔴 **两件都要做，不是二选一**（客户 2026-08-18：「点了几个没有反应」）。
-              原来写的是 `onQuickPick ? onQuickPick(...) : setInput(...)` —— 而 `onQuickPick`
-              指向宿主 `Chat.tsx::applyQuick`，它填的是**轻助手那个输入框**。默认大脑是 Claude，
-              这一处渲染的是 ChatPanel 自己的输入框 → 字进了一个没渲染的 state，
-              用户看到的就是「点了没反应」。
-              宿主那半负责**该不该切大脑**（本组件没有 engine 状态），
-              填字这半必须自己做 —— prop 注释里「不传就退化成填进自己的输入框」写的是
-              兜底，被读成了非此即彼。 */}
           {items.length === 0 && !busy && (
             <QuickPrompts
-              onPick={(tpl, best) => {
-                onQuickPick?.(tpl, best!);
+              onPick={(tpl) => {
                 setInput((v) => (v.trim() ? v : tpl));
                 setTimeout(() => inputRef.current?.focus(), 0);
               }}
@@ -1774,7 +1758,7 @@ export function ProducedFile({ path, onPreview }: { path: string; onPreview?: (p
   }, [path]);
 
   if (!info?.exists || info.size === 0) return null;
-  const kind = previewableExt(path);
+  const kind = onPreview ? previewableExt(path) : "";
   const name = path.split(/[\\/]/).pop() || path;
   const ext = (path.split(/[?#]/)[0].split(".").pop() ?? "").toLowerCase();
   const act = (cmd: string) => invoke(cmd, { path }).catch((e) => setErr(String(e)));
