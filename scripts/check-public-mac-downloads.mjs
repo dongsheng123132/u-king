@@ -15,17 +15,10 @@ import { createReadStream, mkdtempSync, readFileSync, rmSync, writeFileSync } fr
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { rustUrls } from "./lib/public-sources.mjs";
 
 function macSources(root) {
-  // 沿用自升级的下载清单，避免检查脚本长期遗漏某一条线路。
-  const rust = readFileSync(join(root, "src-tauri/src/installer.rs"), "utf8");
-  function urls(id) {
-    const section = rust.split(`const ${id}:`)[1]?.split("];")[0];
-    const lines = (section ?? "").split("\n").slice(1).map(s => s.trim()).filter(s => s && !s.startsWith("//"));
-    const values = lines.map(line => line.match(/^"(https:\/\/[^"\s]+)",?$/)?.[1]);
-    if (!values.length || values.some(v => !v)) throw new Error(`无法完整读取 installer.rs 中的 ${id}`);
-    return values.map(s => new URL(s));
-  }
+  const urls = id => rustUrls(root, "installer.rs", id);
   const manifests = new Map(urls("VERSION_URLS").map(url => [url.host, url.href]));
   const zips = urls("SELF_MAC_ZIP_URLS");
   const hosts = new Set(zips.map(url => url.host));
