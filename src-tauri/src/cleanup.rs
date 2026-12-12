@@ -344,6 +344,8 @@ struct Probes {
     tool_hermes: bool,
     tool_dsh: bool,
     tool_harness_doctor: bool,
+    #[cfg(windows)]
+    uu_remote: bool,
     codex_app: bool,
     clawx_app: bool,
     hermes_app: bool,
@@ -380,6 +382,8 @@ fn probe_all() -> Probes {
         let tool_hermes = s.spawn(|| crate::installer::tool_installed("hermes"));
         let tool_dsh = s.spawn(|| crate::installer::tool_installed("dsh"));
         let tool_harness_doctor = s.spawn(|| crate::installer::tool_installed("harness-doctor"));
+        #[cfg(windows)]
+        let uu_remote = s.spawn(|| crate::installer::managed_desktop_installed("uu-remote"));
         let codex_app = s.spawn(|| {
             #[cfg(windows)]
             { crate::installer::codex_app_installed() }
@@ -421,6 +425,8 @@ fn probe_all() -> Probes {
             tool_hermes: tool_hermes.join().unwrap_or(false),
             tool_dsh: tool_dsh.join().unwrap_or(false),
             tool_harness_doctor: tool_harness_doctor.join().unwrap_or(false),
+            #[cfg(windows)]
+            uu_remote: uu_remote.join().unwrap_or(false),
             codex_app: codex_app.join().unwrap_or(false),
             clawx_app: clawx_app.join().unwrap_or(false),
             hermes_app: hermes_app.join().unwrap_or(false),
@@ -662,18 +668,15 @@ pub fn scan() -> Vec<FootprintItem> {
     // UU 远程由官网安装，U-King 只提供下载入口；演示清场也把已装状态列出来，
     // 但执行时仍只调用 Windows 注册表里登记的原始卸载程序，不直接删除安装目录。
     #[cfg(windows)]
-    {
-        let market = &p.market;
-        if market.iter().any(|t| t.id == "uu-remote" && t.installed) {
-            v.push(FootprintItem::new(
-                "tool-uu-remote",
-                "aitool",
-                "UU远程（手机控电脑）",
-                "通过网易 UU 远程官方卸载程序处理".into(),
-                false,
-                "官网安装的软件，确认不再需要远控服务后再勾选",
-            ));
-        }
+    if p.uu_remote {
+        v.push(FootprintItem::new(
+            "tool-uu-remote",
+            "aitool",
+            "UU远程（手机控电脑）",
+            "通过网易 UU 远程官方卸载程序处理".into(),
+            false,
+            "官网安装的软件，确认不再需要远控服务后再勾选",
+        ));
     }
     for t in &p.kits {
         if t.installed {

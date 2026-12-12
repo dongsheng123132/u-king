@@ -184,6 +184,7 @@ async function readEffective(wanted: string[]): Promise<Record<string, Effective
 }
 
 export function ToolHub({
+  dshBusy = false,
   detecting = false,
   historyButton,
   renderResume,
@@ -220,6 +221,7 @@ export function ToolHub({
   /** 已装工具的启动通路（=App.tsx 的 `launchTool`，含运行时判定 + U-CLI/系统终端分流）。 */
   onLaunch: (t: ToolInfo) => void | Promise<void>;
   /** 未装工具的一键安装通路 / GUI 应用直开（=App.tsx 的 `openTool`）。 */
+  dshBusy?: boolean;
   onOpen: (t: ToolInfo) => void;
   onInstallSelection: (ids: string[]) => void;
   /** 详情条「卸载」——彻底卸载某个 AI 工具（=App.tsx 的 `uninstallTool`，含残留清理 + 二次
@@ -905,7 +907,7 @@ export function ToolHub({
               已装判错时它是唯一出路（线上 issue #237：卸载了还显示已装、点了只能打开）——
               原来只在 myai 子页里有，而默认落地页是本页，大多数人找不到。调用同一个 `onOpen(t)`，
               只是重新走一遍安装；装机清单里除 DSH 外都不锁版本，所以同时就是升级到最新版。 */}
-          {t.action === "install" && (
+          {t.action === "install" && t.launch_app !== "dsh-desktop" && (
             <button
               data-testid="toolhub-reinstall"
               data-tool-id={t.id}
@@ -939,7 +941,7 @@ export function ToolHub({
               <Sparkles size={12} /> {tr("升级失败？让 AI 修")}
             </button>
           )}
-          {canUninstallTool(t.id) && (
+          {canUninstallTool(t) && (
             <button
               data-testid="toolhub-uninstall"
               data-action-id="runtime.aitool.uninstall"
@@ -971,10 +973,7 @@ export function ToolHub({
     );
   }
 
-  /** 未装工具详情条：大 logo + 名称 + 分类名 + 一个「安装」主按钮。不挂 `data-action-id`
-   *  ——这里只是跳进装机向导/URL（`onOpen`），真正的安装动作在向导页里才发生，跟旧版
-   *  可装 tile 的「安装」按钮同一个结论。`ToolInfo` 目前没有官网字段，没有就不显示、
-   *  不编一个假链接出来。 */
+  /** onOpen 按工具分派到向导、链接或桌面安装，保留工具 ID 供界面测试定位。 */
   function renderInstallableDetail(t: ToolInfo) {
     const catLabel = CATS.find((c) => c.id === categoryOf(t))?.label ?? "";
     return (
@@ -989,11 +988,13 @@ export function ToolHub({
         </div>
         <button
           data-testid="toolhub-install-btn"
+          disabled={t.id === "dsh" && dshBusy}
           data-tool-id={t.id}
           onClick={() => onOpen(t)}
           className="shrink-0 inline-flex items-center gap-1.5 px-4 h-9 rounded-lg bg-accent text-white text-[13px] font-semibold hover:bg-accent-600"
         >
-          <Download size={14} /> {tr("安装")}
+          {t.id === "dsh" && dshBusy ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+          {t.launch_app === "dsh-desktop" ? tr("安装并打开桌面版") : t.id === "dsh" ? tr("安装网页兼容版") : tr("安装")}
         </button>
       </div>
     );

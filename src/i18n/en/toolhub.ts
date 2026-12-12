@@ -24,6 +24,7 @@ export const toolhub: Record<string, string> = {
   "取消多选": "Cancel selection",
   "安装所选（{n}）": "Install selected ({n})",
   "安装所选软件：{list}": "Install selected software: {list}",
+  "还没有可配置的工具，请先到「我的 AI」选择要安装的工具。": "No configurable tools yet. Choose a tool to install from My AI first.",
   "所选软件安装流程已结束。请在「我的 AI」中启动；支持的工具可换模型或充值，需要账号的工具在首次启动时登录。": "Installation finished. Launch tools from My AI; supported tools offer model switching and recharge, while account-based tools require sign-in on first launch.",
   "官方登录": "Official sign-in",
   "自备 Key / 官方登录": "Your own key / official sign-in",

@@ -1307,12 +1307,17 @@ fn mac_update_state(app: &Path, suffix: &str) -> PathBuf {
 
 #[cfg(target_os = "macos")]
 fn mac_stage_root(parent: &Path) -> Result<PathBuf, String> {
+    mac_private_stage(parent, MAC_STAGE_PREFIX)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_private_stage(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
     use std::os::unix::fs::DirBuilderExt;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| format!("确定暂存目录失败：{e}"))?.as_nanos();
-    let root = parent.join(format!("{MAC_STAGE_PREFIX}{}.{stamp}", std::process::id()));
+    let root = parent.join(format!("{prefix}{}.{stamp}", std::process::id()));
     std::fs::DirBuilder::new().mode(0o700).create(&root)
-        .map_err(|e| format!("不能在应用旁创建升级暂存目录：{e}。请手动下载新版安装。"))?;
+        .map_err(|e| format!("不能在应用旁创建暂存目录：{e}。请手动下载新版安装。"))?;
     Ok(root)
 }
 
@@ -3585,12 +3590,9 @@ pub fn install_tool(
     if tool_id == "codex-app" && !codex_app_installable_on(cfg!(windows)) {
         return blocked(tool_id, CODEX_APP_NON_WINDOWS.into());
     }
-    // DeepSeek Harness（Windows）：不再用 npm 全局包，走官方桌面版静默安装（见 `dshdesk.rs`
-    // 模块头注释）。这样向导 / `action run` / MCP 全都走同一条实现，不在前端再写一份安装逻辑。
-    // Mac/Linux 未改，落到下面的 `install_tool_inner`（仍是 npm 清单那条路）。
-    #[cfg(windows)]
-    if tool_id == "dsh" {
-        on_log("step", "DeepSeek Harness（Windows）：改走官方桌面版安装，不再用 npm 全局包…");
+    // 向导、CLI 和 MCP 的选择与工具卡片相同，不用 CLI 的存在推断桌面版已装。
+    if tool_id == "dsh" && crate::dshdesk::desktop_supported() {
+        on_log("step", "正在安装 DeepSeek Harness 官方桌面版…");
         return match crate::dshdesk::install(&|msg: &str| on_log("out", msg)) {
             // 🔴 `Ok` 不等于「装上了」——静默安装被拦/取消时 `dshdesk::install` 会回退拉起
             // 可视安装界面，此时也是 `Ok("已打开安装程序…")`（人话提示，不是失败），但那一刻

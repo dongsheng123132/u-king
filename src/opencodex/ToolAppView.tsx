@@ -9,7 +9,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import type { ToolInfo } from "../App";
 import { AlertTriangle, CheckCircle2, ExternalLink, Loader2, PanelRight, PanelRightClose, Play, RefreshCw, Rocket, SquareTerminal } from "lucide-react";
 import type { TuiApp } from "./apps";
 import { TermPanel, type TermPanelApi } from "./panels/TermPanel";
@@ -42,7 +42,6 @@ const APP_BLURB: Record<string, string> = {
   codex: "OpenAI 的编程助手，会读你的代码、自动改文件。点下面的按钮就开始。",
   openclaw: "开源 AI 智能体（龙虾）。一键启动后会打开网页版控制台，能聊天、自动办事。",
   hermes: "Hermes 适合聊天、写方案和轻量工具任务。点启动会弹出独立终端窗口进入对话（默认已接好虾盘云），显示区域更大；浏览器接管需要单独体检。",
-  dsh: "DeepSeek 官方智能体框架。可选 Web 工作台或持续对话终端；两种模式共用同一份模型、工具和权限。U-King 会用本机虾盘云 Key 一键配好，无需再申请 DeepSeek API Key。",
 };
 
 type HermesBrowserStatus = {
@@ -64,7 +63,8 @@ export function ToolAppView({
   app,
   active,
   deviceKey,
-  platform,
+  dshTool,
+  onOpenDshDesktop,
   onToast,
   onGoManage,
   onManageProviders,
@@ -73,9 +73,8 @@ export function ToolAppView({
   app: TuiApp;
   active: boolean;
   deviceKey: DeviceKey | null;
-  /** `App.tsx` 的 `env?.platform`（"windows"/"macos"/…）。DSH 官方桌面版目前只发 Windows 包，
-   *  只有这个工具需要按平台切换整套 UI；其余工具不读它。 */
-  platform?: string;
+  dshTool?: ToolInfo;
+  onOpenDshDesktop: () => Promise<boolean>;
   onToast: (s: string) => void;
   onGoManage: () => void;
   onManageProviders: (editId?: string, tool?: string) => void;
@@ -119,10 +118,7 @@ export function ToolAppView({
   const isOpenClaw = app.id === "openclaw";
   const isHermes = app.id === "hermes";
   const isDsh = app.id === "dsh";
-  // DSH 官方桌面版（Windows，2026-09-25 起）：不再嵌 iframe/PTY 跑 `dsh web`，是独立窗口程序。
-  // 保留模型配置（ProviderSwitch）部分，Web 工作台/终端模式两个入口换成一个「打开桌面版」按钮。
-  // Mac/Linux 未改，走原来的 npm CLI + Web 工作台。
-  const dshWindowsMode = isDsh && platform === "windows";
+  const dshDesktop = isDsh && dshTool?.launch_app === "dsh-desktop";
   const hasProviderConfig = app.configTargets.length > 0;
   // external 应用（如 Hermes）：启动 = 弹独立系统终端窗口，不挤内嵌终端（显示区域太窄，客户反馈）。
   const isExternal = !!app.external;
@@ -195,12 +191,11 @@ export function ToolAppView({
         if (ok) setLaunched(true);
         return;
       }
-      // DSH 官方桌面版（Windows）：跟 isExternal 一样不嵌 PTY，得在 `!termApi.current` 那道闸
+      // DSH 官方桌面版：跟 isExternal 一样不嵌 PTY，得在 `!termApi.current` 那道闸
       // 之前就分流——桌面版页面根本不挂 TermPanel（见下方渲染），termApi.current 恒为 null，
       // 落进那道闸只会永远报「终端还没就绪」。
-      if (dshWindowsMode) {
-        await ensureWebToolConfigured();
-        if (await launchDshDesktop()) setLaunched(true);
+      if (dshDesktop) {
+        if (await onOpenDshDesktop()) setLaunched(true);
         return;
       }
       if (!termApi.current) {
@@ -221,7 +216,7 @@ export function ToolAppView({
       if (isOpenClaw) {
         if (await launchOpenClawWebUI()) setLaunched(true);
       } else if (isDsh) {
-        // dshWindowsMode 已在上面提前 return，走不到这里——这条分支只服务 Mac/Linux 的 Web 工作台。
+        // dshDesktop 已在上面提前 return，走不到这里——这条分支只服务兼容模式。
         if (await launchDshWebUI()) setLaunched(true);
       } else if (startPrompt) {
         const r = await termApi.current.runCmd(startPrompt.cmd);
@@ -415,40 +410,16 @@ export function ToolAppView({
     return true;
   };
 
-  // DSH 官方桌面版（Windows）：已装直接 `launch_app("dsh-desktop")`；没装先静默装（进度复用
-  // 顶栏那行 dshPhase，装完自动打开）。跟 ToolAppView 其余「点了才启动」的哲学一致——这里不嵌
-  // PTY/iframe，是独立窗口程序，`handleStart` 只负责「把它打开」，不承载对话本身。
-  const launchDshDesktop = async (): Promise<boolean> => {
-    try {
-      const list = await invoke<{ id: string; installed: boolean }[]>("list_tools").catch(() => null);
-      const cur = list?.find((x) => x.id === "dsh");
-      if (cur?.installed) {
-        await invoke("launch_app", { app: "dsh-desktop" });
-        onToast(t("正在打开 DeepSeek Harness 桌面版…"));
-        return true;
-      }
-      onToast(t("开始安装 DeepSeek Harness 桌面版（首次安装文件较多，请耐心等待）…"));
-      const un = await listen<string>("uking:dshdesk_progress", (e) => setDshPhase(e.payload));
-      try {
-        const msg = await invoke<string>("install_dsh_desktop");
-        onToast(String(msg));
-        await invoke("launch_app", { app: "dsh-desktop" }).catch(() => {});
-        return true;
-      } catch (e) {
-        onToast(t("安装 DeepSeek Harness 失败：{e}", { e: String(e) }));
-        return false;
-      } finally {
-        un();
-        setDshPhase("");
-      }
-    } catch (e) {
-      onToast(t("打开 DeepSeek Harness 失败：{e}", { e: String(e) }));
-      return false;
-    }
-  };
-
   // 已移除「进页即 autoLaunch 自动启动」：它绕过用户点击 = 「打开页面就自动启动 / 自动接管」，
   // 与用户定的「无主动不切换、全部纯手动」冲突。现一律走遮罩大按钮 handleStart（点了才启动 + 按需配）。
+
+  // 检测完成前不挂 Web 终端，也不让旧入口抢跑。
+  if (isDsh && !dshTool) return (
+    <div className="flex h-full items-center justify-center gap-3 text-sm text-ink-3">
+      {t("正在检测 DSH 桌面版…")}
+      <button className="text-accent-400" onClick={onRefreshDriver}>{t("重试")}</button>
+    </div>
+  );
 
   return (
     <div className="flex h-full min-h-0 rounded-card border border-white/[0.08] overflow-hidden bg-bg-2">
@@ -458,7 +429,7 @@ export function ToolAppView({
           <span className="text-[12.5px] font-medium text-ink-1">{app.name}</span>
           <span className="text-[10px] px-1.5 py-0.5 rounded bg-accent/[0.14] text-accent-400">{app.id}</span>
           <span className="text-[11px] text-ink-5 hidden md:inline">
-            {isExternal ? t("— 在独立终端窗口运行，显示区域更大；关那个窗口才停") : t("— 点上方提示词启动；启动后常驻，关终端才停")}
+            {dshDesktop ? t("DSH 官方桌面版") : isExternal ? t("— 在独立终端窗口运行，显示区域更大；关那个窗口才停") : t("— 点上方提示词启动；启动后常驻，关终端才停")}
           </span>
           <div className="flex-1" />
           {/* 🔴 等待中的那句话**必须常驻在界面上**，不能只发一条会自己消失的 toast：
@@ -469,18 +440,18 @@ export function ToolAppView({
               {dshPhase}
             </span>
           )}
-          {dshWindowsMode && (
+          {dshDesktop && (
             <button
-              onClick={launchDshDesktop}
+              onClick={handleStart}
               disabled={starting}
               title={t("打开 DeepSeek Harness 桌面版")}
               className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded bg-accent text-white text-[11.5px] font-semibold hover:bg-accent-600 disabled:opacity-60"
             >
               {starting ? <Loader2 size={13} className="animate-spin" /> : <Rocket size={13} />}
-              {t("打开桌面版")}
+              {dshTool?.installed ? t("打开桌面版") : t("安装并打开桌面版")}
             </button>
           )}
-          {(isOpenClaw || (isDsh && !dshWindowsMode)) && (
+          {(isOpenClaw || (isDsh && !dshDesktop)) && (
             <button
               onClick={isDsh ? launchDshWebUI : launchOpenClawWebUI}
               disabled={isDsh && dshWaiting}
@@ -491,7 +462,7 @@ export function ToolAppView({
               {isDsh ? t(dshWaiting ? "正在启动…" : "打开工作台") : t("打开网页版")}
             </button>
           )}
-          {isDsh && !dshWindowsMode && (
+          {isDsh && !dshDesktop && (
             <button
               onClick={launchDshTerminal}
               title={t("在新终端标签启动 DeepSeek Harness 持续对话模式")}
@@ -513,8 +484,8 @@ export function ToolAppView({
           )}
         </div>
         <div className="flex-1 min-h-0 relative flex">
-          {dshWindowsMode ? (
-            /* DSH 官方桌面版（Windows）：独立窗口程序，不嵌 PTY/iframe——同「运行在独立窗口」
+          {dshDesktop ? (
+            /* DSH 官方桌面版：独立窗口程序，不嵌 PTY/iframe——同「运行在独立窗口」
                的说明样式，只是打开方式是 launch_app，不是 term_open_external。 */
             <div className="h-full flex flex-col items-center justify-center gap-4 px-6 text-center">
               <ToolIcon tool={app.tool} size={48} active className="w-12 h-12" />
@@ -565,7 +536,7 @@ export function ToolAppView({
               <div className="space-y-1.5 max-w-[420px]">
                 <div className="text-[17px] font-semibold text-ink-0">{app.name}</div>
                 <div className="text-[13px] leading-relaxed text-ink-3">
-                  {t(APP_BLURB[app.tool] ?? "点下面的按钮开始使用。")}
+                  {isDsh ? dshTool?.summary : t(APP_BLURB[app.tool] ?? "点下面的按钮开始使用。")}
                 </div>
               </div>
               {isHermes && (
@@ -610,11 +581,11 @@ export function ToolAppView({
                   </div>
                 </div>
               )}
-              {launchPlan && launchPlan.status !== "ready" ? (
+              {launchPlan && launchPlan.status !== "ready" && !dshDesktop ? (
                 <div className="w-full max-w-[440px]">
                   <LaunchBlocked plan={launchPlan} onInstall={onGoManage} />
                 </div>
-              ) : dshWindowsMode ? (
+              ) : dshDesktop ? (
                 <button
                   onClick={handleStart}
                   disabled={starting}
@@ -622,7 +593,7 @@ export function ToolAppView({
                   className="inline-flex items-center gap-2 h-12 px-7 rounded-xl bg-accent text-white text-[15px] font-semibold shadow-lg shadow-accent/30 hover:bg-accent-600 active:scale-[0.98] transition disabled:opacity-60"
                 >
                   {starting ? <Loader2 size={18} className="animate-spin" /> : <Rocket size={18} />}
-                  {t("打开 DeepSeek Harness 桌面版")}
+                  {dshTool?.installed ? t("打开 DeepSeek Harness 桌面版") : t("安装并打开桌面版")}
                 </button>
               ) : isDsh ? (
                 <div className="flex flex-wrap items-center justify-center gap-3">
@@ -655,7 +626,7 @@ export function ToolAppView({
                 </button>
               )}
               <div className="text-[11px] text-ink-5">
-                {dshWindowsMode
+                {dshDesktop
                   ? t("已装会直接打开；没装会先自动安装，进度会显示在这里")
                   : isExternal
                     ? t("启动后在独立终端窗口运行，关掉那个窗口才会停止")
@@ -664,7 +635,7 @@ export function ToolAppView({
             </div>
           )}
 
-          {isDsh && !dshWindowsMode && dshWebVisible && (
+          {isDsh && !dshDesktop && dshWebVisible && (
             <section className={dshFullWidth
               ? "flex-1 min-w-0 min-h-0 flex flex-col bg-bg-1"
               : "w-[58%] min-w-[600px] shrink-0 min-h-0 flex flex-col border-l border-white/[0.06] bg-bg-1"}

@@ -1,5 +1,13 @@
 /** 英文覆盖字典 · 技能包 / 工具箱 / 本地大模型 / 技能市场（SkillPack/Toolbox/LocalLLM/Skills）。 */
 export const tools: Record<string, string> = {
+  "DSH 官方桌面版": "Official DSH desktop app",
+  "正在检测 DSH 桌面版…": "Checking for DSH desktop…",
+  "安装并打开桌面版": "Install and open desktop app",
+  "安装网页兼容版": "Install web version",
+  "去 DeepSeek 官网下载": "Download from DeepSeek",
+  "还未检测到 DSH 桌面版，请完成安装后重试。": "DSH desktop isn't detected yet. Finish installation and retry.",
+  "DSH 已安装，保留原有模型设置。可以在「我的 AI」中打开或更换模型。": "DSH is installed. Your model settings are unchanged. Open DSH or switch models in My AI.",
+  "DSH 已接入虾盘云，可以在「我的 AI」中打开。": "DSH is connected to Xiapan Cloud. Open it in My AI.",
   // 通用（跨模块复用，只放一份）
   "安装失败：": "Install failed: ",
   "安装中…": "Installing…",

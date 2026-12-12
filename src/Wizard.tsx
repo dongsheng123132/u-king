@@ -29,7 +29,8 @@ import { cn } from "./lib/cn";
 import { ACTION, createTauriActionClient } from "./generated/action-client";
 import { buildMaintenanceTask } from "./lib/maintenanceTask";
 import { copyToClipboard } from "./lib/clipboard";
-import type { DeviceKey } from "./lib/types";
+import type { DeviceKey, DriverStatus } from "./lib/types";
+import { targetConfigured } from "./lib/ensureDriver";
 
 /** 收尾自检走影核动作 —— 和 CLI / MCP 同一条路，不另写一份判据。 */
 const callAction = createTauriActionClient(invoke, {
@@ -165,6 +166,7 @@ export const TOOL_NAMES: Record<string, string> = {
  *  会被写成「Claude Code + Codex + Codex」，说的和实际写的不是一回事。 */
 const TARGET_LABELS: Record<string, string> = {
   claude: "Claude Code",
+  pi: "Pi",
   codex: "Codex",
   clawx: "ClawX",
   hermes: "Hermes",
@@ -198,6 +200,7 @@ const CODEX_APP_LINKS = {
 
 export function Wizard({
   preselect,
+  targetsForTool,
   onFinished,
   onHandoffToAssistant,
   onGoToolhub,
@@ -206,6 +209,8 @@ export function Wizard({
 }: {
   /** 从工具市场点进来时预选的工具 id */
   preselect?: string | string[] | null;
+  /** 与工具中心共用后端下发的配置目标。没有目标的工具只能安装和启动。 */
+  targetsForTool: (id: string) => string[];
   onFinished?: () => void;
   /** 装机失败 →「交给轻助手」：把脱敏后的统一任务包填进维护助手草稿框（用户自己按发送）。
    *  2026-10-19 起替代原 onGoWorkspace/UWorkspace 落点。 */
@@ -988,14 +993,17 @@ export function Wizard({
     if (ctx.current.installAllThenXiapan) {
       return finishInstallAll();
     }
-    if (Array.isArray(preselect) || ctx.current.queue.every((id) => ["claude-app", "kimi-code", "mimo-code", "codebuddy-code", "qoder-cn"].includes(id))) {
+    if (Array.isArray(preselect) || targetsFromInstalled().length === 0) {
       push({ role: "uking", text: t("所选软件安装流程已结束。请在「我的 AI」中启动；支持的工具可换模型或充值，需要账号的工具在首次启动时登录。") });
       return finish();
     }
-    // 单独安装 DSH：安装完就把这台机器的虾盘云 Key 写进 DSH 原生
-    // settings/credentials，Web + terminal 共用。这是用户主动点「安装 DSH」的收尾，
-    // 不去顺手改 Claude/Codex 等其它工具。
+    // 仅在成功安装且确定没有用户配置时接入设备钱包。CLI 与桌面端共用同一份配置。
     if (ctx.current.queue.length === 1 && ctx.current.queue[0] === "dsh") {
+      const driver = await invoke<DriverStatus>("get_driver_status").catch(() => null);
+      if (!driver || targetConfigured(["dsh"], driver)) {
+        push({ role: "uking", text: t("DSH 已安装，保留原有模型设置。可以在「我的 AI」中打开或更换模型。") });
+        return finish();
+      }
       push({ role: "uking", text: t("DeepSeek Harness 已装好，正在用本机专属 Key 接入虾盘云…") });
       setBusy(true);
       const dk = await invoke<DeviceKey>("get_device_key").catch(() => null);
@@ -1013,7 +1021,7 @@ export function Wizard({
         role: "uking",
         text: error
           ? t("DSH 已安装，但虾盘云自动配置失败：{error}。可在「我的 AI → DeepSeek Harness」右侧重试。", { error })
-          : t("✅ DSH 已接好虾盘云！Web 工作台和终端模式都能直接用，不需要再申请或填写 DeepSeek API Key。") +
+          : t("DSH 已接入虾盘云，可以在「我的 AI」中打开。") +
             (dk?.charged
               ? t("（内置 Key 余额 {bal}）", { bal: dk.balance?.text ?? "" })
               : t("（内置 Key 余额为 0，使用前到「AI 设置」充值即可）")),
@@ -1218,6 +1226,10 @@ export function Wizard({
    * 原 ai_diagnose + run_fix 链路（让模型指挥修复命令）已撤：UI 文案与实际行为保持一致。 */
 
   async function pickDriver(): Promise<void> {
+    if (!targetsFromInstalled().length) {
+      push({ role: "uking", text: t("还没有可配置的工具，请先到「我的 AI」选择要安装的工具。") });
+      return;
+    }
     const ps = await invoke<ProviderPreset[]>("list_providers").catch(() => [] as ProviderPreset[]);
     // 用户可以把内置驱动（含虾盘云）从列表里移除 —— 移除了就别再推荐它，
     // 否则文案指着一个选项里根本没有的东西，等于我们嘴上说不抢、话术还在抢。
@@ -1366,15 +1378,10 @@ export function Wizard({
   }
 
   function targetsFromInstalled(): string[] {
-    const t: string[] = [];
-    if (ctx.current.installed.includes("claude-code")) t.push("claude");
-    // Codex CLI 和桌面版共用 ~/.codex 配置，装了任意一个都要写
-    if (ctx.current.installed.includes("codex") || ctx.current.installed.includes("codex-app")) t.push("codex");
-    if (ctx.current.installed.includes("openclaw") || ctx.current.installed.includes("clawx")) t.push("clawx");
-    if (ctx.current.installed.includes("hermes")) t.push("hermes");
-    if (ctx.current.installed.includes("dsh")) t.push("dsh");
-    if (t.length === 0) t.push("claude"); // 都没装也先把 Claude 配置写好，装完即用
-    return t;
+    // 单装只改本次选中且装好的工具。单独选择「跳过安装，直接配驱动」时才沿用检测结果。
+    const { queue, installed } = ctx.current;
+    const requested = queue.length ? queue.filter((id) => installed.includes(id)) : installed;
+    return [...new Set(requested.flatMap(targetsForTool))];
   }
 
   async function applyAndTest(): Promise<void> {

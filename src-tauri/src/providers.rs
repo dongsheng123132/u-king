@@ -1941,20 +1941,12 @@ pub fn apply_xiapan_everywhere(
             }
         }
     }
-    // DeepSeek Harness：Web / terminal 两个入口都读 `$DSH_HOME`，这里配一次即全部生效。
-    // Windows 官方桌面版没有 CLI，`installer::tool_installed("dsh")` 探不到它——那条路径只探
-    // PATH 上的可执行文件，桌面版是独立窗口程序，不上 PATH。装没装改走 `dshdesk::installed()`
-    // （注册表 + 落点探测），否则「一键配好全部」在 Windows 上永远跳过 DSH，装了也配不上模型。
-    let dsh_present = if cfg!(windows) {
-        crate::dshdesk::installed()
-    } else {
-        crate::installer::tool_installed("dsh")
-    };
-    if want("dsh") && dsh_present {
+    // CLI 和桌面端共用 DSH_HOME，但工具卡片须能区分两者。
+    if want("dsh") && crate::dshdesk::selected_installed() {
         let model = effective_model(&p, model_override);
         match apply_dsh(&p, api_key, &model) {
             Ok(()) => {
-                r.configured.push("DeepSeek Harness（Web / 终端）".into());
+                r.configured.push("DeepSeek Harness".into());
                 r.configured_ids.push("dsh".into());
                 record_active_driver("dsh", provider_id);
             }
@@ -7454,13 +7446,7 @@ pub fn driver_status() -> DriverStatus {
     // 若只读 active-drivers.json，U-King 会在客户已经切走后仍假报「正在用虾盘云」。
     let (dsh_provider, dsh_model, dsh_base) = dsh_live_selection();
     st.dsh_model = dsh_model;
-    // 同上（apply_everywhere 那处）：Windows 官方桌面版没有 CLI，探测口径要跟着切，
-    // 否则回显会一直显示「未安装」，即便桌面版明明已经装好。
-    st.dsh_installed = if cfg!(windows) {
-        crate::dshdesk::installed()
-    } else {
-        crate::installer::tool_installed("dsh")
-    };
+    st.dsh_installed = crate::dshdesk::selected_installed();
 
     // 当前生效记录（对齐 cc-switch is_current）：
     // - **claude / codex：以活配置为准**（读 ~/.claude/settings.json 的 base_url、~/.codex 的
@@ -8186,10 +8172,6 @@ pub fn test_provider(
 /// 试连是 `test_provider`，它要 `preset(provider_id)` —— 也就是**先保存才能测**。
 /// 于是填错的人只能盲存，然后在列表深处、甚至切换驱动失败时才见到第一条报错，
 /// 到那会儿报错已经离「你填错的那一格」隔了三层。存前能测，错误就死在弹窗里。
-pub fn probe_openai_endpoint(base: &str, api_key: &str, model: &str) -> TestResult {
-    probe_provider_endpoint(base, api_key, model, "openai-chat")
-}
-
 pub fn probe_provider_endpoint(base: &str, api_key: &str, model: &str, api: &str) -> TestResult {
     let base = base.trim().trim_end_matches('/');
     if base.is_empty() {
@@ -9112,7 +9094,7 @@ mod provider_connection_regression_tests {
     #[ignore = "requires an explicitly authorized live MiMo credential"]
     fn live_mimo_probe_uses_the_same_core_as_the_settings_form() {
         let key = std::env::var("UKING_TEST_MIMO_KEY").expect("missing test credential");
-        let result = probe_openai_endpoint("https://token-plan-cn.xiaomimimo.com/v1", &key, "mimo-v2.6-flash");
+        let result = probe_provider_endpoint("https://token-plan-cn.xiaomimimo.com/v1", &key, "mimo-v2.6-flash", "openai-chat");
         assert!(result.ok, "{:?}", result.error);
         assert!(result.reply.as_deref().is_some_and(|reply| !reply.trim().is_empty()));
     }
@@ -9126,7 +9108,7 @@ mod provider_connection_regression_tests {
         for p in read_custom_providers().into_iter().rev() {
             if p.api_key.is_empty() || p.openai_base.is_empty()
                 || !seen.insert((p.openai_base.clone(), p.api_key.clone())) { continue; }
-            let result = probe_openai_endpoint(&p.openai_base, &p.api_key, &p.model);
+            let result = probe_provider_endpoint(&p.openai_base, &p.api_key, &p.model, "openai-chat");
             let row = json!({"id":p.id, "name":p.name, "base":p.openai_base, "model":p.model,
                 "ok":result.ok, "latency_ms":result.latency_ms, "error":result.error});
             println!("{}", row);

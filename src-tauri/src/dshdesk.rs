@@ -1,18 +1,5 @@
-//! DeepSeek Harness —— Windows 官方桌面版：装、检测、启动、写底层模型配置。
-//!
-//! **为什么从「npm 装 `@deepseek-ai/dsh` + `dsh web` iframe」改走官方桌面版（Windows only，
-//! 2026-09-25）**：npm 那条路要装 Node 环境、跑 `dsh web` 起本地 server、再用 iframe 嵌一个网页
-//! 工作台——环节多、任何一环（Node 版本、端口占用、iframe 兼容）都能让「装了却打不开」发生。
-//! DeepSeek 官方已经发了 Windows 桌面版（Electron，NSIS 打包），装完是一个独立窗口程序，
-//! 不需要我们管 Node/端口/iframe。**Mac/Linux 保持现状不动**（仍走清单里的 npm 路线）——
-//! 官方桌面版目前只发了 Windows 包。
-//!
-//! **可插拔模块**（遵本项目「模块独立」铁律，参照 `uuswitch.rs` 的写法）：只暴露纯函数，
-//! `#[tauri::command]` 一律写在 `lib.rs` 转调；进度用 `|msg|` 回调传出，`lib.rs` 再 `emit`。
-//! 删掉本模块要动：`lib.rs`（去 `mod dshdesk` + 1 个 command + generate_handler 1 行）、
-//! `installer.rs`（去 `install_tool` 开头那段 dsh 特判）、`tools.rs`（TOOL_SPECS/list_tools/
-//! launch_app_inner 里 dsh 的 Windows 分支改回 npm 语义）、`providers.rs`（`dsh_installed()`
-//! 判据改回单纯 CLI 探测——这几处不是本模块自己的代码，是别处对本模块的引用点）。
+//! DeepSeek Harness 桌面版。Windows 走官方安装程序，支持的 Mac 走签名应用包。
+//! 平台选择、安装状态和启动共用同一判据。兼容模式仍由原有 CLI 清单负责。
 //!
 //! ## 实测事实（本机 2026-09-25，Windows，直连国内网络）
 //! - 官方更新源（腾讯 COS，国内直连可达）：
@@ -50,7 +37,38 @@ use serde::Deserialize;
 #[allow(unused_imports)]
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{display_version, install, launch};
+
+/// 唯一平台选择入口。不能用 PATH 上的 dsh 代替桌面版。
+pub fn desktop_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    { macos::supported() }
+    #[cfg(not(target_os = "macos"))]
+    { cfg!(windows) }
+}
+
+pub fn compatibility_reason() -> String {
+    #[cfg(target_os = "macos")]
+    { macos::compatibility_reason() }
+    #[cfg(not(target_os = "macos"))]
+    { "当前系统使用本地网页工作台和终端。".into() }
+}
+
+pub fn selected_installed() -> bool {
+    if desktop_supported() { installed() } else { crate::installer::tool_installed("dsh") }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn display_version() -> Option<String> { None }
+
+#[cfg(target_os = "macos")]
+const FEED_URL: &str = "https://download.deepseek.com/dsh-desk/feeds/mac-arm64/nightly-mac.yml";
+
 /// 官方 Windows 更新源（nightly channel；DeepSeek 目前只发这一条 win-x64 feed）。
+#[cfg(windows)]
 const FEED_URL: &str = "https://download.deepseek.com/dsh-desk/feeds/win-x64/nightly.yml";
 
 /// 下载地址必须落在这个前缀下，否则拒绝——防 feed 被中间人/DNS 劫持后指向别处的可执行文件。
@@ -97,8 +115,8 @@ fn parse_feed(text: &str) -> Result<Release, String> {
     let feed: Feed = serde_yaml::from_str(text)
         .map_err(|e| format!("DeepSeek Harness 版本清单不是合法 YAML: {e}"))?;
     let version = feed.version.unwrap_or_default().trim().to_string();
-    if version.is_empty() {
-        return Err("DeepSeek Harness 版本清单缺少 version 字段".into());
+    if version.is_empty() || version.len() > 96 || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)) || !version.starts_with(|c: char| c.is_ascii_digit()) {
+        return Err("DeepSeek Harness 版本清单缺少有效的 version 字段".into());
     }
     let first = feed.files.as_ref().and_then(|f| f.first());
     let url = first
@@ -125,11 +143,11 @@ fn parse_feed(text: &str) -> Result<Release, String> {
     Ok(Release { version, url, sha512_b64, size })
 }
 
-/// 拉取并解析当前最新发行信息。跨平台可编译（`installer::curl` 本身跨平台），
-/// 但目前只有 Windows 的 [`install`] 会调用它。
+/// 拉取本平台对应的官方更新清单。
+#[cfg(any(windows, target_os = "macos"))]
 pub fn latest() -> Result<Release, String> {
     let text = crate::installer::curl(&[
-        "-fsSL",
+        "-q", "-fsS", "--max-filesize", "262144",
         "-m",
         "20",
         "-A",
@@ -168,16 +186,16 @@ pub fn display_version() -> Option<String> {
     crate::installer::reg_query(UNINSTALL_KEY, "DisplayVersion")
 }
 
-/// DeepSeek Harness 桌面版是否已装。非 Windows 恒 `false`（官方目前只发 Windows 包）。
+/// 只探测桌面应用，兼容版 CLI 另查。
 pub fn installed() -> bool {
     #[cfg(windows)]
     {
         find_exe().is_some()
     }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    #[cfg(target_os = "macos")]
+    { macos::find_app().is_some() }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    { false }
 }
 
 /// 极小标准 base64 编码（带 padding）。纯 std，不跨模块复用别处的实现——「叶子工具不跨模块
@@ -200,9 +218,7 @@ fn b64_encode(data: &[u8]) -> String {
 
 /// 流式算文件的 SHA-512，编成 base64（跟官方 feed 的 `sha512` 字段同一编码，可直接比较）。
 /// 流式读（64KB 缓冲）不是一次性 `fs::read`——安装包接近 300MB，别整个吞进内存。
-/// 只有 Windows 的 [`install`] 会调用它——`#[cfg(windows)]`，否则非 Windows 编译会报
-/// dead_code（那边没有安装流程会去下载文件校验）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn sha512_base64(path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha512};
     use std::io::Read;
@@ -380,9 +396,9 @@ pub fn install(on_progress: &(dyn Fn(&str) + Send + Sync)) -> Result<String, Str
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn install(_on_progress: &(dyn Fn(&str) + Send + Sync)) -> Result<String, String> {
-    Err("DeepSeek Harness 桌面版目前只提供 Windows 安装包，请使用命令行版".into())
+    Err("DeepSeek Harness 桌面版暂不支持当前系统，请使用命令行版".into())
 }
 
 /// 启动已装的桌面版（GUI 应用，找安装位置直接拉起，不进终端）。
@@ -398,7 +414,7 @@ pub fn launch() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn launch() -> Result<(), String> {
     Err("当前平台不支持 DeepSeek Harness 桌面版，请使用命令行版".into())
 }

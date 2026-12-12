@@ -265,10 +265,9 @@ fn journal_set_enabled(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// 下载 + 静默安装 DeepSeek Harness 桌面版（Windows，NSIS `/S /currentuser`，约 280MB）。
+/// 安装 DeepSeek Harness 官方桌面版（Windows 和受支持的 Mac）。
 /// 进度走事件 `uking:dshdesk_progress`。装完不改任何模型配置——虾盘云接入仍由用户主动触发
 /// （`apply_provider` targets:["dsh"]），装/配两件事分开，跟本仓其余工具的哲学一致。
-/// 非 Windows 直接返回 `Err`（官方目前只发 Windows 包），前端据此回退官方渠道提示。
 #[tauri::command]
 async fn install_dsh_desktop(app: AppHandle) -> Result<String, String> {
     let app2 = app.clone();
@@ -5129,7 +5128,7 @@ async fn list_models_at_endpoint(base_url: String, api_key: String) -> Result<Ve
         .map_err(|e| format!("拉取模型清单异常: {e}"))?
 }
 
-/// 「添加供应商」弹窗的**存前**试连（理由见 `providers::probe_openai_endpoint` 的注释：
+/// 「添加供应商」弹窗的**存前**试连（理由见 `providers::probe_provider_endpoint` 的注释：
 /// 原来只能盲存，报错在三层之外才冒出来）。
 #[tauri::command]
 async fn probe_endpoint(base_url: String, api_key: String, model: String, api: Option<String>) -> providers::TestResult {
@@ -5851,6 +5850,7 @@ fn collect_ai_checkup_items() -> Vec<AiCheckupItem> {
     tools::TOOL_SPECS
         .iter()
         .filter_map(|s| {
+            let s = s.for_host();
             let label = s.in_checkup?;
             let target = s.config_target?;
             Some((target, label, s.cmd))

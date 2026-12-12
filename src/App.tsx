@@ -167,6 +167,8 @@ export function App() {
   const launchFolderPending = useRef<((path: string | null) => void) | null>(null);
   const launchingTools = useRef(new Set<string>());
   // ClawX 下载/安装进度（约 390MB 大包，常驻进度条让小白安心，不以为卡死）。
+  const [dshProgress, setDshProgress] = useState("");
+  const [dshError, setDshError] = useState("");
   const [clawxProgress, setClawxProgress] = useState<string | null>(null);
   // 「ClawX 装了但打不开」——只有**启动真的失败过**才露出「重装 / 修复」。
   // 常驻一条修复条，对所有 ClawX 正常工作的客户就是噪音（本仓做减法）；按需出现才对得上场景：
@@ -642,6 +644,48 @@ export function App() {
       });
   };
 
+  // 工具中心和工作台共用这条路径。安装完成后重新检查桌面程序，再配置和启动。
+  const dshTool = tools.find((tool) => tool.id === "dsh");
+  const openDshDesktop = async (): Promise<boolean> => {
+    if (dshTool?.launch_app !== "dsh-desktop" || launchingTools.current.has("dsh")) return false;
+    launchingTools.current.add("dsh");
+    setDshError("");
+    try {
+      if (!dshTool.installed) {
+        setDshProgress(tr("开始安装 DeepSeek Harness 桌面版（首次安装文件较多，请耐心等待）…"));
+        const unlisten = await listen<string>("uking:dshdesk_progress", (e) => setDshProgress(e.payload));
+        let message: string;
+        try {
+          message = await invoke<string>("install_dsh_desktop");
+        } finally {
+          unlisten();
+        }
+        const fresh = (await refresh()).find((tool) => tool.id === "dsh");
+        if (!fresh?.installed || fresh.launch_app !== "dsh-desktop") {
+          // Windows 可能只打开了可视安装器，不能当成成功，更不能自动切到网页。
+          throw new Error(message || tr("还未检测到 DSH 桌面版，请完成安装后重试。"));
+        }
+      }
+      setDshProgress(tr("正在打开 DeepSeek Harness 桌面版…"));
+      await ensureDefaultDriver({ toolId: "dsh", name: dshTool.name, configTargets: toolTargets(dshTool),
+        deviceKey, onRefreshDriver: () => void refresh(), onToast: flash, tr });
+      const result = await callAction(ACTION.RUNTIME_TOOL_LAUNCH, { tool_id: "dsh" }, { confirmed: true });
+      if (!result.ok) throw new Error(result.error.message);
+      const launch = result.result as unknown as ToolLaunchResult;
+      if (launch.next !== "done") {
+        void refresh();
+        throw new Error(launch.message || tr("还未检测到 DSH 桌面版，请完成安装后重试。"));
+      }
+      return true;
+    } catch (e) {
+      setDshError(e instanceof Error ? e.message : String(e));
+      return false;
+    } finally {
+      setDshProgress("");
+      launchingTools.current.delete("dsh");
+    }
+  };
+
   const openTool = async (t: ToolInfo, force = false) => {
     if (t.id === "clawx") {
       if (clawxProgress) return;
@@ -690,50 +734,8 @@ export function App() {
       }
       return;
     }
-    if (t.id === "dsh" && env?.platform === "windows") {
-      // DeepSeek Harness 官方桌面版（Windows）：GUI 应用，走后端下载 + 静默安装（不进向导），
-      // 「已装直开、没装先装」的模式。装完/已装还按需（未配过才配，已手动切过
-      // 的一律不碰）把虾盘云写进它的底层配置——同 ToolAppView::ensureWebToolConfigured 的口径，
-      // 这样即便用户全程只在工具卡片这里点、从没进过「DeepSeek Harness」专属页，模型也是配好的。
-      const applyXiapanIfUnconfigured = async () => {
-        try {
-          const d = await invoke<DriverStatus>("get_driver_status").catch(() => null);
-          const configured = !!d?.active?.dsh || !!d?.dsh_model;
-          if (!configured && deviceKey?.key) {
-            await invoke("apply_provider", {
-              providerId: "xiapan",
-              apiKey: deviceKey.key,
-              model: null,
-              targets: ["dsh"],
-            }).catch(() => {});
-          }
-        } catch {
-          /* 配置失败不影响启动，进「DeepSeek Harness」页右侧仍可手动配 */
-        }
-      };
-      const fresh = await refresh().catch(() => null);
-      const cur = fresh?.find((x) => x.id === "dsh");
-      if (cur?.installed) {
-        flash(tr("已检测到 DeepSeek Harness，正在打开…"));
-        await applyXiapanIfUnconfigured();
-        doLaunchApp(t);
-        return;
-      }
-      flash(tr("开始安装 DeepSeek Harness 桌面版（首次安装文件较多，请耐心等待）…"));
-      const un = await listen<string>("uking:dshdesk_progress", (e) => flash(e.payload));
-      try {
-        const msg = await invoke<string>("install_dsh_desktop");
-        un();
-        flash(msg);
-        const after = await refresh().catch(() => null);
-        if (after?.find((x) => x.id === "dsh")?.installed) {
-          await applyXiapanIfUnconfigured();
-          doLaunchApp(t);
-        }
-      } catch (e) {
-        un();
-        flash(tr("自动安装未成：") + String(e));
-      }
+    if (t.launch_app === "dsh-desktop") {
+      await openDshDesktop();
       return;
     }
     if (t.action === "url") {
@@ -744,21 +746,6 @@ export function App() {
       setTab("setup");
       setWizard((w) => ({ runId: (w?.runId ?? 0) + 1, preselect: t.id }));
     }
-  };
-
-  // 真正拉起 GUI 应用。启动失败（多半是「还没装 / 没装好」）→ 不留死胡同，引导去安装。
-  const doLaunchApp = (t: ToolInfo) => {
-    invoke("launch_app", { app: t.launch_app })
-      .then(() => flash(tr("正在打开 {name}…", { name: t.name })))
-      .catch(() => {
-        // ClawX：找不到 exe 八成是没装/没装全 → 直接转安装流，而不是甩个报错给小白。
-        if (t.id === "clawx") {
-          flash(tr("没找到 ClawX，先帮你安装…"));
-          openTool(t);
-        } else {
-          flash(tr("{name} 还没装好，请先在工具中心安装", { name: t.name }));
-        }
-      });
   };
 
   // 「能不能启动、该怎么启动」只在 `runtime.tool.launch` 判一次；这里只负责按它的回答分派：
@@ -844,6 +831,7 @@ export function App() {
 
   // 启动工具：GUI 应用直接打开程序，CLI 工具进应用内终端自动运行
   const launchTool = (t: ToolInfo) => {
+    if (t.launch_app === "dsh-desktop") return openDshDesktop().then(() => {});
     // ClawX 首次启动：先弹「允许访问网络」引导（只弹一次，记 localStorage）。这是纯 UI 提示，
     // 不是「能不能启动」的判断——判断已经交给 runtime.tool.launch，这里只决定要不要先弹个框。
     const firstClawx = t.launch_app === "clawx" && localStorage.getItem("uking.clawxNetHintShown") !== "1";
@@ -1141,7 +1129,8 @@ export function App() {
                   app={a}
                   active={tab === a.id}
                   deviceKey={deviceKey}
-                  platform={env?.platform}
+                  dshTool={dshTool}
+                  onOpenDshDesktop={openDshDesktop}
                   onToast={flash}
                   onGoManage={() => setTab("manage")}
                   onManageProviders={(editId, tool) => setProviderMgr({ editId, tool })}
@@ -1368,6 +1357,7 @@ export function App() {
                   </section>
                 )}
                 <ToolHub
+                  dshBusy={!!dshProgress}
                   detecting={detectingTools}
                   historyButton={<SessionJump onEnter={() => setTab("workbench")} />}
                   renderResume={(showStart) => <ResumeSession showStart={showStart} onEnter={() => setTab("workbench")} />}
@@ -1445,6 +1435,7 @@ export function App() {
                   <Wizard
                     key={wizard.runId}
                     preselect={wizard.preselect}
+                    targetsForTool={(id) => toolTargets(tools.find((tool) => tool.id === id) ?? { id })}
                     onFinished={refresh}
                     onHandoffToAssistant={(prompt) => {
                       setPendingChatPrompt({ prompt, engine: "uking", passportId: "wizard-handoff" });
@@ -1529,6 +1520,24 @@ export function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {(dshProgress || dshError) && (
+        <div role={dshError ? "alert" : "status"} data-testid="dsh-desktop-status"
+          className="fixed bottom-5 right-5 z-[56] w-[390px] max-w-[92vw] rounded-xl border border-white/[0.12] bg-bg-3 px-4 py-3 shadow-card">
+          <div className="flex items-center gap-2 text-[13px] font-medium text-ink-1">
+            <Download size={15} className={dshError ? "text-warn-400" : "text-accent animate-pulse"} />
+            {tr("DSH 官方桌面版")}
+          </div>
+          <div className="mt-1.5 text-[12px] break-words text-ink-2">{dshProgress || dshError}</div>
+          {dshError && (
+            <div className="mt-3 flex gap-4 text-[12px]">
+              {dshTool?.launch_app === "dsh-desktop" && <button className="text-accent-400" onClick={openDshDesktop}>{tr("重试")}</button>}
+              <button onClick={() => openUrl("https://www.deepseek.com/zh/download/").catch(() => setDshError(tr("打开链接失败")))}>{tr("去 DeepSeek 官网下载")}</button>
+              <button className="ml-auto text-ink-3" onClick={() => setDshError("")}>{tr("关闭")}</button>
+            </div>
+          )}
         </div>
       )}
 
@@ -2002,7 +2011,9 @@ export function toolTargets(t: Pick<ToolInfo, "id" | "config_target">): string[]
     case "clawx": // OpenClaw 的 target 字符串是 "clawx"
       return ["clawx"];
     case "hermes":
-      return ["hermes"];
+    case "pi":
+    case "dsh":
+      return [t.id];
     default:
       return [];
   }
@@ -2171,8 +2182,9 @@ const UNINSTALLABLE = new Set([
  *  调用方（`toolhub/ToolHub.tsx` 详情条的卸载按钮）只需要问「这个工具能卸载吗」，
  *  不用知道判断细节；名单只在这一处维护，不在第二个文件里复制一份会漂的名单
  *  （宪法第 8 条）。 */
-export function canUninstallTool(id: string): boolean {
-  return UNINSTALLABLE.has(id);
+export function canUninstallTool(tool: Pick<ToolInfo, "id" | "launch_app">): boolean {
+  // DSH 卸载动作只会清理 npm 版，不能拿它卸载桌面程序。
+  return tool.launch_app !== "dsh-desktop" && UNINSTALLABLE.has(tool.id);
 }
 
 /**
@@ -2534,7 +2546,7 @@ function MyAI({
                           「更多」菜单，卡片只留「打开」一个主动作。卸载的二次确认流程和
                           red-on-hover 破坏性视觉、卸载动作绑定（下方按钮上的 data-action-id）
                           原样保留，只是换了触发位置。 */}
-                      {(targets.length > 0 || UNINSTALLABLE.has(t.id)) ? (
+                      {(targets.length > 0 || canUninstallTool(t)) ? (
                       <ToolMoreMenu>
                         {(close) => (
                           <>
@@ -2551,7 +2563,7 @@ function MyAI({
                               </button>
                             )}
                             {/* 卸载：彻底删本体 + 残留清理（修「删了还检测到、重装又冒出来」）。二次确认在 onUninstall。 */}
-                            {UNINSTALLABLE.has(t.id) && (
+                            {canUninstallTool(t) && (
                               <button
                                 data-action-id="runtime.aitool.uninstall"
                                 onClick={() => {
@@ -2587,7 +2599,7 @@ function MyAI({
                           <RefreshCw size={12} /> {tr("重装 / 修复")}
                         </button>
                       )}
-                      {t.action === "install" && (
+                      {t.action === "install" && t.launch_app !== "dsh-desktop" && (
                         <button
                           onClick={() => onOpen(t)}
                           className="col-start-1 row-start-2 w-full inline-flex items-center justify-center gap-1 px-2.5 h-8 rounded-lg border border-white/[0.10] text-[12px] text-ink-2 hover:text-accent hover:bg-bg-2 transition-colors"

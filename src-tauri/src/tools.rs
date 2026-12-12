@@ -64,6 +64,7 @@ pub struct ToolInfo {
 ///
 /// `id` 必须与 [`list_tools()`] 构造出的每个 `ToolInfo.id` 一一对应（`tool_specs_tests`
 /// 单测锁住这条，任何一边加/删工具忘了同步另一边，`cargo test` 就会红）。
+#[derive(Clone, Copy)]
 pub struct ToolSpec {
     /// 稳定 id，等于 `list_tools()` 里同一工具的 `ToolInfo.id`（如 `"claude-code"`）。
     pub id: &'static str,
@@ -94,6 +95,18 @@ pub struct ToolSpec {
     /// `launch_mode == RouteTab` 时，前端要切去哪个 tab（对应 `App.tsx::setTab` 的参数）。
     /// 其余模式下为 `None`。
     pub route_tab: Option<&'static str>,
+}
+
+impl ToolSpec {
+    /// 注册表描述基础入口。桌面版 DSH 不依赖 Node、PATH 或终端体检。
+    pub fn for_host(mut self) -> Self {
+        if self.id == "dsh" && crate::dshdesk::desktop_supported() {
+            self.launch_mode = LaunchMode::GuiApp;
+            self.route_tab = None;
+            self.in_checkup = None;
+        }
+        self
+    }
 }
 
 /// 一个工具「该怎么起」——`runtime.tool.inspect`/`runtime.tool.launch` 判定核心的分派方式。
@@ -241,6 +254,7 @@ pub fn plan_for(tool_id: &str) -> Result<LaunchPlan, String> {
 
 fn plan_with_info(tool_id: &str, info: Option<&ToolInfo>, terminal_path: &str) -> Result<LaunchPlan, String> {
     let spec = TOOL_SPECS.iter().find(|s| s.id == tool_id).map(|s| {
+        let s = s.for_host();
         let (launch_cmd, cmd_installed) = match &info {
             Some(t) => (t.launch_cmd.clone(), t.installed),
             None => (String::new(), false),
@@ -464,23 +478,15 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         route_tab: None,
     },
     ToolSpec {
-        // Windows（2026-09-25 起）：官方桌面版，普通 GUI 应用，Rust 直接 `launch_app` 拉起
-        // （同 ClawX），不再走 RouteTab 专属页时序。`cmd`/`config_target`/
-        // `in_list_tools` 保持不动——`settings.yaml`/`.credentials.yaml` 读写口径没变，
-        // 体检/驱动切换/`tool_specs_ids_match_list_tools_ids` 这条顺序用例都还认这个 id。
-        // Mac/Linux：未改，仍是 npm 装的 CLI，RouteTab 到 ToolAppView 专属页
-        // （launchDshWebUI/launchDshTerminal 的等待就绪时序）。
+        // 兼容入口。桌面版由 for_host 按本机系统和芯片选择。
         id: "dsh",
         cmd: "dsh",
         config_target: Some("dsh"),
         in_list_tools: true,
-        // Windows 桌面版没有 CLI，`dsh --version` 探不到，走通用 `ai_checkup_item(cmd)` 会
-        // 把「已装」误报成「未装」——体检卡片在 Windows 上先关掉，别的三种 Harness 体检不受影响。
-        in_checkup: if cfg!(windows) { None } else { Some("DeepSeek Harness") },
-        // dsh 从来没进过 `PROBES`（人类主入口是 Web 工作台/桌面窗口，不是一次性无头推理）。
+        in_checkup: Some("DeepSeek Harness"),
         probe_args: None,
-        launch_mode: if cfg!(windows) { LaunchMode::GuiApp } else { LaunchMode::RouteTab },
-        route_tab: if cfg!(windows) { None } else { Some("dsh") },
+        launch_mode: LaunchMode::RouteTab,
+        route_tab: Some("dsh"),
     },
     // 🔴 下面 pi 在 `TOOL_SPECS` 里的相对顺序不是随意的：
     // `providers::list_tools_targets()` 按本表原有顺序过滤派生 `LIST_TOOLS`，而
@@ -1519,7 +1525,13 @@ pub fn list_tools() -> Vec<ToolInfo> {
 
 // Build catalog metadata before probing: a launch must never inspect unrelated apps.
 fn list_tools_matching(only: Option<&str>) -> Vec<ToolInfo> {
-    catalog_with_probes(only, tool_is_installed, crate::installer::managed_desktop_version)
+    catalog_with_probes(only, tool_is_installed, |id| {
+        if id == "dsh" && crate::dshdesk::desktop_supported() {
+            crate::dshdesk::display_version()
+        } else {
+            crate::installer::managed_desktop_version(id)
+        }
+    })
 }
 
 fn catalog_with_probes(
@@ -1527,6 +1539,7 @@ fn catalog_with_probes(
     installed: impl Fn(&str) -> bool,
     version: impl Fn(&str) -> Option<String>,
 ) -> Vec<ToolInfo> {
+    let dsh_desktop = only.is_none_or(|id| id == "dsh") && crate::dshdesk::desktop_supported();
     let mut v = vec![
         ToolInfo {
             id: "claude-code".into(),
@@ -1643,28 +1656,21 @@ fn catalog_with_probes(
             config_target: None, version: None, launch_mode: LaunchMode::None,
         },
         ToolInfo {
-            // Windows（2026-09-25 起）：DeepSeek 官方桌面版，U-King 只管装/检测/启动/写模型
-            // 配置，其余交给官方——不再是「npm 装 CLI + iframe 嵌网页工作台」那条多环节的路。
-            // Mac/Linux：未改，仍是 npm 装的 CLI + Web 工作台（清单锁定已验证的 0.1.7-rc.2）。
             id: "dsh".into(),
-            name: if cfg!(windows) {
-                "DeepSeek Harness（官方桌面版）"
+            name: if dsh_desktop { "DeepSeek Harness（官方桌面版）" } else { "DeepSeek Harness（网页兼容版）" }.into(),
+            summary: if dsh_desktop {
+                "使用 DeepSeek 官方桌面应用，独立窗口，无需安装 Node.js。".into()
+            } else if only.is_none_or(|id| id == "dsh") {
+                crate::dshdesk::compatibility_reason()
             } else {
-                "DeepSeek Harness（官方预览版）"
-            }
-            .into(),
-            summary: if cfg!(windows) {
-                "DeepSeek 官方桌面版智能体框架。U-King 一键安装并帮你配好模型（用本机虾盘云 Key，无需申请 DeepSeek API Key），版本随官方自动更新。"
-            } else {
-                "DeepSeek 官方智能体框架。U-King 一键安装并打开本地 Web 工作台；也支持 headless 一次性任务，当前锁定已验证的 0.1.7-rc.2。"
-            }
-            .into(),
+                String::new()
+            },
             kind: "deep".into(),
             installed: false,
             action: "install".into(),
             target: "".into(),
-            launch_cmd: if cfg!(windows) { "" } else { "dsh web" }.into(),
-            launch_app: if cfg!(windows) { "dsh-desktop" } else { "" }.into(),
+            launch_cmd: if dsh_desktop { "" } else { "dsh web" }.into(),
+            launch_app: if dsh_desktop { "dsh-desktop" } else { "" }.into(),
             hidden: false,
             config_target: None, version: None, launch_mode: LaunchMode::None,
         },
@@ -1742,7 +1748,7 @@ fn catalog_with_probes(
     // 也就是「不接驱动切换」，宁可少露一个换模型入口，也不编一个 target。
     v.retain(|t| only.map_or(true, |id| t.id == id));
     for t in v.iter_mut() {
-        t.launch_mode = TOOL_SPECS.iter().find(|s| s.id == t.id).map_or(LaunchMode::None, |s| s.launch_mode);
+        t.launch_mode = TOOL_SPECS.iter().find(|s| s.id == t.id).map_or(LaunchMode::None, |s| s.for_host().launch_mode);
         t.installed = installed(&t.id);
         t.version = version(&t.id);
         t.config_target = TOOL_SPECS
@@ -1769,11 +1775,7 @@ fn probe_tool(id: &str) -> Option<bool> {
         "antigravity-cli" => crate::installer::tool_installed("agy"),
         "clawx" => crate::providers::clawx_app_installed(),
         "hermes" => crate::installer::tool_installed("hermes") || tool_dir_installed("hermes"),
-        "dsh" => if cfg!(windows) {
-                crate::dshdesk::installed()
-            } else {
-                crate::installer::tool_installed("dsh")
-            },
+        "dsh" => crate::dshdesk::selected_installed(),
         "uu-remote" => crate::installer::managed_desktop_installed("uu-remote"),
         "codex-app" => crate::installer::codex_app_installed(),
         "workbuddy" => crate::installer::managed_desktop_installed("workbuddy"),
@@ -1792,6 +1794,27 @@ fn tool_is_installed(id: &str) -> bool {
 mod catalog_probe_tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn dsh_catalog_and_launch_plan_agree_without_a_cli_on_path() {
+        let tools = catalog_with_probes(Some("dsh"), |_| true, |_| None);
+        let dsh = &tools[0];
+        let plan = plan_with_info("dsh", Some(dsh), "").unwrap();
+        assert_eq!(dsh.launch_mode, plan.mode);
+        if crate::dshdesk::desktop_supported() {
+            assert_eq!(dsh.launch_app, "dsh-desktop");
+            assert_eq!(plan.mode, LaunchMode::GuiApp);
+            assert_eq!(plan.status, LaunchStatus::Ready);
+            assert!(plan.route.is_none());
+            assert!(plan.launch_cmd.is_empty());
+        } else {
+            assert!(dsh.launch_app.is_empty());
+            assert_eq!(plan.mode, LaunchMode::RouteTab);
+            assert_eq!(plan.route.as_deref(), Some("dsh"));
+            assert_eq!(plan.launch_cmd, "dsh web");
+            assert_eq!(plan.status, LaunchStatus::NotFoundInPath);
+        }
+    }
 
     #[test]
     fn single_tool_does_not_probe_unrelated_apps() {
@@ -1822,7 +1845,7 @@ mod catalog_probe_tests {
         assert_eq!(count, tools.len());
         for tool in &tools {
             let spec = TOOL_SPECS.iter().find(|s| s.id == tool.id).unwrap();
-            assert_eq!(tool.launch_mode, spec.launch_mode);
+            assert_eq!(tool.launch_mode, spec.for_host().launch_mode);
         }
         assert_eq!(tools.iter().filter(|t| t.installed).map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["pi"]);
     }
@@ -2308,11 +2331,7 @@ fn launch_app_inner(app: &str) -> Result<(), String> {
     match app {
         "codex-app" => launch_codex_app(),
         "clawx" => launch_clawx_app(),
-        // DeepSeek Harness 官方桌面版（Windows）。两个键都指向同一实现，两条调用路径都要接上：
-        // "dsh-desktop" 是 `ToolInfo.launch_app`（前端 `doLaunchApp` 直接传这个字符串）；
-        // "dsh" 是 `TOOL_SPECS` 里的工具 id（`runtime.tool.launch` 的 GuiApp 分支传的是
-        // `plan.tool_id`，不是 `launch_app` 字段）——`config_target`/`in_list_tools`/表内
-        // 顺序有测试锁住不能改 id，只能这里两个键都接，别漏掉任何一条调用路径。
+        // 兼容旧版 launch_app 的应用名和 runtime.tool.launch 使用的工具 ID。
         "dsh-desktop" | "dsh" => crate::dshdesk::launch(),
         // openclaw 网页版不在这里启动（要 AppHandle 开内嵌网页窗）；前端按 id 拦截切到 openclaw 页。
         // 万一漏拦走到这里，给条清楚指引而不是「未知应用」。
@@ -2726,11 +2745,6 @@ pub fn add_clawx_firewall_rule() -> bool {
         }
     }
     ok
-}
-
-#[cfg(not(windows))]
-pub fn add_clawx_firewall_rule() -> bool {
-    false
 }
 
 /// 启动 ClawX 桌面版（Electron .exe，找安装位置直接拉起）。
