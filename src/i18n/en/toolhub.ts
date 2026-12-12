@@ -117,6 +117,7 @@ export const toolhub: Record<string, string> = {
   "当前使用自有账号 / API Key": "Using your own account / API key",
   "内置余额：{bal}": "Balance: {bal}",
   "已开通内置额度": "Built-in credit active",
+  "正在检测已安装的工具…": "Checking installed tools…",
   "一键开始对话": "Start chatting",
   "一键充值": "Top up now",
   "三步快速上手 AI": "Start using AI in 3 easy steps",

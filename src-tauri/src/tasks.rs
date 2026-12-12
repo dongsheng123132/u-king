@@ -11,8 +11,11 @@
 //!
 //! 纯 std + serde_json，照抄 device.rs 的 `~/.uking/` 落盘范式，零新依赖。
 
+use crate::fs::confined::Directory;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
@@ -94,14 +97,26 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn read_file() -> TasksFile {
-    std::fs::read_to_string(tasks_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<TasksFile>(&s).ok())
-        .unwrap_or(TasksFile {
+fn read_file() -> Result<TasksFile, String> {
+    match std::fs::read(tasks_path()) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("解析会话列表失败: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TasksFile {
             version: 1,
             tasks: Vec::new(),
-        })
+        }),
+        Err(e) => Err(format!("读取会话列表失败: {e}")),
+    }
+}
+
+// 打开会话的后台写入和改名、归档等操作共用同一把锁。读取失败时禁止用空列表覆盖原文件。
+static TASK_WRITER: Mutex<()> = Mutex::new(());
+
+fn update_file<T>(change: impl FnOnce(&mut TasksFile) -> Result<T, String>) -> Result<T, String> {
+    let _guard = TASK_WRITER.lock().map_err(|_| "会话列表暂不可写")?;
+    let mut file = read_file()?;
+    let result = change(&mut file)?;
+    write_file(&file)?;
+    Ok(result)
 }
 
 /// 只读模式开关。**默认关**（写照旧），由组合根 `lib.rs` 在本进程是「并行调试实例」时打开。
@@ -128,34 +143,44 @@ fn write_file(f: &TasksFile) -> Result<(), String> {
     if READONLY.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(());
     }
-    let _ = std::fs::create_dir_all(uking_home());
-    let s = serde_json::to_string_pretty(f).map_err(|e| format!("序列化任务失败: {e}"))?;
-    std::fs::write(tasks_path(), s).map_err(|e| format!("写入 tasks.json 失败: {e}"))
+    let data = serde_json::to_vec_pretty(f).map_err(|e| format!("序列化任务失败: {e}"))?;
+    let home = uking_home();
+    std::fs::create_dir_all(&home)
+        .and_then(|_| Directory::root(&home))
+        .and_then(|dir| dir.write_file(OsStr::new("tasks.json"), &data, false, || Ok(())))
+        .map_err(|e| format!("写入 tasks.json 失败: {e}"))
 }
 
 /// 列出全部任务。手动排序优先：`order > 0` 按升序（用户拖出来的顺序）；
 /// `order == 0`（未排 / 新建）视为置顶，组内再按最近打开倒序——保持「新会话冒顶」的老手感。
 #[tauri::command]
-pub fn list_tasks() -> Vec<Task> {
-    let mut f = read_file();
+pub async fn list_tasks() -> Result<Vec<Task>, String> {
+    tauri::async_runtime::spawn_blocking(load_tasks)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn load_tasks() -> Result<Vec<Task>, String> {
+    let mut f = read_file()?;
     f.tasks.sort_by(|a, b| {
         let ka = if a.order == 0 { i64::MIN } else { a.order };
         let kb = if b.order == 0 { i64::MIN } else { b.order };
         ka.cmp(&kb).then(b.last_opened_at.cmp(&a.last_opened_at))
     });
-    f.tasks
+    Ok(f.tasks)
 }
 
 /// 重排任务顺序。传入「全部条目 id 的目标顺序」，按位置给持久化任务赋 `order`（1-based）。
 #[tauri::command]
 pub fn reorder_tasks(ids: Vec<String>) -> Result<(), String> {
-    let mut f = read_file();
-    for (i, id) in ids.iter().enumerate() {
-        if let Some(t) = f.tasks.iter_mut().find(|t| &t.id == id) {
-            t.order = (i as i64) + 1;
+    update_file(|f| {
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(t) = f.tasks.iter_mut().find(|t| &t.id == id) {
+                t.order = (i as i64) + 1;
+            }
         }
-    }
-    write_file(&f)
+        Ok(())
+    })
 }
 
 /// 新增 / 更新一个任务（按 id 去重）。每次 upsert 都刷新 last_opened_at（置顶）。
@@ -168,25 +193,25 @@ pub fn upsert_task(mut task: Task) -> Result<Task, String> {
     let now = now_ms();
     task.last_opened_at = now;
 
-    let mut f = read_file();
-    if let Some(existing) = f.tasks.iter_mut().find(|t| t.id == task.id) {
-        // 保留原 created_at 与手动排序权重 order（前端不回传 order，重新 upsert 不能把拖好的顺序冲掉）
-        task.created_at = if existing.created_at > 0 {
-            existing.created_at
+    update_file(|f| {
+        if let Some(existing) = f.tasks.iter_mut().find(|t| t.id == task.id) {
+            // 保留原 created_at 与手动排序权重 order（前端不回传 order，重新 upsert 不能把拖好的顺序冲掉）
+            task.created_at = if existing.created_at > 0 {
+                existing.created_at
+            } else {
+                now
+            };
+            task.order = existing.order;
+            *existing = task.clone();
         } else {
-            now
-        };
-        task.order = existing.order;
-        *existing = task.clone();
-    } else {
-        if task.created_at == 0 {
-            task.created_at = now;
+            if task.created_at == 0 {
+                task.created_at = now;
+            }
+            f.tasks.push(task.clone());
         }
-        f.tasks.push(task.clone());
-    }
-    f.version = 1;
-    write_file(&f)?;
-    Ok(task)
+        f.version = 1;
+        Ok(task)
+    })
 }
 
 /// 只改显示名，**不刷新 `last_opened_at`** —— 改名/迁移改名都不该把会话顶到最前。
@@ -197,22 +222,69 @@ pub fn rename_task(id: String, name: String) -> Result<Task, String> {
     if name.is_empty() {
         return Err("任务名为空".into());
     }
-    let mut f = read_file();
-    let Some(t) = f.tasks.iter_mut().find(|t| t.id == id) else {
-        return Err("任务不存在".into());
-    };
-    t.name = name.to_string();
-    let out = t.clone();
-    write_file(&f)?;
-    Ok(out)
+    update_file(|f| {
+        let Some(t) = f.tasks.iter_mut().find(|t| t.id == id) else {
+            return Err("任务不存在".into());
+        };
+        t.name = name.to_string();
+        Ok(t.clone())
+    })
+}
+
+/// 只更新被操作的字段。后台完成回复不算访问，也不能用旧快照覆盖改名或复活已归档的会话。
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskActivity {
+    Opened(i64),
+    Status(String),
+}
+
+fn record_activities(updates: Vec<(String, TaskActivity)>) -> Result<(), String> {
+    let _guard = TASK_WRITER.lock().map_err(|_| "会话列表暂不可写")?;
+    let mut file = read_file()?;
+    let mut changed = false;
+    for (id, activity) in updates {
+        let Some(task) = file.tasks.iter_mut().find(|t| t.id == id) else {
+            continue; // 在途写入晚于归档，忽略已移除的 id
+        };
+        match activity {
+            TaskActivity::Opened(at) => {
+                if at > task.last_opened_at {
+                    task.last_opened_at = at;
+                    changed = true;
+                }
+            }
+            TaskActivity::Status(status) => {
+                if !matches!(status.as_str(), "idle" | "error" | "waiting_input" | "done") {
+                    return Err("无效的持久化状态".into());
+                }
+                if status != task.status {
+                    task.status = status;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        write_file(&file)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn record_task_activity(updates: Vec<(String, TaskActivity)>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || record_activities(updates))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// 删除一个任务（仅从列表移除，不动文件夹本身）。
 #[tauri::command]
 pub fn remove_task(id: String) -> Result<(), String> {
-    let mut f = read_file();
-    f.tasks.retain(|t| t.id != id);
-    write_file(&f)
+    update_file(|f| {
+        f.tasks.retain(|t| t.id != id);
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -264,7 +336,7 @@ mod tests {
         }"#;
         std::fs::write(sb.root().join(".uking").join("tasks.json"), legacy).unwrap();
 
-        let got = list_tasks();
+        let got = load_tasks().unwrap();
         assert_eq!(got.len(), 2, "旧格式任务不许丢: {got:?}");
         for t in &got {
             assert_eq!(t.kind, "task", "旧任务 kind 缺省必须是 task: {t:?}");
@@ -291,14 +363,14 @@ mod tests {
         }"#;
         std::fs::write(sb.root().join(".uking").join("tasks.json"), legacy).unwrap();
 
-        let got = list_tasks();
+        let got = load_tasks().unwrap();
         assert_eq!(got.len(), 1, "带 expert 键的老会话不许丢: {got:?}");
         assert_eq!(got[0].expert.as_deref(), Some("web-designer"));
 
         let mut renamed = got[0].clone();
         renamed.name = "改个名".into();
         upsert_task(renamed).unwrap();
-        let got = list_tasks();
+        let got = load_tasks().unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].name, "改个名");
         assert_eq!(got[0].expert.as_deref(), Some("web-designer"), "回写不许丢弃用字段");
@@ -312,7 +384,7 @@ mod tests {
         let saved = upsert_task(chat_session("sess-tool-claude-mgabc123x9z1", "D:/demo")).unwrap();
         assert!(saved.created_at > 0, "首次写入要补 created_at");
 
-        let got = list_tasks();
+        let got = load_tasks().unwrap();
         assert_eq!(got.len(), 1);
         let t = &got[0];
         assert_eq!(t.id, "sess-tool-claude-mgabc123x9z1");
@@ -327,14 +399,14 @@ mod tests {
         renamed.name = "修登录 bug".into();
         let again = upsert_task(renamed).unwrap();
         assert_eq!(again.created_at, saved.created_at, "改名不许重置 created_at");
-        let got = list_tasks();
+        let got = load_tasks().unwrap();
         assert_eq!(got.len(), 1, "同 id 改名必须原位更新，不许多出一行");
         assert_eq!(got[0].name, "修登录 bug");
         assert_eq!(got[0].tool.as_deref(), Some("claude"), "改名不许丢 tool");
         assert_eq!(got[0].kind, "tool");
 
         remove_task("sess-tool-claude-mgabc123x9z1".into()).unwrap();
-        assert!(list_tasks().is_empty(), "关闭/归档走 remove_task，必须能删掉新落盘的会话");
+        assert!(load_tasks().unwrap().is_empty(), "关闭/归档走 remove_task，必须能删掉新落盘的会话");
     }
 
     /// 同 id upsert 按 id 去重（既有语义，也是「重启后计数器归零 → 新会话覆盖旧会话」的机理）；
@@ -350,7 +422,7 @@ mod tests {
         let mut collide = chat_session("sess-tool-claude-1", "D:/demo");
         collide.name = "重启后的新对话".into();
         upsert_task(collide).unwrap();
-        let got = list_tasks();
+        let got = load_tasks().unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].name, "重启后的新对话", "同 id 就是覆盖 —— 所以前端 id 必须唯一");
 
@@ -358,7 +430,7 @@ mod tests {
         let mut fresh = chat_session("sess-tool-claude-mgabc123x9z1", "D:/demo");
         fresh.name = "又一个对话".into();
         upsert_task(fresh).unwrap();
-        let got = list_tasks();
+        let got = load_tasks().unwrap();
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got.iter().any(|t| t.id == "sess-tool-claude-1" && t.name == "重启后的新对话"));
         assert!(got.iter().any(|t| t.id == "sess-tool-claude-mgabc123x9z1" && t.name == "又一个对话"));
@@ -372,8 +444,48 @@ mod tests {
         upsert_task(chat_session("sess-tool-claude-keep", "D:/demo")).unwrap();
         assert!(upsert_task(chat_session("sess-tool-openclaw-gw", "")).is_err());
         assert!(upsert_task(chat_session("sess-tool-openclaw-gw", "   ")).is_err());
-        let got = list_tasks();
+        let got = load_tasks().unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].id, "sess-tool-claude-keep");
+    }
+
+    #[test]
+    fn activity_keeps_manual_order_and_only_changes_the_requested_field() {
+        let _sb = sandboxed("tasks-activity");
+        let a = upsert_task(chat_session("a", "D:/demo")).unwrap();
+        let b = upsert_task(chat_session("b", "D:/demo")).unwrap();
+        reorder_tasks(vec![a.id.clone(), b.id.clone()]).unwrap();
+        let at = b.last_opened_at + 100;
+        rename_task("a".into(), "demo title".into()).unwrap();
+        let batch = serde_json::json!([
+            ["b", {"opened": at}],
+            ["b", {"opened": at - 1}],
+            ["a", {"status": "error"}]
+        ]);
+        record_activities(serde_json::from_value(batch).unwrap()).unwrap();
+        let invalid = TaskActivity::Status("running".into());
+        assert!(record_activities(vec![("a".into(), invalid)]).is_err());
+        let got = load_tasks().unwrap();
+        assert_eq!(got[0].id, "a");
+        assert_eq!(got[0].name, "demo title");
+        assert_eq!(got[0].status, "error");
+        assert_eq!(got[0].last_opened_at, a.last_opened_at);
+        assert_eq!(got[1].last_opened_at, at);
+        assert_eq!(got[1].created_at, b.created_at);
+        assert_eq!(got[1].order, 2);
+        remove_task("a".into()).unwrap();
+        record_activities(vec![("a".into(), TaskActivity::Opened(at))]).unwrap();
+        assert_eq!(load_tasks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn invalid_file_is_never_replaced_by_an_empty_list() {
+        let _sb = sandboxed("tasks-bad-file");
+        std::fs::create_dir_all(uking_home()).unwrap();
+        std::fs::write(tasks_path(), b"{").unwrap();
+        assert!(load_tasks().is_err());
+        assert!(upsert_task(chat_session("a", "D:/demo")).is_err());
+        assert!(record_activities(vec![("a".into(), TaskActivity::Opened(1))]).is_err());
+        assert_eq!(std::fs::read(tasks_path()).unwrap(), b"{");
     }
 }

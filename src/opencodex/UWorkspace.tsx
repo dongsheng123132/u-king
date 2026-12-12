@@ -11,7 +11,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { WorkbenchProvider, useWorkbench } from "./store";
+import { useWorkbench } from "./store";
 import { dirBasename, type Task, type Engine } from "./types";
 import { SessionList } from "./SessionList";
 import { Chat } from "./Chat";
@@ -41,24 +41,8 @@ export function UWorkspace({ visible = true, onToast, pendingChatPrompt, onConsu
   /** 侧栏两个入口共用同一个 UWorkspace 实例时，决定每个 Chat 默认停在对话态还是终端态。 */
   paneMode?: "chat" | "cli";
 }) {
-  return (
-    <WorkbenchProvider>
-      <Inner visible={visible} onToast={onToast} pendingChatPrompt={pendingChatPrompt} onConsumedChat={onConsumedChat} onInstallClaude={onInstallClaude} onRecharge={onRecharge} paneMode={paneMode} />
-    </WorkbenchProvider>
-  );
-}
-
-function Inner({ visible, onToast, pendingChatPrompt, onConsumedChat, onInstallClaude, onRecharge, paneMode }: {
-  visible: boolean;
-  onToast?: (m: string) => void;
-  pendingChatPrompt?: { prompt: string; engine?: Engine; passportId?: string } | null;
-  onConsumedChat?: () => void;
-  onInstallClaude?: () => void;
-  onRecharge?: () => void;
-  paneMode?: "chat" | "cli";
-}) {
   const { t: tr } = useI18n();
-  const { state, addTask, setTaskStatus, activate, renameTask } = useWorkbench();
+  const { state, addTask, setTaskStatus, activate, renameTask, retryLoad } = useWorkbench();
   const autoCreated = useRef(false);
   // LRU 已访问会话 id 列表（队头最新）；只挂载「最近访问的 KEEP_ALIVE_MAX 个 ∪ 正在跑任务的 ∪ 锁定保活（开过终端或有待落盘消息）的」。
   const [recentIds, setRecentIds] = useState<string[]>([]);
@@ -75,36 +59,37 @@ function Inner({ visible, onToast, pendingChatPrompt, onConsumedChat, onInstallC
 
   useEffect(() => {
     const cur = state.activeId;
-    if (!cur) return;
+    if (!visible || !cur) return;
     setRecentIds((prev) => {
       if (prev[0] === cur && prev.length <= KEEP_ALIVE_MAX) return prev;
       return [cur, ...prev.filter((id) => id !== cur)].slice(0, KEEP_ALIVE_MAX);
     });
-  }, [state.activeId]);
+  }, [visible, state.activeId]);
 
   const mountedTasks = useMemo(() => {
     const keep = new Set<string>(recentIds);
-    if (state.activeId) keep.add(state.activeId);
+    if (visible && state.activeId) keep.add(state.activeId);
     for (const id of pinnedIds) keep.add(id);
     for (const t of state.tasks) {
       if (t.status === "running") keep.add(t.id);
     }
     return state.tasks.filter((t) => keep.has(t.id));
-  }, [state.tasks, state.activeId, recentIds, pinnedIds]);
+  }, [visible, state.tasks, state.activeId, recentIds, pinnedIds]);
 
   // 首次加载后一个会话都没有 → 用主目录自动建一个（不必先选文件夹就能聊，对齐 OpenCodex）
   useEffect(() => {
-    if (!state.loaded || autoCreated.current || state.tasks.length > 0) return;
+    if (!visible || !state.loaded || pendingChatPrompt || autoCreated.current || state.tasks.length > 0) return;
     autoCreated.current = true;
     invoke<{ home_dir?: string }>("get_env")
       .then((env) => { if (env?.home_dir) void addTask(env.home_dir, "manual", true); })
       .catch(() => {});
-  }, [state.loaded, state.tasks.length, addTask]);
+  }, [visible, state.loaded, state.tasks.length, addTask, pendingChatPrompt]);
 
   // 「发一句话」handoff（AI 优化大师等页面的「让 AI 帮你…」）——
   // 建一个会话 → 把提示词投进信箱 → 激活它（Chat 挂载时自取并自动发给 AI）。
   useEffect(() => {
     if (!state.loaded || !pendingChatPrompt) return;
+    autoCreated.current = true;
     void (async () => {
       const env = await invoke<{ home_dir?: string }>("get_env").catch(() => null);
       const dir = env?.home_dir || ".";
@@ -120,10 +105,23 @@ function Inner({ visible, onToast, pendingChatPrompt, onConsumedChat, onInstallC
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.loaded, pendingChatPrompt, onConsumedChat]);
 
+  if (state.loadFailed) {
+    return (
+      <div role="alert" className="grid h-full place-items-center p-8 text-sm text-ink-2">
+        <div className="text-center">
+          <p>{tr("无法读取会话列表。原文件已保留，请检查文件权限后重试。")}</p>
+          <button onClick={retryLoad} className="mt-3 rounded-lg bg-accent px-4 py-2 text-white">{tr("重新读取")}</button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!state.loaded) return null;
+
   return (
     <div className="flex h-full min-h-[420px] overflow-hidden bg-bg-2">
       {/* 左：SessionList（项目分组 + 会话）。 */}
-      <SessionList onToast={onToast} />
+      <SessionList visible={visible} onToast={onToast} />
       {/* 右：按需懒挂载 + LRU 保活（切会话不杀 PTY / 不丢对话，也不一次性挂载全部历史会话） */}
       <div className="flex-1 min-w-0 min-h-0 relative bg-bg-2">
         {state.tasks.length === 0 ? (
@@ -155,7 +153,7 @@ function Inner({ visible, onToast, pendingChatPrompt, onConsumedChat, onInstallC
                       t.name === "新对话" ||
                       t.name === "New chat" ||
                       t.name === `${t.tool || "claude"} · ${dirBasename(t.dir)}`;
-                    if (auto) void renameTask(t.id, title);
+                    if (auto) void renameTask(t.id, title, t.name);
                   }} />
               </div>
             );

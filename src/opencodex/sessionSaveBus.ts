@@ -15,6 +15,7 @@
  *      未发送草稿（轻助手与 Claude/Codex 面板各自独立）保存在内存 Map 里，切回重挂时原样恢复。
  */
 import { invoke } from "@tauri-apps/api/core";
+import { chatEngineKey } from "./session";
 import type { Engine } from "./types";
 
 type SessionUiState = {
@@ -201,6 +202,7 @@ export function clearSessionUiState(sid: string): void {
 
 /** 彻底删除（purge）后释放该会话的全部内存槽位。 */
 export function clearSessionMemory(sid: string): void {
+  try { localStorage.removeItem(chatEngineKey(sid)); } catch { /* 隐私模式 */ }
   const slot = saveSlots.get(sid);
   if (slot) {
     slot.flusher = null;

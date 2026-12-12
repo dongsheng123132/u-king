@@ -37,6 +37,8 @@ import { Wizard } from "./Wizard";
 // 工作台：U-Chat（Claude Code / 内置轻助手自动兜底）+ 终端 + 会话列表。
 // 维护助手（MaintenanceAssistant）已合并进工作台（装机/故障交接统一新开内置轻助手会话），不再保留双套聊天框。
 import { UWorkspace } from "./opencodex/UWorkspace";
+import { WorkbenchProvider } from "./opencodex/store";
+import { ResumeSession, SessionJump } from "./opencodex/SessionJump";
 import { Sidebar, type TabId } from "./components/Sidebar";
 import { SkillPackList } from "./components/SkillPackList";
 import { ToolIcon } from "./components/ToolIcon";
@@ -182,7 +184,9 @@ export function App() {
   // 对话式安装向导：runId 每次 +1 强制重开新会话
   const [wizard, setWizard] = useState<{ runId: number; preselect: string | string[] | null } | null>(null);
   // 左侧边栏：workbench=工作台（对话+终端）/ create=AI 创作 / toolhub=我的 AI / manage=AI 设置。
-  const [tab, setTab] = useState<TabId>("workbench");
+  // 首屏直接进入「我的 AI」。工具检测可以晚到，但不能覆盖用户或深链已经选好的页面。
+  const [tab, setTab] = useState<TabId>("toolhub");
+  const [detectingTools, setDetectingTools] = useState(true);
   // 「AI 创作」深链要落到哪个子页（作图 / 视频 / 海报二维码）。
   const [createInitialSub, setCreateInitialSub] = useState<"draw" | "video" | "qrmerge">("draw");
   // 旧 tab id 安全回退：外部 route_tab、书签、残留深链喂旧 id 时统一落到仍存在的页。
@@ -301,6 +305,10 @@ export function App() {
     window.setTimeout(() => setToast(null), 3200);
   }, []);
 
+  const onSessionSaveError = useCallback(() => {
+    flash(tr("会话信息未能保存，重启后可能看不到这次更改。"));
+  }, [flash, tr]);
+
   const recheck = useCallback(async (manual = false) => {
     setChecking(true);
     try {
@@ -362,8 +370,6 @@ export function App() {
     invoke<typeof setupState>("get_setup_state").then(setSetupState).catch(() => {});
   }, [wizard?.runId, driver]);
 
-  // 首屏落点只算一次：有已装工具 → 我的 AI，否则 → 装机向导。之后只听用户手动点。
-  const landed = useRef(false);
   const refresh = useCallback(async () => {
     // 三个探测**并行**跑：彼此不依赖，串起来只是把等待时间相加。
     // `list_tools` 里每个工具的「装没装」是真起进程跑 `--version`（本机实测合计约 3.2s，
@@ -380,19 +386,7 @@ export function App() {
     setTools(t);
     setDriver(d);
     window.dispatchEvent(new Event("uking:stack-updated"));
-    if (!landed.current) {
-      landed.current = true;
-      // 首页落点（2026-09-29 改，首页改版第 1 步）：不再按「首次/回访」「装没装」分流，
-      // 统一落 toolhub（现在叫「我的 AI」）——它自己的空态已经带了装机引导
-      // （见 ToolHub.tsx 的「还没装 AI 工具」区块 + 「一键装好推荐组合」按钮），
-      // 不用在这一层先猜用户是新是老再挑页面。旧的装机漏斗页（myai，2026-10-03 起改名
-      // 「体检 · 升级」、降为「我的 AI」的子页）从页头「体检 · 升级 →」进，找得到。uking.seenGuide 已经不影响落地页选择，但保留置位，
-      // 万一以后别处要判断「是不是第一次打开」不必再补一次埋点。
-      if (localStorage.getItem("uking.seenGuide") !== "1") {
-        localStorage.setItem("uking.seenGuide", "1");
-      }
-      setTab("toolhub");
-    }
+    setDetectingTools(false);
     // 返回原始（含 hidden）列表，让点击处理器能据「确认后的状态」决策（避免读到旧 state）。
     return raw;
   }, []);
@@ -1038,6 +1032,7 @@ export function App() {
         />
       )}
 
+      <WorkbenchProvider onSaveError={onSessionSaveError}>
       <div className="flex-1 flex min-h-0">
         {/* 🔴 侧栏必须单独包边界：它在每一页都常驻，而且渲染的是**动态数据**
             （已装小程序、dock、升级状态）—— 一个坏掉的小程序清单就能把整个界面白掉。
@@ -1373,6 +1368,9 @@ export function App() {
                   </section>
                 )}
                 <ToolHub
+                  detecting={detectingTools}
+                  historyButton={<SessionJump onEnter={() => setTab("workbench")} />}
+                  renderResume={(showStart) => <ResumeSession showStart={showStart} onEnter={() => setTab("workbench")} />}
                   tools={tools}
                   driver={driver}
                   deviceKey={deviceKey}
@@ -1469,6 +1467,7 @@ export function App() {
           );
         })()}
       </div>
+      </WorkbenchProvider>
 
       {providerMgr && (
         <ProviderManager

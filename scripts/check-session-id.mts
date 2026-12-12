@@ -12,12 +12,12 @@
  * 旧 id 是 `${前缀}-${++内存计数器}`，计数器每次启动从 0 起 —— U-King 自动更新重启后新会话拿到跟旧会话
  * 相同的 id，后端按 id 去重 → 覆盖旧会话，localStorage / chats/*.jsonl / agent-threads.json 也全按 id 串。
  *
- * 第 6 节**不抄副本**：从 `SessionList.tsx` 的真源码里切出 `archiveOwner`（按 id 前缀把存档 key 配给会话）
- * 来跑，源码改了这条会跟着变。
+ * 第 6 节直接验证生产端使用的键。工作台已不再扫描所有存档反推归属。
  */
-import { readFileSync } from "node:fs";
-import { stripTypeScriptTypes } from "node:module";
-import { diskTask, isDurableSession, newIdSuffix, newSessionId } from "../src/opencodex/session.ts";
+import {
+  chatEngineKey, diskTask, isDurableSession, legacyChatKey, newIdSuffix, newSessionId,
+  panelChatKey, promptTitle, rememberChatEngine, savedChatEngine,
+} from "../src/opencodex/session.ts";
 
 let fail = 0;
 let total = 0;
@@ -109,34 +109,49 @@ console.log("\n5. isDurableSession / diskTask");
   eq("idle 原样保留", diskTask({ ...base, status: "idle" } as never).status, "idle");
 }
 
-console.log("\n6. SessionList.archiveOwner 在新旧 id 混用下不误配（读真源码）");
+console.log("\n6. 同前缀的新旧会话按完整键读取，面板和引擎不串档");
 {
-  const src = readFileSync("src/opencodex/SessionList.tsx", "utf8");
-  const pre = /const CHAT_STORE_PREFIXES = [\s\S]*?as const;/.exec(src);
-  const fn = /function archiveOwner\([\s\S]*?\r?\n}\r?\n/.exec(src); // 工作区文件是 CRLF
-  yes("从 SessionList.tsx 切到了 archiveOwner 与 CHAT_STORE_PREFIXES", !!pre && !!fn);
-  if (pre && fn) {
-    // 包进函数里再剥类型：顶层 return 在脚本里不合法。
-    const js = stripTypeScriptTypes(`function __probe() {\n${pre[0]}\n${fn[0]}\nreturn archiveOwner;\n}`);
-    const archiveOwner = new Function(`${js}\nreturn __probe();`)() as (key: string, ids: string[]) => string | null;
-
-    const oldA = "sess-t1abc-1";
-    const oldB = "sess-t1abc-12";
-    eq("旧 id：a-1 的存档不被 a-12 吞", archiveOwner("uking.chatpanel.sess-t1abc-12-claude", [oldA, oldB]), oldB);
-    eq("旧 id：a-1 自己的存档配给 a-1", archiveOwner("uking.chatpanel.sess-t1abc-1-claude", [oldB, oldA]), oldA);
-
-    const newA = "sess-t1abc-mgabc123x9z1";
-    const newB = "sess-t1abc-mgabc123x9z2"; // 只差最后一位
-    const ids = [oldA, oldB, newA, newB];
-    eq("新 id 的 chatpanel 存档配给自己", archiveOwner(`uking.chatpanel.${newA}-claude`, ids), newA);
-    eq("新 id 只差最后一位也不串", archiveOwner(`uking.chatpanel.${newB}-claude`, ids), newB);
-    eq("新 id 的引擎名带连字符（claude-cli）也配得对", archiveOwner(`uking.chatpanel.${newA}-claude-cli`, ids), newA);
-    eq("新 id 的轻助手存档（无引擎后缀）", archiveOwner(`uking.chat.${newB}`, ids), newB);
-    eq("工具会话新 id", archiveOwner("uking.chatpanel.sess-tool-claude-mgabc123x9z1-codex", ["sess-tool-claude-3", "sess-tool-claude-mgabc123x9z1"]), "sess-tool-claude-mgabc123x9z1");
-    eq("旧工具会话 id 与新工具会话 id 互不吞", archiveOwner("uking.chatpanel.sess-tool-claude-3-claude", ["sess-tool-claude-mgabc123x9z1", "sess-tool-claude-3"]), "sess-tool-claude-3");
-    eq("不认识的 key → null", archiveOwner("uking.chatpanel.other-claude", ids), null);
+  const ids = [
+    "sess-t1abc-1", "sess-t1abc-12", "sess-t1abc-mgabc123x9z1", "sess-t1abc-mgabc123x9z2",
+    "sess-tool-claude-3", "sess-tool-claude-mgabc123x9z1",
+  ];
+  const storage = new Map<string, string>();
+  for (const id of ids) {
+    storage.set("uking.chat." + id, id);
+    for (const engine of ["claude", "codex", "claude-cli"]) storage.set("uking.chatpanel." + id + "-" + engine, id + "/" + engine);
+  }
+  for (const id of ids) {
+    eq("轻助手旧存档 " + id, storage.get(legacyChatKey(id)), id);
+    for (const engine of ["claude", "codex", "claude-cli"]) {
+      eq("面板存档 " + id + "/" + engine, storage.get(panelChatKey(id + "-" + engine)), id + "/" + engine);
+    }
+  }
+  eq("无关 id 不匹配", storage.has(panelChatKey("other-claude")), false);
+  const before = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  try {
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+      getItem: (k: string) => storage.get(k), setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    } });
+    rememberChatEngine(ids[0], "uking");
+    rememberChatEngine(ids[1], "codex");
+    eq("单独恢复轻助手", savedChatEngine(ids[0]), "uking");
+    eq("单独恢复 Codex", savedChatEngine(ids[1]), "codex");
+    rememberChatEngine(ids[0], "claude");
+    eq("切回 Claude", savedChatEngine(ids[0]), "claude");
+    storage.set(chatEngineKey(ids[1]), "claude-cli");
+    eq("不凭存储值自动开终端", savedChatEngine(ids[1]), "claude");
+    eq("引擎偏好不覆盖聊天内容", storage.get(legacyChatKey(ids[0])), ids[0]);
+  } finally {
+    if (before) Object.defineProperty(globalThis, "localStorage", before);
+    else Reflect.deleteProperty(globalThis, "localStorage");
   }
 }
+
+console.log("\n7. 首次提问作为会话名");
+eq("隐藏代码块，合并空白", promptTitle("  示范  \n```demo```  会话  "), "示范 会话");
+eq("纯代码不作标题", promptTitle("```demo```"), "");
+eq("按码点截断", promptTitle("a".repeat(27) + "📘AB"), "a".repeat(27) + "📘…");
 
 console.log(`\n判决 ${total - fail}/${total}`);
 process.exitCode = fail ? 1 : 0; // 不用 process.exit()：本脚本里它在 Windows 上会撞 libuv 断言（实测退出码 127），改 exitCode 就正常

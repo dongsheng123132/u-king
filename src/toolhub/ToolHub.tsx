@@ -184,6 +184,9 @@ async function readEffective(wanted: string[]): Promise<Record<string, Effective
 }
 
 export function ToolHub({
+  detecting = false,
+  historyButton,
+  renderResume,
   tools,
   driver,
   deviceKey,
@@ -255,6 +258,9 @@ export function ToolHub({
   onGoChat: () => void;
   /** 小白三步引导条「一键使用」直达 U-Chat 工作台。 */
   onGoWorkbench?: () => void;
+  detecting?: boolean;
+  historyButton?: ReactNode;
+  renderResume: (showStart: boolean) => ReactNode;
   /** 是否已使用用户自己的 API Key / 官方登录（是则跳过「一键充值」催促）。 */
   usingOwnKey?: boolean;
   /** @deprecated 2026-10-19：U-CLI 工作台入口已撤。保留 prop 签名兼容旧调用方，不再渲染按钮。 */
@@ -1001,12 +1007,13 @@ export function ToolHub({
             <LayoutGrid size={18} className="text-accent" />
             {tr("我的 AI")}
           </h1>
-          <p className="mt-0.5 text-[12px] text-ink-3">{tr("已装 {n} 个工具", { n: installed.length })}</p>
+          <p className="mt-0.5 text-[12px] text-ink-3">{detecting ? tr("正在检测已安装的工具…") : tr("已装 {n} 个工具", { n: installed.length })}</p>
         </div>
         <div className="flex items-center gap-2">
+          {historyButton}
           <button
             onClick={() => void refreshAll()}
-            disabled={refreshing}
+            disabled={detecting || refreshing}
             className="inline-flex items-center gap-1.5 px-3 h-8 rounded-lg border border-white/[0.10] text-[12.5px] text-ink-2 hover:bg-white/[0.05] disabled:opacity-60"
           >
             <RefreshCw size={13} className={refreshing ? "animate-spin" : ""} />
@@ -1068,45 +1075,42 @@ export function ToolHub({
         const allReady = stepInstallDone && stepPayDone;
         const balanceLabel = deviceKey?.balance?.text;
         const primaryTool = installed[0] ?? null;
-        if (allReady) {
+        if (detecting || allReady) {
           return (
-            <section className="flex flex-wrap items-center gap-2.5 rounded-xl border border-white/[0.08] bg-bg-2 px-4 py-2.5 shadow-card">
-              <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-success-600 dark:text-success-400">
-                <Check size={14} />
-                {tr("全部就绪")}
-              </span>
-              <span className="text-[12px] text-ink-3">
-                {usingOwnKey
-                  ? tr("当前使用自有账号 / API Key")
-                  : balanceLabel
-                    ? tr("内置余额：{bal}", { bal: balanceLabel })
-                    : tr("已开通内置额度")}
-              </span>
-              <div className="ml-auto flex items-center gap-2 flex-wrap">
-                {onGoWorkbench && (
-                  <button
-                    onClick={onGoWorkbench}
-                    className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12px] font-semibold hover:bg-accent-600 shadow-sm transition-colors"
-                  >
-                    <MessageSquare size={13} />
-                    {tr("一键开始对话")}
-                  </button>
-                )}
-                {!usingOwnKey && (
-                  <button
-                    onClick={onRecharge}
-                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-white/[0.10] bg-bg-1 text-[12px] text-ink-2 hover:text-ink-0 hover:border-accent/40 transition-colors"
-                  >
-                    <Wallet size={13} className="text-accent" />
-                    {tr("一键充值")}
-                  </button>
-                )}
-              </div>
+            <section className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-white/[0.08] bg-bg-2 px-4 py-3 shadow-card empty:hidden">
+              {renderResume(allReady)}
+              {!detecting && (
+                <div className="ml-auto flex items-center gap-3 flex-wrap">
+                  <div className="text-right">
+                    <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-success-600 dark:text-success-400">
+                      <Check size={13} />
+                      {tr("全部就绪")}
+                    </span>
+                    <div className="text-[11.5px] text-ink-3">
+                      {usingOwnKey
+                        ? tr("当前使用自有账号 / API Key")
+                        : balanceLabel
+                          ? tr("内置余额：{bal}", { bal: balanceLabel })
+                          : tr("已开通内置额度")}
+                    </div>
+                  </div>
+                  {!usingOwnKey && (
+                    <button
+                      onClick={onRecharge}
+                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-white/[0.10] bg-bg-1 text-[12px] text-ink-2 hover:text-ink-0 hover:border-accent/40 transition-colors"
+                    >
+                      <Wallet size={13} className="text-accent" />
+                      {tr("一键充值")}
+                    </button>
+                  )}
+                </div>
+              )}
             </section>
           );
         }
         return (
           <section className="rounded-2xl border border-accent/25 bg-bg-2 p-4 sm:p-5 shadow-card space-y-3.5">
+            <div className="flex min-w-0 border-b border-white/[0.08] pb-3 empty:hidden">{renderResume(false)}</div>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-[14.5px] font-semibold text-ink-0">
@@ -1232,7 +1236,7 @@ export function ToolHub({
         );
       })()}
 
-      {installed.length > 0 && (
+      {!detecting && installed.length > 0 && (
         <section className="space-y-2.5">
           <h2 className="text-[13px] font-semibold text-ink-1">{tr("已安装（{n}）", { n: installed.length })}</h2>
           <TileGrid
@@ -1244,6 +1248,11 @@ export function ToolHub({
         </section>
       )}
 
+      {detecting ? (
+        <div className="flex gap-3" aria-hidden="true">
+          {[0, 1, 2].map((i) => <div key={i} className="h-28 w-28 rounded-2xl bg-bg-3/60" />)}
+        </div>
+      ) : (
       <section className="space-y-2.5">
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <h2 className="text-[13px] font-semibold text-ink-1">{tr("可安装（{n}）", { n: installableAll.length })}</h2>
@@ -1348,6 +1357,7 @@ export function ToolHub({
           />
         )}
       </section>
+      )}
 
       {openMenu && (
         <AnchoredMenu

@@ -18,6 +18,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Bot, Check, ChevronRight, Copy, FileText, Film, FolderOpen, Image as ImageIcon, Loader2, Maximize2, MessageSquare, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Paperclip, RotateCcw, ShieldCheck, Sparkles, Terminal, X, ZoomIn, ZoomOut } from "lucide-react";
 import { cn } from "../lib/cn";
+import { legacyChatKey, promptTitle, rememberChatEngine, savedChatEngine } from "./session";
 import { trimHistoryForPayload } from "./historyTrim";
 import { useViewport } from "../lib/useViewport";
 import { priceyModelHint } from "../lib/models";
@@ -144,7 +145,6 @@ function ToolDetail({ label, children }: { label: string; children: ReactNode })
 // 里的旧存档**首次读取时自动搬进后端并清掉**，一次迁移，之后 localStorage 不再增长。
 //
 // 裁剪规则不变：丢待批准项（重载后 approval id 失效）、去图片 b64（撑爆配额）、截超长输出。
-const CHAT_STORE_PREFIX = "uking.chat.";
 function sanitizeForArchive(items: Item[]) {
   return items
     .filter((it) => it.type !== "approval")
@@ -157,7 +157,7 @@ function sanitizeForArchive(items: Item[]) {
 /** 旧 localStorage 存档读出（不删 key——删除只在水合合并确认后做，见组件内水合 effect）。 */
 function readLegacyArchive(sessionId: string): Item[] | null {
   try {
-    const raw = localStorage.getItem(CHAT_STORE_PREFIX + sessionId);
+    const raw = localStorage.getItem(legacyChatKey(sessionId));
     if (!raw) return null;
     const arr = JSON.parse(raw);
     return Array.isArray(arr) && arr.length > 0 ? (arr as Item[]) : null;
@@ -167,7 +167,7 @@ function readLegacyArchive(sessionId: string): Item[] | null {
 }
 /** 删旧 localStorage 存档（只在后端已确认有数据/已写入后调，绝不先删后写）。 */
 function dropLegacyArchive(sessionId: string) {
-  try { localStorage.removeItem(CHAT_STORE_PREFIX + sessionId); } catch { /* ignore */ }
+  try { localStorage.removeItem(legacyChatKey(sessionId)); } catch { /* ignore */ }
 }
 /**
  * 同步初值：只有旧 localStorage 有数据时才先用它（水合 effect 会把 legacy 合进后端数据
@@ -207,7 +207,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   // 对话大脑：默认 Claude Code（世界级 agent，底层走虾盘云 deepseek·同计费·免配置）。
   // 2026-10-04 起大脑下拉只提供 Claude Code（其余引擎先藏不删）。没装 Claude 时下方会引导一键装。
   // 从内存态恢复：空闲会话被 LRU 淘汰再切回时保留用户选过的轻助手/引擎，不重置回默认 Claude。
-  const [engine, setEngine] = useState<Engine>(() => getSessionUiState(sessionId).engine ?? "claude");
+  const [engine, setEngine] = useState<Engine>(() => getSessionUiState(sessionId).engine ?? savedChatEngine(sessionId));
   useEffect(() => {
     patchSessionUiState(sessionId, { engine });
   }, [sessionId, engine]);
@@ -882,14 +882,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     const turnId = `${sessionId}-${Date.now()}-${gen}`;
     activeTurnIdRef.current = turnId;
     const baseItems = latestItemsRef.current;
-    // 首条消息当会话标题：去掉代码块/换行/标记后再截断，别让标题变成一坨 `\n\n` 或 ```。
-    if (baseItems.length === 0) {
-      const clean = text.replace(/```[\s\S]*?```/g, " ").replace(/\s+/g, " ").trim() || text.trim();
-      // 按码点截断：slice 会把 emoji / 生僻字劈成两半，标题出现「�」。
-      const chars = Array.from(clean);
-      const title = chars.slice(0, 28).join("");
-      onTitle?.(chars.length > 28 ? title + "…" : title);
-    }
+    rememberChatEngine(sessionId, "uking");
     const history: Item[] = [...baseItems, { type: "text", role: "user", content: text }];
     latestItemsRef.current = history;
     setItems(history);
@@ -982,7 +975,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       }
     }
     });
-  }, [model, workspace, mode, onToast, sessionId, onTitle, systemText, t, onStatus, effectiveKey, effectiveBase]);
+  }, [model, workspace, mode, onToast, sessionId, systemText, t, onStatus, effectiveKey, effectiveBase]);
 
   // 统一同步发送槽：send（含识图异步回来后）、护照交接、自动出队全走这里。
   // - 历史未读完（LRU 重挂水合中）先入队等待水合完成，确保首轮一定带上完整历史且不被迟到快照覆盖；
@@ -1048,8 +1041,9 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       }
     }
     if (isSessionClosing(sessionId)) return;
+    if (hydratedRef.current && latestItemsRef.current.length === 0) onTitle?.(promptTitle(text));
     submitTurn(prepared);
-  }, [input, submitTurn, onToast, t, takeImages, restoreImages, effectiveKey, activeProvider, sessionId]);
+  }, [input, submitTurn, onTitle, onToast, t, takeImages, restoreImages, effectiveKey, activeProvider, sessionId]);
   useEffect(() => {
     // 历史水合完成、空闲、未在停止收尾且未进入归档 → 自动发下一条（同步占槽防止同帧双发）
     if (hydrated && hydratedRef.current && !isSessionClosing(sessionId) && !busy && !stopping && !inFlightRef.current && !stoppingRef.current && queue.length > 0) {
@@ -1436,7 +1430,13 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
               </div>
             ) : engine === "claude" || engine === "codex" ? (
               /* claude / codex：都走结构化卡片（ChatPanel + agent/claude.rs / agent/codex.rs 的 JSONL） */
-              <ChatPanel key={engine} taskId={`${sessionId}-${engine}`} cwd={workspace} active={isActive} agent={engine} title={taskName} onRunInTerminal={pasteToTerminal} onStatus={onStatus} onQuickPick={applyQuick} onPreview={openProducedFile}
+              <ChatPanel key={engine} taskId={`${sessionId}-${engine}`} cwd={workspace} active={isActive} agent={engine} title={taskName} onRunInTerminal={pasteToTerminal}
+                onFirstPrompt={(text) => onTitle?.(promptTitle(text))}
+                onStatus={(status) => {
+                  if (status === "running") rememberChatEngine(sessionId, engine);
+                  onStatus?.(status);
+                }}
+                onQuickPick={applyQuick} onPreview={openProducedFile}
                 onRecharge={onRecharge}
                 modelPicker={modelPicker}
                 onBusyChange={(b) => { setPanelBusy(b); if (b) setSessionBusy(sessionId, true); }}

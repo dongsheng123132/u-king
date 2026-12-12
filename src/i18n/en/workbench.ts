@@ -169,7 +169,16 @@ export const workbench: Record<string, string> = {
   "只切换 {name} 的驱动": "Switch driver for {name} only",
 
   // apps.ts 提示词按钮（数据文件的 key，在 ToolAppView / TermPanel 渲染处 t() 包）
-  "继续上次": "Resume last",
+  "继续上次": "Continue",
+  "最近会话": "Recent chats",
+  "当前会话": "Current",
+  "搜索会话、项目或工具": "Search chats, projects or tools",
+  "{n} 个匹配会话": "Matching chats ({n})",
+  "选择会话": "Select chat",
+  "无法读取会话列表。原文件已保留，请检查文件权限后重试。": "Could not load your chats. The original file is intact. Check file permissions and try again.",
+  "无法读取会话列表": "Could not load your chats",
+  "重新读取": "Try again",
+  "会话信息未能保存，重启后可能看不到这次更改。": "Could not save chat details. This change may be lost after restart.",
   "启动网页版": "Start web version",
   "命令行版": "Command-line version",
   "网页版聊天": "Web chat",
@@ -602,6 +611,9 @@ export const workbench: Record<string, string> = {
   "切到内置轻助手": "Switch to built-in assistant",
   "切换工作文件夹": "Switch workspace folder",
   "刚刚": "Just now",
+  "{n} 分钟前": "{n} min ago",
+  "{n} 小时前": "{n} hr ago",
+  "{n} 天前": "{n} days ago",
   "终端等价命令（交互式）": "Interactive terminal command",
   "查看完整底层调用参数": "View full raw command arguments",
 };

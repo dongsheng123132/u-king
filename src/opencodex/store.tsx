@@ -1,30 +1,35 @@
 /**
  * 工作台状态 —— useReducer + Context（不引 zustand，守体积红线）。
  *
- * 持久化：任务列表落 ~/.opencodex/tasks.json（后端 tasks.rs）。面板布局只在内存，不落盘。
+ * 持久化：任务列表落 ~/.uking/tasks.json（后端 tasks.rs）。面板布局只在内存，不落盘。
  * 任务来源（应用内选文件夹 / --open-dir 透传）统一经 addTask 写进同一份 tasks.json。
  */
-import { createContext, useContext, useEffect, useReducer, useCallback } from "react";
+import { createContext, useContext, useEffect, useReducer, useCallback, useRef, useLayoutEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { PanelLayout, RightKind, Task, TaskSource, TaskStatus } from "./types";
 import { dirBasename, normDir, taskIdFromDir } from "./types";
 import { diskTask, isDurableSession, newSessionId } from "./session";
+import { recentSessions } from "./sessionRecency";
 
 type State = {
   tasks: Task[];
   activeId: string | null;
   panels: Record<string, PanelLayout>; // sessionId -> 三区布局
   loaded: boolean;
+  loadFailed: boolean;
 };
 
 type Action =
   | { type: "load"; tasks: Task[] }
+  | { type: "loadFailed" }
+  | { type: "retry" }
+  | { type: "rename"; id: string; name: string }
   | { type: "upsert"; task: Task }
   | { type: "status"; id: string; status: TaskStatus }
   | { type: "remove"; id: string }
   | { type: "removeMany"; ids: string[] }
   | { type: "reorder"; ids: string[] }
-  | { type: "activate"; id: string }
+  | { type: "activate"; id: string; at: number }
   | { type: "setRight"; id: string; kind: RightKind }
   | { type: "toggleRight"; id: string; open?: boolean }
   | { type: "setRatio"; id: string; ratio: number }
@@ -55,10 +60,16 @@ function reducer(state: State, a: Action): State {
     case "load": {
       const panels = { ...state.panels };
       for (const t of a.tasks) if (!panels[t.id]) panels[t.id] = layoutFor(t);
-      // 有持久化会话时自动选中第一个（最新），否则右侧对话区 activeId=null → 全 display:none
-      // → 进 U-Workspace 是一片空白（客户「不好看」的元凶）。空列表交给 UWorkspace 的自动建会话。
-      return { ...state, tasks: a.tasks, panels, loaded: true, activeId: state.activeId ?? a.tasks[0]?.id ?? null };
+      // 第一行可能是手动置顶的项目，恢复会话按实际访问时间，列表仍按用户排好的顺序。
+      const activeId = recentSessions(a.tasks)[0]?.id ?? null;
+      return { ...state, tasks: a.tasks, panels, loaded: true, loadFailed: false, activeId };
     }
+    case "retry":
+      return { ...state, loadFailed: false };
+    case "loadFailed":
+      return { ...state, loadFailed: true };
+    case "rename":
+      return { ...state, tasks: state.tasks.map((t) => t.id === a.id ? { ...t, name: a.name } : t) };
     case "upsert": {
       // 已存在 → 原位替换（不打乱用户拖好的手动顺序）；新会话 → 置顶。
       const exists = state.tasks.some((t) => t.id === a.task.id);
@@ -69,10 +80,7 @@ function reducer(state: State, a: Action): State {
       if (!panels[a.task.id]) panels[a.task.id] = layoutFor(a.task);
       return { ...state, tasks, activeId: a.task.id, panels };
     }
-    // 只改状态：**故意不走 upsert** —— upsert 会顺手 activeId=该任务，
-    // 后台会话跑完就把用户正在看的会话抢走了。也故意**不落盘**：
-    // 「上一轮出错」重启后既没有上下文可看、也没法再点进去看，红点会变成永久噪声；
-    // 「正在跑」落盘更荒唐（重启后什么都没在跑）。状态是运行时事实，只活在内存里。
+    // 改名和状态回调都不能抢走正在看的会话。
     case "status": {
       if (!state.tasks.some((t) => t.id === a.id && t.status !== a.status)) return state;
       return { ...state, tasks: state.tasks.map((t) => (t.id === a.id ? { ...t, status: a.status } : t)) };
@@ -81,7 +89,7 @@ function reducer(state: State, a: Action): State {
       const tasks = state.tasks.filter((t) => t.id !== a.id);
       const panels = { ...state.panels };
       delete panels[a.id];
-      const activeId = state.activeId === a.id ? (tasks[0]?.id ?? null) : state.activeId;
+      const activeId = state.activeId === a.id ? (recentSessions(tasks)[0]?.id ?? null) : state.activeId;
       return { ...state, tasks, panels, activeId };
     }
     case "removeMany": {
@@ -90,7 +98,7 @@ function reducer(state: State, a: Action): State {
       const panels = { ...state.panels };
       for (const id of a.ids) delete panels[id];
       const activeId =
-        state.activeId && kill.has(state.activeId) ? (tasks[0]?.id ?? null) : state.activeId;
+        state.activeId && kill.has(state.activeId) ? (recentSessions(tasks)[0]?.id ?? null) : state.activeId;
       return { ...state, tasks, panels, activeId };
     }
     case "reorder": {
@@ -108,7 +116,12 @@ function reducer(state: State, a: Action): State {
       return { ...state, tasks };
     }
     case "activate":
-      return { ...state, activeId: a.id };
+      if (!state.tasks.some((t) => t.id === a.id)) return state;
+      return {
+        ...state,
+        activeId: a.id,
+        tasks: state.tasks.map((t) => t.id === a.id ? { ...t, last_opened_at: a.at } : t),
+      };
     case "setRight":
       return patchLayout(state, a.id, { rightKind: a.kind, rightOpen: true });
     case "toggleRight": {
@@ -130,6 +143,7 @@ function reducer(state: State, a: Action): State {
 
 type Ctx = {
   state: State;
+  retryLoad: () => void;
   /** 新建/激活一个任务（按文件夹）。reuse=true（右键/最近）同文件夹已有会话则激活不新建；
    *  reuse=false（手动新建）每次都新开一个会话。
    *
@@ -151,7 +165,7 @@ type Ctx = {
   reorderTasks: (ids: string[]) => void;
   /** 改会话显示名（测试报告 #016：召唤同一个专家多次会得到一串同名会话，没法分辨谁是谁）。
    *  只改 `name`，不动 dir / expert / 布局 —— 重命名是纯标签操作。 */
-  renameTask: (id: string, name: string) => Promise<void>;
+  renameTask: (id: string, name: string, expectedName?: string) => Promise<void>;
   /** 会话跑没跑、跑挂没跑挂（左侧那个小圆点的真相源）。运行时内存，不落盘、不改 activeId。 */
   setTaskStatus: (id: string, status: TaskStatus) => void;
   activate: (id: string) => void;
@@ -164,18 +178,36 @@ type Ctx = {
 
 const WorkbenchCtx = createContext<Ctx | null>(null);
 
-export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
+type Activity = [string, { opened: number } | { status: TaskStatus }];
+
+export function WorkbenchProvider({ children, onSaveError }: {
+  children: React.ReactNode;
+  onSaveError: () => void;
+}) {
   const [state, dispatch] = useReducer(reducer, {
     tasks: [],
     activeId: null,
     panels: {},
     loaded: false,
+    loadFailed: false,
   });
+
+  const [attempt, reload] = useReducer((n: number) => n + 1, 0);
+  const retryLoad = () => {
+    dispatch({ type: "retry" });
+    reload();
+  };
 
   // 启动：拉取持久化任务（旧 tasks.json 补 project/kind 默认，向后兼容）
   useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      cancelled = true;
+      dispatch({ type: "loadFailed" });
+    }, 10_000);
     invoke<Task[]>("list_tasks")
       .then((tasks) => {
+        if (cancelled) return;
         const loaded = tasks.map((t) => ({
           ...t,
           kind: t.kind ?? "task",
@@ -195,8 +227,63 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
         }
         dispatch({ type: "load", tasks: loaded });
       })
-      .catch(() => dispatch({ type: "load", tasks: [] }));
-  }, []);
+      .catch(() => { if (!cancelled) dispatch({ type: "loadFailed" }); })
+      .finally(() => window.clearTimeout(timer));
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [attempt]);
+
+  // 异步回复会捕获旧 render 的回调。按最新会话判断是否需要写入，且只提交变化的字段。
+  const tasksRef = useRef(state.tasks);
+  useLayoutEffect(() => { tasksRef.current = state.tasks; }, [state.tasks]);
+
+  // 第一笔立即写，磁盘忙时只积累每个会话每个字段的最新值。一个批次只替换一次文件。
+  const pending = useRef(new Map<string, Activity>());
+  const writing = useRef(false);
+  const warned = useRef(false);
+  const recordActivity = useCallback(async (id: string, activity: Activity[1]) => {
+    pending.current.set(("opened" in activity ? "open:" : "status:") + id, [id, activity]);
+    if (writing.current) return;
+    writing.current = true;
+    try {
+      while (pending.current.size) {
+        const batch = new Map(pending.current);
+        pending.current.clear();
+        // 慢盘超时先告知用户，仍等在途写入结束再交下一批，防止乱序覆盖。
+        const warn = () => {
+          if (!warned.current) onSaveError();
+          warned.current = true;
+        };
+        const timeout = window.setTimeout(warn, 10_000);
+        try {
+          const save = () => invoke("record_task_activity", { updates: Array.from(batch.values()) });
+          try {
+            await save();
+          } catch {
+            // 文件被短暂占用时重试一次。期间的新操作优先，旧状态不能在新状态后落盘。
+            await new Promise((resolve) => window.setTimeout(resolve, 200));
+            for (const [key, value] of pending.current) batch.set(key, value);
+            pending.current.clear();
+            await save();
+          }
+          warned.current = false;
+        } catch {
+          warn();
+        } finally {
+          window.clearTimeout(timeout);
+        }
+      }
+    } finally {
+      writing.current = false;
+    }
+  }, [onSaveError]);
+
+  const activate = useCallback((id: string) => {
+    const task = tasksRef.current.find((t) => t.id === id);
+    if (!task) return;
+    const at = Date.now();
+    dispatch({ type: "activate", id, at });
+    if (isDurableSession(task)) void recordActivity(id, { opened: at });
+  }, [recordActivity]);
 
   const addTask = useCallback(
     async (dir: string, source: TaskSource = "manual", reuse = false) => {
@@ -204,9 +291,9 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
       const now = Date.now();
       // reuse（右键/最近）：同文件夹已有任务型会话则激活不新建
       if (reuse) {
-        const existing = state.tasks.find((t) => t.kind !== "tool" && normDir(t.dir) === proj);
+        const existing = recentSessions(state.tasks.filter((t) => t.kind !== "tool" && normDir(t.dir) === proj))[0];
         if (existing) {
-          dispatch({ type: "activate", id: existing.id });
+          activate(existing.id);
           return existing.id;
         }
       }
@@ -230,10 +317,11 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
         dispatch({ type: "upsert", task: { ...saved, project: proj, kind: "task" } });
       } catch {
         dispatch({ type: "upsert", task }); // 落盘失败也先进内存
+        onSaveError();
       }
       return id;
     },
-    [state.tasks],
+    [state.tasks, activate, onSaveError],
   );
 
   // 在某项目（dir）下新开一个绑工具的会话（「新建对话」/ 项目 + 菜单都走这里）。
@@ -265,9 +353,9 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     };
     dispatch({ type: "upsert", task });
     if (isDurableSession(task)) {
-      void invoke("upsert_task", { task: diskTask(task) }).catch(() => {});
+      void invoke("upsert_task", { task: diskTask(task) }).catch(onSaveError);
     }
-  }, []);
+  }, [onSaveError]);
 
   // 无项目文件夹的工具会话（运行面板点启动）
   const addToolSession = useCallback(
@@ -307,7 +395,6 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     } catch {
       dispatch({ type: "upsert", task }); // 落盘失败也先进内存
     }
-    dispatch({ type: "activate", id: a.id });
   }, []);
 
   // 整组删除：先一次性更新内存（避免逐条重渲染），再逐条落盘删除。
@@ -339,32 +426,27 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
   const setTaskStatus = useCallback((id: string, status: TaskStatus) => {
     dispatch({ type: "status", id, status });
     if (status === "running") return;
-    const cur = state.tasks.find((x) => x.id === id);
-    if (!cur || cur.status === status) return; // 没变就不写，省掉一次整份回写
-    if (!isDurableSession(cur)) return; // 临时工具会话（无文件夹）不落盘，省一次必被后端拒的 IPC
-    // 失败不回滚内存 —— 状态是展示用的，下次重启顶多回到旧值，不值得为它闪一次 UI。
-    void invoke("upsert_task", { task: { ...cur, status } }).catch(() => {});
-  }, [state.tasks]);
+    const cur = tasksRef.current.find((t) => t.id === id);
+    if (cur && isDurableSession(cur)) void recordActivity(id, { status });
+  }, [recordActivity]);
 
   const renameTask = useCallback(
-    async (id: string, name: string) => {
+    async (id: string, name: string, expectedName?: string) => {
       const next = name.trim();
       if (!next) return;
-      const cur = state.tasks.find((x) => x.id === id);
-      if (!cur || cur.name === next) return;
-      const task = { ...cur, name: next };
-      dispatch({ type: "upsert", task });
-      if (!isDurableSession(task)) return; // 临时工具会话（无文件夹）只改内存名
+      const cur = tasksRef.current.find((x) => x.id === id);
+      // 首次发送可能在等图片处理，期间手动改过名就不再自动命名。
+      if (!cur || cur.name === next || (expectedName !== undefined && expectedName !== cur.name)) return;
+      dispatch({ type: "rename", id, name: next });
+      if (!isDurableSession(cur)) return; // 临时工具会话（无文件夹）只改内存名
       // 对话会话（含「新建对话」）的改名要落盘，否则重启后客户改的名字又回到「新对话」。
       // 走 rename_task 而不是 upsert_task：改名只是换标签，不该刷新 last_opened_at、
       // 把会话顶到「最近」最前面（那会让改名像「刚打开过」一样插队）。
-      // 失败不回滚内存：名字是纯展示，下次重启顶多回到旧名，不值得为它闪一次 UI。
-      await invoke("rename_task", { id, name: next }).catch(() => {});
+      await invoke("rename_task", { id, name: next }).catch(onSaveError);
     },
-    [state.tasks],
+    [onSaveError],
   );
 
-  const activate = useCallback((id: string) => dispatch({ type: "activate", id }), []);
   const setRight = useCallback((id: string, kind: RightKind) => dispatch({ type: "setRight", id, kind }), []);
   const toggleRight = useCallback((id: string, open?: boolean) => dispatch({ type: "toggleRight", id, open }), []);
   const setRatio = useCallback((id: string, ratio: number) => dispatch({ type: "setRatio", id, ratio }), []);
@@ -375,6 +457,7 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
     <WorkbenchCtx.Provider
       value={{
         state,
+        retryLoad,
         addTask,
         addSession,
         addToolSession,

@@ -12,13 +12,15 @@
  * 「新建工作树 / worktree」入口 2026-10-21 按用户口径删除（给 git 老手用的，小白用不到）。
  * 顺带发现：后端从没有 `git_create_worktree` / `git_is_repo` 这两个命令，那颗按钮本来就是死链。
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Archive, ArchiveRestore, ChevronsLeft, ChevronsRight, ChevronDown, ChevronRight, ChevronUp, ClipboardList, Folder, FolderPlus, MessageSquarePlus, Plus, Search, Trash2, X } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { Task, WorkView } from "./types";
 import { dirBasename, normDir } from "./types";
 import { useWorkbench } from "./store";
+import { SessionJump } from "./SessionJump";
+import { recentSessions, relativeTimeLabel, sessionMatcher, sessionTime } from "./sessionRecency";
 import { useI18n } from "../i18n";
 import { AnchoredMenu } from "../components/AnchoredMenu";
 import { askConfirm } from "../lib/confirm";
@@ -67,24 +69,6 @@ function activeStatusTitle(t: Task): string {
   if (t.status === "running") return "在线 · 终端开着";
   if (t.status === "error") return "上一轮出错";
   return "";
-}
-
-/** 轻量相对时间，用于区分同名会话（如多个「新对话」或同目录会话）。 */
-function relativeTimeLabel(ts: number | undefined, nowMs: number, tr: (s: string, v?: Record<string, string | number>) => string): string {
-  if (!ts || !Number.isFinite(ts)) return "";
-  // 兼容秒级与毫秒级时间戳
-  const ms = ts < 1e12 ? ts * 1000 : ts;
-  const diff = Math.max(0, nowMs - ms);
-  const mins = Math.floor(diff / 60_000);
-  if (mins < 2) return tr("刚刚");
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h`;
-  const days = Math.floor(hrs / 24);
-  if (days === 1) return tr("昨天");
-  if (days < 7) return `${days}d`;
-  const d = new Date(ms);
-  return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
 /**
@@ -139,7 +123,8 @@ function sessionLabel(t: { name?: string; tool?: string | null; dir?: string }, 
  * `view`/`onView` 可选：老的 OpenCodex 工作台（`workbench` tab）没有护照面板，
  * 不传就整块不渲染 —— 别为了共用组件，硬给一个点了没反应的入口。
  */
-export function SessionList({ view = "chat", onView, onToast }: {
+export function SessionList({ view = "chat", onView, onToast, visible = true }: {
+  visible?: boolean;
   view?: WorkView;
   onView?: (v: WorkView) => void;
   onToast?: (m: string) => void;
@@ -341,10 +326,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
   const newChatRecent = useMemo(() => {
     if (!newChatPick) return [];
     const key = normDir(newChatPick.dir);
-    return state.tasks
-      .filter((t) => normDir(t.dir || "") === key)
-      .sort((a, b) => (b.last_opened_at ?? 0) - (a.last_opened_at ?? 0))
-      .slice(0, 4);
+    return recentSessions(state.tasks.filter((t) => normDir(t.dir || "") === key)).slice(0, 4);
   }, [newChatPick, state.tasks]);
 
   const openNewChat = async (ev: React.MouseEvent<HTMLElement>) => {
@@ -373,18 +355,13 @@ export function SessionList({ view = "chat", onView, onToast }: {
 
   // 按项目（规范化 dir）分组；无 dir 的工具会话归到 "" 组（散会话）
   const { groups, projectTotalCounts } = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const matches = sessionMatcher(query);
     const m = new Map<string, Task[]>();
     const totals = new Map<string, number>();
     for (const t of state.tasks) {
       const key = t.project ?? (t.dir ? normDir(t.dir) : "");
       totals.set(key, (totals.get(key) ?? 0) + 1);
-      if (q) {
-        const name = (t.name || "").toLowerCase();
-        const dir = (t.dir || "").toLowerCase();
-        const base = dirBasename(t.dir || "").toLowerCase();
-        if (!name.includes(q) && !dir.includes(q) && !base.includes(q)) continue;
-      }
+      if (!matches(t)) continue;
       const arr = m.get(key) ?? [];
       arr.push(t);
       m.set(key, arr);
@@ -423,7 +400,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
     reorderTasks(ids);
   };
 
-  // 一旦旧项目（第 6 个及以后）因为选中/运行自动展开，就锁存为展开态，切走时不突然合拢导致整列上下跳动。
+  // 一旦旧项目因为选中/运行自动展开，就锁存为展开态，切走时不突然合拢导致整列上下跳动。
   useEffect(() => {
     const toOpen: string[] = [];
     groups.forEach(([projKey, tasks], idx) => {
@@ -531,6 +508,18 @@ export function SessionList({ view = "chat", onView, onToast }: {
   );
   // 2026-12-02：同主侧栏（Sidebar.tsx），会话栏只认用户手动点击的 collapsed，不再随终端宽度/切会话自动收放（解决左栏来回动来动去）。
   const railed = collapsed;
+  // 从首页或跨项目跳转时，目标可能在几百行之外。手动折叠过的组只定位组头。
+  const activeRow = useRef<HTMLDivElement>(null);
+  const filtering = !!query.trim();
+  useLayoutEffect(() => {
+    if (!visible || railed) return;
+    if (!activeRow.current && filtering) setQuery("");
+    else activeRow.current?.scrollIntoView({ block: "nearest" });
+    // 输入筛选词期间不能抢滚动或清空输入，只在导航时定位。
+  }, [visible, railed, state.activeId]);
+  useLayoutEffect(() => {
+    if (visible && !railed && !filtering) activeRow.current?.scrollIntoView({ block: "nearest" });
+  }, [filtering]);
   // 收起态和展开态是两套布局，菜单锚在各自的「新建对话」按钮上：
   // 切换布局必须关掉菜单，否则 anchorRef 指向已卸载的按钮，下次展开时菜单会飘到左上角。
   useEffect(() => {
@@ -621,7 +610,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
                 <span className={"w-1.5 h-1.5 rounded-full shrink-0 " + (activeStatusDot(t) || "bg-white/30")} />
                 <span className="flex-1 truncate">{t.name || dirBasename(t.dir)}</span>
                 <span className="text-[10px] text-ink-4 shrink-0">
-                  {relativeTimeLabel(t.last_opened_at, Date.now(), tr)}
+                  {relativeTimeLabel(sessionTime(t), Date.now(), tr)}
                 </span>
               </button>
             ))}
@@ -631,7 +620,14 @@ export function SessionList({ view = "chat", onView, onToast }: {
     </AnchoredMenu>
   ) : null;
 
-  // 折叠态：窄条 rail —— 只留展开 + 新建对话 + 新建项目三个图标，把空间全让给终端
+  const jump = (
+    <SessionJump
+      enabled={visible && !newChatPick && !renaming}
+      compact
+      onEnter={() => { setQuery(""); onView?.("chat"); }}
+    />
+  );
+
   if (railed) {
     return (
       <aside className="w-11 shrink-0 flex flex-col items-center gap-1 py-2 border-r border-white/[0.06] bg-bg-1 min-h-0">
@@ -672,6 +668,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
         >
           <FolderPlus size={15} />
         </button>
+        {jump}
         {onView && <div className="w-6 h-px bg-white/[0.08] my-1" />}
         {onView && NAV.map((n) => (
           <button
@@ -705,6 +702,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
           <span className="min-w-4 h-4 px-1.5 grid place-items-center rounded-full bg-bg-3 text-[10px] font-medium tabular-nums text-ink-3">
             {state.tasks.length}
           </span>
+          {jump}
         </div>
         <button
           onClick={toggleCollapsed}
@@ -739,6 +737,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
             <Search size={12} className="pointer-events-none absolute left-2.5 text-ink-4" />
             <input
               value={query}
+              onKeyDown={(e) => { if (e.key === "Escape" && !e.nativeEvent.isComposing) setQuery(""); }}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={tr("搜索会话或项目…")}
               className="w-full h-7 pl-7 pr-6 rounded-lg border border-white/[0.08] bg-bg-0/80 text-[11.5px] text-ink-1 placeholder:text-ink-4 outline-none focus:border-accent/45 focus:bg-bg-2 transition-colors"
@@ -822,7 +821,7 @@ export function SessionList({ view = "chat", onView, onToast }: {
             const errInGroup = tasks.filter((t) => t.status === "error").length;
             const hasActive = tasks.some((t) => t.id === state.activeId);
 
-            // 单会话且同名：折叠成单行展示；多会话项目：统一可折叠文件夹头，超过 5 个的旧项目默认折叠避免 346 条刷屏。
+            // 单会话且同名时合并成一行，其余项目靠组头展开。
             const mergeSingle =
               !!projKey &&
               tasks.length === 1 &&
@@ -838,11 +837,13 @@ export function SessionList({ view = "chat", onView, onToast }: {
               >
                 {!mergeSingle && (
                 <div
+                  ref={hasActive && !isOpen ? activeRow : undefined}
+                  aria-current={hasActive && !isOpen || undefined}
                   onClick={() => { if (!suppressClickRef.current) toggleGroup(projKey, isOpen); }}
                   onPointerDown={(e) => beginDrag(e, "group", projKey)}
                   className={
                     "group relative flex items-center gap-1.5 mx-2 px-2 py-1 rounded-md text-[11.5px] font-medium text-ink-3 hover:text-ink-0 select-none cursor-pointer border transition-colors " +
-                    (overGroup === projKey ? "border-accent bg-accent/[0.08]" : "border-transparent hover:bg-bg-3/70")
+                    (overGroup === projKey ? "border-accent bg-accent/[0.08]" : hasActive && !isOpen ? "border-transparent bg-accent/[0.10]" : "border-transparent hover:bg-bg-3/70")
                   }
                 >
                   {isOpen ? (
@@ -920,9 +921,11 @@ export function SessionList({ view = "chat", onView, onToast }: {
                   const on = state.activeId === only.id;
                   const live = isLive(only);
                   const dot = activeStatusDot(only);
-                  const relTime = relativeTimeLabel(only.last_opened_at || only.created_at, now, tr);
+                  const relTime = relativeTimeLabel(sessionTime(only), now, tr);
                   return (
                     <div
+                      ref={on ? activeRow : undefined}
+                      aria-current={on || undefined}
                       data-drop-session={only.id}
                       data-drop-projkey={projKey}
                       onClick={() => { if (!suppressClickRef.current) openSession(only.id); }}
@@ -1012,10 +1015,12 @@ export function SessionList({ view = "chat", onView, onToast }: {
                   const on = state.activeId === t.id;
                   const live = isLive(t);
                   const dot = activeStatusDot(t);
-                  const relTime = relativeTimeLabel(t.last_opened_at || t.created_at, now, tr);
+                  const relTime = relativeTimeLabel(sessionTime(t), now, tr);
                   return (
                     <div
                       key={t.id}
+                      ref={on ? activeRow : undefined}
+                      aria-current={on || undefined}
                       data-drop-session={t.id}
                       data-drop-projkey={projKey}
                       onClick={() => { if (!suppressClickRef.current) openSession(t.id); }}

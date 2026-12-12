@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke, convertFileSrc, Channel } from "@tauri-apps/api/core";
 import { Bot, FileEdit, Terminal as TermIcon, Eye, Globe, Wrench, RotateCcw, AlertTriangle, Copy, Check, X, ChevronDown, ChevronRight, Info, Play, Loader2, FolderOpen, Cpu, File as FileIcon, Sparkles } from "lucide-react";
+import { panelChatKey } from "../session";
 import { DiffView } from "./DiffView";
 import { copyToClipboard } from "../../lib/clipboard";
 import { useDropZone, pathsToText } from "../../lib/fileDrop";
@@ -53,10 +54,9 @@ const MODEL_KEY = "uking.chatpanel.model.";
 
 // 对话历史持久化：存 localStorage（跨刷新/重启不丢，治「刷新后对话全清空」）。key 用 taskId
 // （= sessionId-engine，每会话每引擎一份）。工具输出可能很大，存档时截断防撑爆配额。
-const CHAT_STORE_PREFIX = "uking.chatpanel.";
 function loadChatItems(key: string): Item[] {
   try {
-    const raw = localStorage.getItem(CHAT_STORE_PREFIX + key);
+    const raw = localStorage.getItem(panelChatKey(key));
     const arr = raw ? JSON.parse(raw) : [];
     return Array.isArray(arr) ? arr : [];
   } catch {
@@ -70,7 +70,7 @@ function saveChatItems(key: string, items: Item[]) {
         ? { ...it, output: it.output.slice(0, 4000) + "\n…（历史已截断）" }
         : it,
     );
-    localStorage.setItem(CHAT_STORE_PREFIX + key, JSON.stringify(trimmed));
+    localStorage.setItem(panelChatKey(key), JSON.stringify(trimmed));
   } catch {
     /* 配额满/隐私模式：放弃持久化，不影响使用 */
   }
@@ -401,6 +401,7 @@ export function ChatPanel({
   system,
   onRunInTerminal,
   onStatus,
+  onFirstPrompt,
   onQuickPick,
   brainSlot,
   composerFooter,
@@ -439,6 +440,7 @@ export function ChatPanel({
   /** 这一轮跑起来了 / 跑完了 / 跑挂了 —— 交给宿主去染左侧列表那个小圆点。
    *  组件自己不认识 store（宪法：模块只靠 props 通信），不传也照常能用。 */
   onStatus?: (s: "running" | "idle" | "error") => void;
+  onFirstPrompt?: (text: string) => void;
   /** 起手词点到了**别的大脑更拿手**的活（如作图/出片）时交回宿主 —— 本组件没有 engine 状态，
    *  切大脑是宿主的事。不传就退化成「填进自己的输入框」，组件仍自包含可用。 */
   onQuickPick?: (template: string, best: Best) => void;
@@ -927,8 +929,9 @@ export function ChatPanel({
       }
     }
     if (isClosingRef.current?.()) return;
+    if (!items.some((item) => item.kind === "text" && item.role === "user")) onFirstPrompt?.(text);
     await runTurn(prepared);
-  }, [input, runTurn, takeImages, restoreImages, t]);
+  }, [input, items, onFirstPrompt, runTurn, takeImages, restoreImages, t]);
 
   /**
    * 护照交接的第一轮：宿主投进来一段状态，这里发一次就够。

@@ -8591,6 +8591,7 @@ pub fn run() {
             tasks::list_tasks,
             tasks::upsert_task,
             tasks::rename_task,
+            tasks::record_task_activity,
             tasks::remove_task,
             chatstore::chat_archive_append,
             chatstore::chat_archive_load,

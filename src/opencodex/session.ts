@@ -14,7 +14,7 @@
  * 旧格式 id（`sess-<hash>-<n>` / `sess-tool-<tool>-<n>`）不迁移，原样可用：它们只是不透明字符串，
  * 谁也不解析数字后缀（`restoreTask` 里曾按数字后缀推进计数器，计数器没了，那段也就没了）。
  */
-import type { Task } from "./types";
+import type { Engine, Task } from "./types";
 
 /**
  * 后端 `chatstore.rs::archive_path` 把 sessionId 直接拼进文件名，只放行 `[A-Za-z0-9._-]`
@@ -72,4 +72,32 @@ export function isDurableSession(t: Pick<Task, "dir">): boolean {
  */
 export function diskTask(t: Task): Task {
   return t.status === "running" ? { ...t, status: "idle" } : t;
+}
+
+/** 只从用户的原始提问取标题，不把附加的图片描述、代码块或内部交接提示带到首页。 */
+export function promptTitle(prompt: string): string {
+  const clean = prompt.replace(/```[\s\S]*?(?:```|$)/g, " ").replace(/\s+/g, " ").trim();
+  const chars = Array.from(clean);
+  return chars.slice(0, 28).join("") + (chars.length > 28 ? "…" : "");
+}
+
+// 复用历史键名，按完整 id 定位，避免前缀相同的会话串档。
+export const legacyChatKey = (id: string) => "uking.chat." + id;
+export const panelChatKey = (taskId: string) => "uking.chatpanel." + taskId;
+export const chatEngineKey = (id: string) => "uking.lastChatEngine." + id;
+
+export function savedChatEngine(id: string): Engine {
+  try {
+    const engine = localStorage.getItem(chatEngineKey(id));
+    if (engine === "uking" || engine === "codex") return engine;
+  } catch { /* 隐私模式 */ }
+  return "claude";
+}
+
+/** 只记实际发送时的对话面板。启动、切页和终端进程不改变下次打开的对话。 */
+export function rememberChatEngine(id: string, engine: Engine) {
+  try {
+    if (engine === "claude") localStorage.removeItem(chatEngineKey(id));
+    else if (engine === "uking" || engine === "codex") localStorage.setItem(chatEngineKey(id), engine);
+  } catch { /* 存储不可用时，本轮仍由 sessionSaveBus 保活 */ }
 }
