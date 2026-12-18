@@ -1,0 +1,32 @@
+name: Verify candidate installation
+on:
+  push:
+    branches: [verify/installer-1.6.1]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          run-id: 50284334290
+          github-token: ${{ github.token }}
+      - name: Check NSIS installation and diagnostics
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:UKING_TEST_HOME = "$env:RUNNER_TEMP\sandbox"
+          $dest = 'C:\uking161'
+          $setup = (Resolve-Path '.\U-King-Setup.exe').Path
+          if ((Get-FileHash $setup).Hash -ne '455709c3ed5c35f1d53ec913c79be147229fc41fe1d51a90ec27d2953f1d020c') { throw 'setup hash mismatch' }
+          $p = Start-Process $setup -ArgumentList "/S /D=$dest" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "setup exit $($p.ExitCode)" }
+          $app = Join-Path $dest 'u-king-mini.exe'
+          if ((Get-FileHash $app).Hash -ne '4a04b042c69be6ed5002cbe9faff6fe77bf61b117320014f27a79d0d08b00816') { throw 'installed file mismatch' }
+          $p = Start-Process $app -ArgumentList '--feedback-test' -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "diagnostics exit $($p.ExitCode)" }
+          Write-Output 'Installed hash and feedback diagnostics passed'
