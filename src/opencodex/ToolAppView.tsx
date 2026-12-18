@@ -32,7 +32,7 @@ const OPENCLAW_GATEWAY_CMD = `openclaw gateway run --allow-unconfigured --port $
 // 网页版 URL 不再前端死写 token —— 真实 token 由后端 openclaw_webui_url 读 gateway 配置返回。
 // 历史 bug：死写 #token=uclaw，但 `--allow-unconfigured` 起的 gateway 用的是随机 token（且装了
 // ClawX 时 18789 是 ClawX 的网关 token=clawx-xxx）→ 都对不上 → 网页「认证不匹配」打不开。
-const OPENCLAW_WEBUI_FALLBACK = `http://127.0.0.1:${OPENCLAW_PORT}/#token=uclaw`;
+const OPENCLAW_WEBUI_FALLBACK = `http://127.0.0.1:${OPENCLAW_PORT}/`;
 const DSH_PORT = 3080;
 const DSH_WEB_URL = `http://127.0.0.1:${DSH_PORT}`;
 
@@ -235,7 +235,7 @@ export function ToolAppView({
     }
   };
 
-  // 用 gateway 真实 token 开网页（后端读配置；读不到回退 uclaw）。不再前端死写 token。
+  // 用 gateway 真实 token 开网页（后端读配置；读不到则不附带令牌）。不再前端死写 token。
   const openWebUI = async () => {
     const url = await invoke<string>("openclaw_webui_url").catch(() => OPENCLAW_WEBUI_FALLBACK);
     invoke("open_browser", { url, label: "browser-openclaw" }).catch((e) => onToast(String(e)));
@@ -246,7 +246,7 @@ export function ToolAppView({
   //  ① 端口被 ClawX 占着：ClawX 桌面版就是完整 OpenClaw（它的 token=clawx-xxx，和我们对不上）——
   //     别再开一个连不上的网页壳，直接把 ClawX 拉到前台，让客户用它（功能完全一样，还更好用）。
   //  ② 端口被我们之前起的 gateway 占着：用它**真实** token（后端读配置）开网页。
-  //  ③ 端口空闲：先把 token 钉成已知值（prepare_openclaw_home）再起 gateway，就绪后用真实 token 开。
+  //  ③ 端口空闲：检查配置并保留已有令牌（prepare_openclaw_home）再起 gateway，就绪后用真实 token 开。
   // 返回是否真的把命令跑起来了（不是「网页是否已就绪」——那只是锦上添花，见下方 ready 分支）。
   const launchOpenClawWebUI = async (): Promise<boolean> => {
     if (!termApi.current) {
@@ -270,8 +270,13 @@ export function ToolAppView({
       await openWebUI();
       return true;
     }
-    // 端口空闲：先钉好 token 再起 gateway（后端轮询 18789 就绪，通了立刻开网页，不固定等 6s）。
-    await invoke("prepare_openclaw_home").catch(() => {});
+    // 端口空闲：先检查配置再起 gateway（后端轮询 18789 就绪，通了立刻开网页，不固定等 6s）。
+    try {
+      await invoke("prepare_openclaw_home");
+    } catch (e) {
+      onToast(t("网关配置准备失败，已停止启动：{e}", { e: String(e) }));
+      return false;
+    }
     const r = await termApi.current.runCmd(OPENCLAW_GATEWAY_CMD);
     if (!r.ok) {
       onToast(

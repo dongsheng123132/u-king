@@ -2,8 +2,7 @@
 //!
 //! ## 链路
 //!
-//! 客户端（本模块） → POST `https://www.u-king.org/api/bug`（Vercel function）
-//! → 校验/限流/去重 → 在私有仓库 `dongsheng123132/u-king-mini` 建 Issue（label: bug-report）
+//! 客户端 → HTTPS 采集服务 → 校验、限流、去重 → 私有反馈仓库。
 //!
 //! ## 原则
 //!
@@ -208,36 +207,61 @@ fn send(kind: &str, summary: &str, detail: &str, shots: &[String], throttle: boo
         "shots": shots,
     });
 
-    let tmp = std::env::temp_dir().join(format!("uk-bugdump-{}.json", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec(&body).unwrap()).map_err(|e| e.to_string())?;
-    let data = format!("@{}", tmp.display());
+    let payload = serde_json::to_vec(&body).map_err(|_| "无法编码反馈内容")?;
+    post_report(REPORT_URLS, &payload, kind == "user_feedback")
+}
 
-    let mut last = String::new();
-    for url in REPORT_URLS {
-        let r = crate::installer::curl(&[
-            "-sS",
-            "-m",
-            "15",
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "-H",
-            concat!("x-uking-version: ", env!("CARGO_PKG_VERSION")),
-            "--data",
-            &data,
-            url,
-        ]);
-        match r {
-            Ok(_) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Ok(());
-            }
-            Err(e) => last = e,
+// 人工反馈不会在服务端去重。仅在确定尚未发送请求的情况下切换域名，
+// 避免共享 curl 的 .NET 重试在回包丢失时重复建单。正文走 stdin，不落盘。
+fn post_report(urls: &[&str], payload: &[u8], human: bool) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    for url in urls {
+        let mut command = crate::installer::base_command("curl");
+        command.arg("-q");
+        #[cfg(test)]
+        command.args(["--noproxy", "127.0.0.1"]);
+        let mut child = command
+            .args([
+                "--ssl-no-revoke", "-s", "-m", "15",
+                "-H", "Content-Type: application/json",
+                "-H", concat!("x-uking-version: ", env!("CARGO_PKG_VERSION")),
+                "--data-binary", "@-", "-w", "\n%{http_code}", url,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "无法启动系统 curl，请检查系统组件")?;
+        let written = child.stdin.take().is_some_and(|mut pipe| pipe.write_all(payload).is_ok());
+        let out = child.wait_with_output().map_err(|_| "未能确认提交结果")?;
+        match out.status.code() {
+            Some(0) if written => return check_receipt(&String::from_utf8_lossy(&out.stdout), human),
+            Some(5 | 6 | 7 | 35 | 60) => continue, // DNS、连接或 TLS 握手失败
+            _ => return Err("网络中断，无法确认是否已收到反馈，请勿连续提交".into()),
         }
     }
-    let _ = std::fs::remove_file(&tmp);
-    Err(last)
+    Err("无法连接反馈服务，请检查网络后重试".into())
+}
+
+fn check_receipt(response: &str, human: bool) -> Result<(), String> {
+    const INVALID: &str = "未收到有效的提交回执，请稍后再试";
+    let (body, status) = response.trim_end().rsplit_once('\n').ok_or(INVALID)?;
+    let code = status.parse::<u16>().map_err(|_| INVALID)?;
+    if !(200..300).contains(&code) {
+        return Err(format!("反馈服务暂未受理（HTTP {code}），请稍后再试"));
+    }
+    // 不把服务端原文带入提示或日志，避免泄漏诊断信息。
+    let receipt: serde_json::Value = serde_json::from_str(body).map_err(|_| INVALID)?;
+    let issue = receipt["issue"].as_u64().is_some_and(|n| n > 0);
+    let filtered = receipt["ignored"] == true || receipt["dedup"] == true;
+    let accepted = if filtered { !human } else { issue };
+    if receipt["ok"] == true && accepted {
+        Ok(())
+    } else {
+        Err(INVALID.into())
+    }
 }
 
 /// 用户**主动**反馈（技术支持页「一键提交」用）。与自动上报同一条链路（服务端建 Issue），
@@ -267,7 +291,7 @@ pub fn install_panic_hook() {
         //     （红线：metrics 只存，不负责脱敏，脱敏是调用方的事）。
         crate::crashlog::record("panic", "应用崩溃", &msg);
         crate::metrics::log_error("panic", None, &crate::feedback::desensitize(&msg));
-        // 同步快发（最多 5 秒），abort 前尽力送出
+        // 同步发送（每次连接最多 15 秒），abort 前尽力送出
         let _ = send_blocking_quick("panic", "应用崩溃", &msg);
         // 不再调用标准 default hook：它把 panic 信息写 stderr，写失败会**二次 panic**
         // （windows_subsystem=windows 下 stderr 常是已关闭的管道 → os error 232「管道正在被
@@ -448,6 +472,65 @@ fn throttle_allow(kind: &str, summary: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_curl_posts_once_even_when_the_server_returns_503() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/feedback", listener.local_addr().unwrap());
+        let sender = std::thread::spawn(move || post_report(&[&url, &url], b"demo", true));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut requests = 0;
+        while !sender.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "feedback request stalled");
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut input = BufReader::new(&stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(input.read_line(&mut headers).unwrap() > 0);
+            }
+            assert!(headers.starts_with("POST /feedback "));
+            let mut body = [0; 4];
+            input.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"demo");
+            stream.write_all(b"HTTP/1.1 503 Unavailable\r\nConnection: close\r\n\r\n{}").unwrap();
+            requests += 1;
+        }
+        assert!(sender.join().unwrap().unwrap_err().contains("503"));
+        assert_eq!(requests, 1);
+    }
+
+    #[test]
+    fn feedback_requires_a_created_issue_and_http_success() {
+        let valid = r#"{"ok":true,"issue":7}"#;
+        assert!(check_receipt(&format!("{valid}\r\n201\n"), true).is_ok());
+        for code in [301, 401, 429, 503] {
+            assert!(check_receipt(&format!("{valid}\n{code}"), true).is_err());
+        }
+        for body in [
+            "", "<html>login</html>", "{}", r#"{"ok":false,"issue":7}"#,
+            r#"{"ok":true}"#, r#"{"ok":true,"issue":0}"#, r#"{"ok":true,"issue":"7"}"#,
+            r#"{"ok":true,"issue":1.5}"#, r#"{"ok":true,"issue":-1}"#,
+        ] {
+            assert!(check_receipt(&format!("{body}\n200"), true).is_err());
+        }
+        for flag in ["ignored", "dedup"] {
+            let response = format!(r#"{{"ok":true,"{flag}":true}}"#) + "\n200";
+            assert!(check_receipt(&response, false).is_ok());
+            assert!(check_receipt(&response, true).is_err());
+        }
+        assert!(check_receipt(valid, true).is_err());
+        assert!(!check_receipt("private detail\n503", true).unwrap_err().contains("private"));
+    }
 
     #[test]
     fn title_keeps_head_log_keeps_tail() {

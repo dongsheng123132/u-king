@@ -1559,7 +1559,9 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                           {it.output && <pre className="mt-1 text-[11px] text-ink-2 bg-bg-0/60 rounded-lg px-2 py-1.5 overflow-x-auto max-h-40 whitespace-pre-wrap">{it.output}</pre>}
                         </div>
                       ) : (<div className="flex items-center gap-2 text-ink-2"><Loader2 size={13} className="animate-spin text-accent" /> {isImg ? t("正在作图：{prompt}", { prompt: it.prompt ?? "" }) : isVideo ? t("正在出片，约 1-3 分钟…") + (it.output ? ` ${it.output}` : "") : t("处理中…")}</div>))}
-                      {it.phase === "error" && <div className="text-danger-400 break-all">{it.name === "create_document" ? t("生成文件失败") : t(fileToolLabel[it.name] || it.name)}：{it.message}</div>}
+                      {it.phase === "error" && <div className="text-danger-400 break-all">{it.name === "create_document" ? t("生成文件失败") : t(fileToolLabel[it.name] || it.name)}：{it.name === "uking_action" && it.message?.startsWith("invalid_input")
+                        ? <details><summary>{t("助手传入的参数不符合要求，本次操作未执行")}</summary>{it.message}</details>
+                        : it.message}</div>}
                       {it.phase === "done" && (
                         isImg && dataUrl ? (
                           <div>

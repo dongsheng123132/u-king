@@ -497,18 +497,18 @@ mod tests {
         assert!(!embedded().groups.is_empty(), "embedded() 退化成空目录了 —— 内嵌 JSON 其实没解析成功");
     }
 
-    /// 2026-10-03 逐个实测的结论，钉死在内嵌目录里。2026-10-21 起目录只收 3 个国产对话模型
-    /// （海外贵档按用户口径默认不列）：收图的声明 image，deepseek-v4-pro 实测拒绝看图只声明 text。
+    /// 2026-12-15：按老板「客户打开 U-King 要看到 Astra 6.3」上 v6 目录 —— 10 个对话模型
+    /// （国产 6 + 海外旗舰 4，pricey 组恢复）；收图声明以 2026-12-15 实测为准。
     #[test]
-    fn embedded_encodes_the_2026_10_03_measurements() {
+    fn embedded_encodes_the_2026_12_15_v6_catalog() {
         let ids: Vec<&str> = embedded().groups.iter().flat_map(|g| g.items.iter()).map(|i| i.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["deepseek-flash", "deepseek-v4-pro", "kimi-k3"],
-            "目录就是这 3 个国产对话模型（海外贵档 2026-10-21 起默认不列），顺序即下拉顺序"
+            ["deepseek-flash", "deepseek-v4-pro", "kimi-k3", "glm-5.4", "MiniMax-M4", "qwen3.8-max-0902", "gpt-6.3-astra", "claude-fable-5-2", "gemini-4-neon", "grok-4.7"],
+            "目录 10 个对话模型（国产 6 + 海外旗舰 4），顺序即下拉顺序"
         );
-        for id in ["deepseek-flash", "kimi-k3"] {
-            assert!(accepts_image(id), "{id} 实测能看图，目录里必须声明 image");
+        for id in ["deepseek-flash", "kimi-k3", "glm-5.4", "MiniMax-M4", "qwen3.8-max-0902", "gpt-6.3-astra", "claude-fable-5-2", "gemini-4-neon", "grok-4.7"] {
+            assert!(accepts_image(id), "{id} 2026-12-15 实测能看图，目录里必须声明 image");
         }
         assert!(!accepts_image("deepseek-v4-pro"), "deepseek-v4-pro 实测回答「无法查看图片」，不许声明 image");
         // 目录外的模型：哪怕实测过能看图，也不替它声明（只回答目录里的）
@@ -519,7 +519,7 @@ mod tests {
             // 实测不能看图的 / 已下线的
             "qwen3.7-max", "glm-5.3", "gemini-3.5-flash",
         ] {
-            assert!(!ids.contains(&id), "{id} 不在这 3 个里");
+            assert!(!ids.contains(&id), "{id} 不在这 10 个里");
             assert!(!accepts_image(id), "{id} 不在目录里，不许声明 image");
         }
         assert_eq!(
@@ -527,25 +527,25 @@ mod tests {
             "目录默认一个字都不改：事故不是名字选错，而是客户端把名字当身份。修法是「整组登记 + 出口归一」，不是换名字（2026-11-24 会审结论）"
         );
         assert_eq!(embedded().strong, "deepseek-v4-pro");
-        // 海外贵档整组下架后，目录里不该再有 pricey 组
+        // 2026-12-15 按老板要求：海外旗舰重新进目录，单列 pricey 组
         let pricey: Vec<&str> = embedded().groups.iter().filter(|g| g.pricey).flat_map(|g| g.items.iter()).map(|i| i.id.as_str()).collect();
-        assert!(pricey.is_empty(), "海外贵档 2026-10-21 起默认不列，目录里不该再有 pricey 组: {pricey:?}");
+        assert_eq!(pricey, ["gpt-6.3-astra", "claude-fable-5-2", "gemini-4-neon", "grok-4.7"], "海外旗舰组必须是 pricey（U-Chat 折进「更多」）");
     }
 
-    /// 作图清单独立于对话清单：只有两个，不参与 `accepts_image`。
+    /// 作图清单独立于对话清单：3 个，不参与 `accepts_image`。
     #[test]
     fn embedded_image_models_are_separate_and_conservative() {
         let ids: Vec<&str> = embedded().image_models.iter().map(|m| m.id.as_str()).collect();
-        // 2.5 选 flare 不选 1k：2026-10-04 实测 2.5-1k 只走百度渠道、9/27 后再没成功过，flare 另有可用渠道。
-        assert_eq!(ids, ["gpt-image-2.6-1k", "gpt-image-2", "gpt-image-2.5-flare"]);
+        // 2026-12-15：退役 2.5-flare，换入 Gemini Nano Banana 3；只写实测过的 edits（nano 只测了文生图）。
+        assert_eq!(ids, ["gpt-image-2.6-1k", "gpt-image-2", "gemini-nano-banana-3"]);
         for id in &ids {
             assert!(!accepts_image(id), "{id} 是作图模型，不属于「对话模型收不收图」");
         }
         let by_id = |id: &str| embedded().image_models.iter().find(|m| m.id == id).cloned().unwrap();
         assert!(by_id("gpt-image-2.6-1k").edits, "2.6-1k 是已验证的改图默认模型（2026-11-21 实测 edits 200）");
         assert!(by_id("gpt-image-2").edits, "gpt-image-2 作为备用改图模型保留");
-        assert!(!by_id("gpt-image-2.5-flare").edits, "2.5 只实测了文生图，改图端点没测过，不许声明支持改图");
-        assert_eq!(by_id("gpt-image-2.5-flare").verified, "2026-10-04", "verified 只写真实测过的日期");
+        assert!(!by_id("gemini-nano-banana-3").edits, "nano-banana-3 只实测了文生图，改图端点没测过，不许声明支持改图");
+        assert_eq!(by_id("gemini-nano-banana-3").verified, "2026-12-15", "verified 只写真实测过的日期");
     }
 
     /// 同一个模型的其它写法都要能看图，并且都能归一到目录里那一条（存量会话可能钉着任一个）。
@@ -557,7 +557,7 @@ mod tests {
         }
         // 目录里**只留一条**（术语/选型仍只有一份真相源），别名不进目录。
         let ids: Vec<&str> = embedded().groups.iter().flat_map(|g| g.items.iter()).map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, vec!["deepseek-flash", "deepseek-v4-pro", "kimi-k3"], "别名单列会让下拉变噪音：{ids:?}");
+        assert_eq!(ids, vec!["deepseek-flash", "deepseek-v4-pro", "kimi-k3", "glm-5.4", "MiniMax-M4", "qwen3.8-max-0902", "gpt-6.3-astra", "claude-fable-5-2", "gemini-4-neon", "grok-4.7"], "别名单列会让下拉变噪音：{ids:?}");
         // 别家模型名一个字节都不许被改写
         assert_eq!(canonical("deepseek/deepseek-flash"), "deepseek/deepseek-flash");
         assert_eq!(canonical("kimi-k3"), "kimi-k3");

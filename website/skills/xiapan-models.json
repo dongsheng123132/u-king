@@ -1,7 +1,7 @@
 {
   "catalog": "xiapan-models",
-  "version": 5,
-  "updated": "2026-11-21",
+  "version": 6,
+  "updated": "2026-12-15",
   "default": "deepseek-flash",
   "strong": "deepseek-v4-pro",
   "groups": [
@@ -37,6 +37,82 @@
             "image"
           ],
           "verified": "2026-10-03"
+        },
+        {
+          "id": "glm-5.4",
+          "label": "GLM-5.4 · 智谱旗舰",
+          "desc": "智谱最新旗舰，长程编程、看界面截图写代码很强；日常也能用，性价比高。支持发图。",
+          "input": [
+            "text",
+            "image"
+          ],
+          "verified": "2026-12-15"
+        },
+        {
+          "id": "MiniMax-M4",
+          "label": "MiniMax M4 · 100 万上下文",
+          "desc": "MiniMax 旗舰推理模型，100 万上下文，适合代码、长文档和整库分析。支持发图。",
+          "input": [
+            "text",
+            "image"
+          ],
+          "verified": "2026-12-15"
+        },
+        {
+          "id": "qwen3.8-max-0902",
+          "label": "Qwen3.8 Max · 通义旗舰",
+          "desc": "阿里通义旗舰，综合能力强，长文与代码都稳。支持发图。",
+          "input": [
+            "text",
+            "image"
+          ],
+          "verified": "2026-12-15"
+        }
+      ]
+    },
+    {
+      "group": "海外旗舰",
+      "pricey": true,
+      "items": [
+        {
+          "id": "gpt-6.3-astra",
+          "label": "GPT-6.3 Astra · OpenAI 最新旗舰",
+          "desc": "OpenAI 最新旗舰（2026-12-12），复杂代码、推理和设计任务最强；比默认模型贵很多，日常别开。支持发图。",
+          "input": [
+            "text",
+            "image"
+          ],
+          "verified": "2026-12-15"
+        },
+        {
+          "id": "claude-fable-5-2",
+          "label": "Claude Fable 5.2 · Anthropic 旗舰",
+          "desc": "Anthropic 最新旗舰，长文、写作、代码和智能体强；价格高、响应偏慢。支持发图。",
+          "input": [
+            "text",
+            "image"
+          ],
+          "verified": "2026-12-15"
+        },
+        {
+          "id": "gemini-4-neon",
+          "label": "Gemini 4 Neon · 谷歌旗舰",
+          "desc": "谷歌最新推理旗舰，多模态和科研分析强；是平台最贵档之一，谨慎使用。支持发图。",
+          "input": [
+            "text",
+            "image"
+          ],
+          "verified": "2026-12-15"
+        },
+        {
+          "id": "grok-4.7",
+          "label": "Grok 4.7 · xAI 最新",
+          "desc": "xAI 最新模型，观点角度不同；有时会先想很久才出结果。支持发图。",
+          "input": [
+            "text",
+            "image"
+          ],
+          "verified": "2026-12-15"
         }
       ]
     }
@@ -58,11 +134,11 @@
       "verified": "2026-08-01"
     },
     {
-      "id": "gpt-image-2.5-flare",
-      "label": "GPT Image 2.5 · OpenAI",
-      "desc": "2.5 版。目前只用来画新图；要改图（带参考图）请用 2.6 或 2。",
+      "id": "gemini-nano-banana-3",
+      "label": "Gemini Nano Banana 3 · 谷歌作图",
+      "desc": "谷歌最新图片生成模型，擅长写实、海报和文字排版。",
       "edits": false,
-      "verified": "2026-10-04"
+      "verified": "2026-12-15"
     }
   ]
 }

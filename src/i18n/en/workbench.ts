@@ -233,6 +233,8 @@ export const workbench: Record<string, string> = {
   "已生成文件": "File created",
   "生成文件失败": "Could not create file",
   "确认已失效，请检查任务状态": "Approval expired. Check task status.",
+  "助手传入的参数不符合要求，本次操作未执行": "The assistant supplied invalid arguments. No action was taken.",
+  "网关配置准备失败，已停止启动：{e}": "Gateway configuration failed. Startup stopped: {e}",
   "管理 AI 工具": "Manage AI tools",
   "每步确认（最安全）": "Confirm each step (safest)",
   "自动（写文件自动·命令仍问）": "Auto (auto file writes · still asks for commands)",

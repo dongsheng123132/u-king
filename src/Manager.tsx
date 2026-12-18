@@ -12,6 +12,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { openOfficialPage, RIGHTS_URL } from "./officialPage";
 import { openRecharge } from "./lib/recharge";
 import {
   BarChart3,
@@ -2682,7 +2683,7 @@ export function Manager({
         <span className="text-ink-4">·</span>
         <button
           onClick={() => {
-            openUrl("https://u-claw.org.cn/rights.html").catch(() => {});
+            void openOfficialPage(RIGHTS_URL, flash);
           }}
           className="hover:text-ink-0 transition-colors"
         >

@@ -2,11 +2,11 @@
 export const feedback: Record<string, string> = {
   // 远程协助（Feedback.tsx 底部区块）
   "远程协助（需要时再开）": "Remote assistance (only when you need it)",
-  "两种方式：① 按网页说明运行诊断命令（查配置和日志最快）；② 让作者看到你的屏幕（界面点不动、弹窗看不懂时用）。":
-    "Two ways: ① run the diagnostic command from the web instructions (fastest for config and log issues); ② let the author see your screen (for when a button will not respond or a dialog makes no sense).",
-  "① 按网页说明运行诊断命令": "① Run the diagnostic command from the web instructions",
-  "装不上、报错说不清、截图看不出问题时，打开网页复制命令运行，再把结果发给作者。":
-    "When installation fails, an error is hard to describe, or screenshots do not explain it, open the webpage, copy and run its command, then send the result to the author.",
+  "请先提供脱敏的报错截图。需要进一步排查时，可选择远程命令协助或屏幕协助。":
+    "Start with a screenshot with private information removed. If needed, choose remote command or screen assistance.",
+  "① 临时授权远程执行命令": "① Temporarily allow remote commands",
+  "运行网页脚本会下载协助程序，允许远端在你的电脑上执行命令和读取文件。请先核实支持人员身份，确认操作范围后再决定是否开启。":
+    "The script downloads an agent that allows remote commands and file access. Verify the support contact and agree on the scope before enabling it.",
   "打开远程协助说明": "Open remote-assistance instructions",
   "两种方式：① 让作者跑命令排查（不用装东西，查配置/日志最快）；② 让作者看到你的屏幕（界面点不动、弹窗看不懂时用）。":
     "Two ways: ① let the author run commands (nothing to install — fastest for config/log issues); ② let the author see your screen (for when a button won't respond or a dialog makes no sense).",

@@ -6,7 +6,7 @@
  */
 import { useState } from "react";
 import { Check, CheckCircle2, ClipboardCopy, Copy, ExternalLink, FileText, Globe, KeyRound, Sparkles, Wallet } from "lucide-react";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openOfficialPage, RIGHTS_URL } from "./officialPage";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "./i18n";
 import type { DeviceKey } from "./lib/types";
@@ -398,7 +398,7 @@ export function Guide({
             void (async () => {
               let u = "https://u-claw.org.cn/uking/";
               try { u = await invoke<string>("resolve_site_url"); } catch { /* 保持 fallback */ }
-              openUrl(u).catch(() => {});
+              void openOfficialPage(u, onToast);
             })();
           }}
           className="inline-flex items-center gap-1.5 text-accent hover:text-ink-0"
@@ -408,7 +408,7 @@ export function Guide({
         <span className="text-ink-5">·</span>
         <button
           onClick={() => {
-            openUrl("https://u-claw.org.cn/rights.html").catch(() => {});
+            void openOfficialPage(RIGHTS_URL, onToast);
           }}
           className="inline-flex items-center gap-1.5 text-accent hover:text-ink-0"
         >

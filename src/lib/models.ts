@@ -193,8 +193,12 @@ export function codexProtocolHint(p: { id: string; builtin_recharge?: boolean })
 export function priceyModelHint(id: string): string | null {
   const m = (id || "").trim().toLowerCase();
   if (!m) return null;
-  // gpt-5.5 / 5.6 前沿系（sol / terra / luna …）—— 最烧钱的一档，正是把客户余额打穿的元凶
-  if (/^gpt-5\.[5-9]/.test(m) && !m.includes("mini")) {
+  // gpt-5.5 / 5.6 / 6.x 前沿系（sol / terra / luna / astra …）—— 最烧钱的一档，正是把客户余额打穿的元凶
+  // 2026-12-15：目录 v6 新增 gpt-6.3-astra / claude-fable-5-2 / gemini-4-neon / grok-4.7 海外旗舰组，一并给贵档提示（复用同一句，已有英文翻译）。
+  if ((/^gpt-5\.[5-9]/.test(m) || /^gpt-[6-9]([.-]|$)/.test(m)) && !m.includes("mini")) {
+    return "⚠️ 海外前沿旗舰，最费额度 —— 满上下文单次可能扣掉几块钱（约国产 DeepSeek 的几十倍），一天能烧掉上百元。日常强烈建议用 DeepSeek / 国产模型，确有需要再用它。";
+  }
+  if (/^claude-(opus|fable)/.test(m) || /^gemini-4-neon/.test(m) || /^grok-4\.[7-9]/.test(m)) {
     return "⚠️ 海外前沿旗舰，最费额度 —— 满上下文单次可能扣掉几块钱（约国产 DeepSeek 的几十倍），一天能烧掉上百元。日常强烈建议用 DeepSeek / 国产模型，确有需要再用它。";
   }
   // o 系推理模型（o1/o3/o4）也偏贵，给同款提示

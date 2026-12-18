@@ -495,7 +495,6 @@ pub fn submit_feedback(
 
     crate::report::report_feedback(&summary, &detail, shot_data)
         .map(|_| "反馈已提交，谢谢！我们会尽快查看。".to_string())
-        .map_err(|e| format!("提交失败（网络不通？可改用邮件反馈）：{e}"))
 }
 
 /// 打开日志所在文件夹（让用户手动把日志附到邮件里）。找不到则打开临时目录兜底。

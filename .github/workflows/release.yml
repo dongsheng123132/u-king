@@ -12,6 +12,7 @@ name: release
 on:
   push:
     tags: ['v*']
+    branches: ['candidate/v*']  # 候选分支仅构建，实机验收后手动发布同一产物。
   workflow_dispatch:
     inputs:
       tag:
@@ -63,6 +64,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
+          RELEASE_TAG=${RELEASE_TAG#candidate/}
           v_pkg=$(node -p "require('./package.json').version")
           v_tauri=$(node -p "require('./src-tauri/tauri.conf.json').version")
           v_cargo=$(grep -oE '^version = "[^"]+"' src-tauri/Cargo.toml | grep -oE '[0-9.]+')
@@ -96,6 +98,9 @@ jobs:
       #    Windows 签名 secret → 本 workflow 不需要配置签名凭据（未签名包会有 SmartScreen 提示，见 PR 遗留）。
       - name: Tauri 打包（NSIS 安装包）
         run: pnpm tauri build
+
+      - name: Windows 上报回执与重复提交回归测试
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib report::tests
 
       - name: 收集产物 + 生成 SHA256SUMS
         run: |
@@ -146,7 +151,19 @@ jobs:
           path: dist-windows/*
           retention-days: 14
 
+      - name: 避免覆盖已验收并发布的同名版本
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: softprops/action-gh-release@v2
+        if: (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && steps.existing.outputs.published != 'true'
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: U-King ${{ steps.vers.outputs.version }}

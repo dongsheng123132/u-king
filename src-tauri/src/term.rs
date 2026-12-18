@@ -742,7 +742,10 @@ fn validated_initial_command(command: Option<String>) -> Result<Option<String>, 
     match command {
         None => Ok(None),
         Some(cmd) if cmd.bytes().all(|b| b == b' ') => Ok(None),
-        Some(cmd) if validate_cmd(&cmd) => Ok(Some(cmd.trim().to_string())),
+        Some(cmd) if validate_cmd(&cmd) => {
+            crate::installer::check_claude_runtime(&cmd)?;
+            Ok(Some(cmd.trim().to_string()))
+        }
         Some(_) => Err("不允许的终端初始命令".into()),
     }
 }
@@ -1753,69 +1756,84 @@ pub async fn wait_port(port: u16, timeout_ms: u64) -> bool {
     .unwrap_or(false)
 }
 
-/// OpenClaw 网页版固定 token —— 起 gateway 前写进我们自己的 openclaw home，
-/// 让 `--allow-unconfigured` 用这个确定值而非随机生成，网页 URL 的 #token 才对得上。
-const OPENCLAW_TOKEN: &str = "uclaw";
-
-/// 起 gateway **之前**调用：确保我们自己的 openclaw home 存在，且 gateway token = 已知值。
-///
-/// 根因修复：`openclaw gateway run --allow-unconfigured`（OPENCLAW_HOME=~/.uking/openclaw）
-/// 在没有配置时会**随机生成** gateway token 写进 `~/.uking/openclaw/openclaw.json`，
-/// 而前端历史死写 `#token=uclaw` → token 对不上 → 网页「认证不匹配」打不开。
-/// 这里先把 token 钉成 uclaw（合并写入，保留 openclaw.json 其它字段），让起出来的 gateway
-/// 用确定 token。只在端口空闲、即将全新启动时调用（此刻无 live gateway 持旧 token，覆盖安全）。
+// Never reset an existing credential or replace an unreadable configuration.
 #[tauri::command]
 pub fn prepare_openclaw_home() -> Result<(), String> {
     let home = openclaw_home();
     std::fs::create_dir_all(&home).map_err(|e| format!("创建 openclaw 目录失败: {e}"))?;
-    let path = std::path::Path::new(&home).join("openclaw.json");
-    let mut root: serde_json::Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .filter(serde_json::Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}));
-    let obj = root.as_object_mut().unwrap();
-    let gw = obj
-        .entry("gateway")
-        .or_insert_with(|| serde_json::json!({ "mode": "local" }));
-    if !gw.is_object() {
-        *gw = serde_json::json!({ "mode": "local" });
+    prepare_gateway_config(&std::path::Path::new(&home).join("openclaw.json"))
+}
+
+fn prepare_gateway_config(path: &std::path::Path) -> Result<(), String> {
+    use serde_json::{json, Value};
+    let mut root: Value = match std::fs::read(path) {
+        Ok(data) => serde_json::from_slice(&data).map_err(|_| "openclaw.json 格式有误，已保留原文件")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(format!("读取 openclaw.json 失败: {e}")),
+    };
+    let original = root.clone();
+    let obj = root.as_object_mut().ok_or("openclaw.json 顶层应为对象")?;
+    let gw = obj.entry("gateway").or_insert_with(|| json!({}))
+        .as_object_mut().ok_or("openclaw.json 的 gateway 格式有误")?;
+    gw.entry("mode").or_insert_with(|| json!("local"));
+    let auth = gw.entry("auth").or_insert_with(|| json!({}))
+        .as_object_mut().ok_or("openclaw.json 的 gateway.auth 格式有误")?;
+    if auth.get("mode").is_none_or(|m| m == "token")
+        && !auth.contains_key("password")
+        && auth.get("token").is_none_or(|v| v.is_null() || v == "")
+    {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|_| "无法生成网关令牌")?;
+        auth.insert("token".into(), json!(blake3::hash(&bytes).to_hex().to_string()));
     }
-    let gwo = gw.as_object_mut().unwrap();
-    gwo.entry("mode").or_insert_with(|| serde_json::json!("local"));
-    let auth = gwo.entry("auth").or_insert_with(|| serde_json::json!({}));
-    if !auth.is_object() {
-        *auth = serde_json::json!({});
-    }
-    auth.as_object_mut()
-        .unwrap()
-        .insert("token".into(), serde_json::json!(OPENCLAW_TOKEN));
+    if root == original { return Ok(()); }
     let text = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化配置失败: {e}"))?;
-    crate::installer::write_openclaw_config(&path, text.as_bytes())
+    crate::installer::write_openclaw_config(path, text.as_bytes())
 }
 
-/// 读我们自己 openclaw home 里 gateway 的**真实** token（读不到回退 uclaw）。
-fn read_openclaw_token() -> String {
-    let path = std::path::Path::new(&openclaw_home()).join("openclaw.json");
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| {
-            v.get("gateway")?
-                .get("auth")?
-                .get("token")?
-                .as_str()
-                .map(str::to_string)
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| OPENCLAW_TOKEN.to_string())
-}
-
-/// OpenClaw 网页版 URL —— 用 gateway **真实** token 拼（不再前端死写 uclaw）。
-/// gateway 起好后调它：无论 openclaw 实际用了哪个 token（uclaw 或它自己生成的），都对得上。
 #[tauri::command]
 pub fn openclaw_webui_url() -> String {
-    format!("http://127.0.0.1:18789/#token={}", read_openclaw_token())
+    let path = std::path::Path::new(&openclaw_home()).join("openclaw.json");
+    let root = std::fs::read(path).ok().and_then(|s| serde_json::from_slice(&s).ok()).unwrap_or_default();
+    gateway_url(&root)
+}
+
+fn gateway_url(root: &serde_json::Value) -> String {
+    let base = "http://127.0.0.1:18789/";
+    let auth = &root["gateway"]["auth"];
+    if !auth["mode"].is_null() && auth["mode"] != "token" { return base.into(); }
+    let Some(token) = auth["token"].as_str().filter(|t| !t.is_empty()) else { return base.into() };
+    let encoded: String = tauri::Url::parse(base).map(|mut url| {
+        url.query_pairs_mut().append_pair("token", token);
+        url.query().unwrap_or_default().to_owned()
+    }).unwrap_or_default();
+    format!("{base}#{encoded}")
+}
+
+#[test]
+fn gateway_preserves_config_and_credentials() {
+    let dir = std::env::temp_dir().join(format!("uk-gateway-{}-{}", std::process::id(), getrandom::u64().unwrap()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("openclaw.json");
+    for invalid in ["{", "[]", r#"{"gateway":{"auth":42}}"#] {
+        std::fs::write(&path, invalid).unwrap();
+        assert!(prepare_gateway_config(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+    }
+    std::fs::remove_file(&path).unwrap();
+    prepare_gateway_config(&path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    prepare_gateway_config(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(gateway_url(&serde_json::from_slice(&bytes).unwrap()).contains("#token="));
+    let custom = serde_json::json!({"gateway":{"auth":{"token":"a&b"}},"models":{}});
+    std::fs::write(&path, custom.to_string()).unwrap();
+    prepare_gateway_config(&path).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["gateway"]["auth"], custom["gateway"]["auth"]);
+    assert_eq!(saved["models"], custom["models"]);
+    assert!(gateway_url(&saved).ends_with("#token=a%26b"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(test)]

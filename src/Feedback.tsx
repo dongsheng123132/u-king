@@ -14,6 +14,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { openOfficialPage } from "./officialPage";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Bug,
@@ -250,6 +251,7 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
       onToast(t("请先写一句你遇到的问题或建议"));
       return;
     }
+    setSent(null);
     setSubmitting(true);
     try {
       const msg = await invoke<string>("submit_feedback", {
@@ -417,7 +419,11 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
         </div>
         <textarea
           value={message}
-          onChange={(e) => setMessage(e.target.value)}
+          disabled={submitting}
+          onChange={(e) => {
+            setSent(null);
+            setMessage(e.target.value);
+          }}
           onPaste={onPaste}
           rows={5}
           placeholder={t("例如：装 Claude 一直失败 / 作图点了没反应 / 希望能加某个功能…（截图可以直接 Ctrl+V 粘贴进来）")}
@@ -549,14 +555,14 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
           <div className="space-y-3 mt-3">
           {/* 两条路各有各的适用场景，别让客户以为是重复功能。 */}
           <p className="text-[11px] text-ink-4 leading-relaxed">
-            {t("两种方式：① 按网页说明运行诊断命令（查配置和日志最快）；② 让作者看到你的屏幕（界面点不动、弹窗看不懂时用）。")}
+            {t("请先提供脱敏的报错截图。需要进一步排查时，可选择远程命令协助或屏幕协助。")}
           </p>
-          <h3 className="text-[12.5px] font-semibold text-ink-1">{t("① 按网页说明运行诊断命令")}</h3>
+          <h3 className="text-[12.5px] font-semibold text-ink-1">{t("① 临时授权远程执行命令")}</h3>
           <p className="text-[12px] text-ink-2 leading-relaxed">
-            {t("装不上、报错说不清、截图看不出问题时，打开网页复制命令运行，再把结果发给作者。")}
+            {t("运行网页脚本会下载协助程序，允许远端在你的电脑上执行命令和读取文件。请先核实支持人员身份，确认操作范围后再决定是否开启。")}
           </p>
           <button
-            onClick={() => openUrl("https://www.u-claw.org.cn/agent.html").catch(() => onToast(t("打开失败，请手动访问 {url}", { url: "https://www.u-claw.org.cn/agent.html" })))}
+            onClick={() => void openOfficialPage("https://www.u-claw.org.cn/agent.html", onToast)}
             className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg border border-accent/40 text-accent text-[13px] font-medium hover:bg-accent/[0.10]"
           >
             <ExternalLink size={14} /> {t("打开远程协助说明")}

@@ -14,6 +14,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { openOfficialPage } from "./officialPage";
 import { openRecharge } from "./lib/recharge";
 import type { DeviceKey, DriverStatus, EffectiveConfig } from "./lib/types";
 import {
@@ -1048,7 +1049,7 @@ export function App() {
                       void (async () => {
                         let u = "https://u-claw.org.cn/uking/";
                         try { u = await invoke<string>("resolve_site_url"); } catch { /* 保持 fallback */ }
-                        openUrl(u).catch(() => {});
+                        void openOfficialPage(u, flash);
                       })();
                     }}
           onOpenGithub={() => void openUrl(GITHUB_REPO_URL).catch(() => flash(tr("打开链接失败")))}

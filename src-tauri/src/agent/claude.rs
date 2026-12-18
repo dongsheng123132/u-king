@@ -329,6 +329,7 @@ fn run_turn(
     on_event: Channel<Value>,
 ) -> Result<(), String> {
     // 持槽后再读会话账本。上一轮持槽直到写完 sid，因此本轮只能看到已经提交的快照。
+    crate::installer::check_claude_runtime("claude")?;
     let session = turn_session(&task_id)?;
     let resume = session.stored.as_ref().map(|(sid, _)| sid.clone());
     let stored_model = session.stored.as_ref().and_then(|(_, model)| model.clone());

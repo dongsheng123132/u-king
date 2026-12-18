@@ -2826,6 +2826,44 @@ pub struct HermesBrowserStatus {
     pub suggestions: Vec<String>,
 }
 
+// Check the export itself so a stripped Windows image is handled too.
+#[cfg(windows)]
+fn has_pseudoconsole() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+        fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
+    }
+    let dll: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+    // SAFETY: both strings are nul-terminated, kernel32 remains loaded for process lifetime.
+    unsafe {
+        let module = GetModuleHandleW(dll.as_ptr());
+        !module.is_null() && !GetProcAddress(module, b"ClosePseudoConsole\0".as_ptr()).is_null()
+    }
+}
+
+pub(crate) fn check_claude_runtime(command: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    return check_claude_support(command, has_pseudoconsole);
+    #[cfg(not(windows))]
+    check_claude_support(command, || true)
+}
+
+fn check_claude_support(command: &str, supported: impl FnOnce() -> bool) -> Result<(), String> {
+    let exe = command.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+    if matches!(exe.as_str(), "claude" | "claude.exe" | "claude.cmd") && !supported() {
+        return Err("当前 Windows 缺少 Claude Code 需要的终端功能（ClosePseudoConsole）。请升级到 Windows 10 1809 或更高的完整系统，或先用内置轻助手。".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn claude_requires_pseudoconsole_only_for_claude() {
+    assert!(check_claude_support("Claude.exe --version", || false).is_err());
+    assert!(check_claude_support("claude", || true).is_ok());
+    assert!(check_claude_support("openclaw", || false).is_ok());
+}
+
 /// 跑 `<cmd> --version` 探测；带上便携 Node 的 PATH。
 fn probe(cmd: &str) -> CmdProbe {
     let line = format!("{cmd} --version");
@@ -4019,6 +4057,13 @@ fn install_tool_inner(
         }
     }
 
+    if tool_id == "claude-code" {
+        if let Err(msg) = check_claude_runtime("claude") {
+            on_log("error", &msg);
+            return blocked(tool_id, msg);
+        }
+    }
+
     // 磁盘空间预检（min_free_mb > 0 才查）：满盘时下载报错是天书，提前拦下来说人话
     if spec.min_free_mb > 0 {
         if let Some(free_mb) = temp_disk_free_mb() {
@@ -5071,6 +5116,7 @@ impl Drop for CliSmokeSandbox {
 /// 只覆盖目标 CLI 子进程的临时目录；不修改用户环境或数据库位置。
 /// MiMo 的 Bun/SQLite 在部分 Windows TEMP 上初始化失败，专用目录可绕过。
 pub(crate) fn tool_process_env(command: &str) -> Result<Vec<(&'static str, String)>, String> {
+    check_claude_runtime(command)?;
     #[cfg(windows)]
     if command.split_whitespace().next() == Some("mimo") {
         let temp = user_home_dir().join(".uking").join("tmp").join("mimo");
@@ -7526,7 +7572,7 @@ fn add_user_path(dir: &Path) -> Result<(), String> {
 // ============================================================
 
 #[cfg(windows)]
-fn base_command(program: &str) -> std::process::Command {
+pub(crate) fn base_command(program: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     // 系统自带工具一律绝对路径，不赌客户 PATH：真实客户机（pc-***）手动改坏
     // 机器级 PATH（C:\Windows\system32 → C:\;indows\system32）后，裸 curl/tar/cmd
@@ -7849,7 +7895,7 @@ pub fn ensure_pwsh(
 }
 
 #[cfg(not(windows))]
-fn base_command(program: &str) -> std::process::Command {
+pub(crate) fn base_command(program: &str) -> std::process::Command {
     std::process::Command::new(program)
 }
 

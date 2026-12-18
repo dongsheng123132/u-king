@@ -1,6 +1,6 @@
 [package]
 name = "u-king-mini"
-version = "1.6.0"
+version = "1.6.1"
 description = "U-King 简化版 (U 盘版) — 个人 AI 操作系统管家，原生托盘 + 一键装到本地 + 右键菜单"
 authors = ["U-King Team"]
 edition = "2021"
@@ -21,6 +21,7 @@ demo-uninstaller = []
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+getrandom = "0.3" # already linked transitively, for local gateway tokens
 tauri = { version = "2", features = ["tray-icon", "image-png", "protocol-asset"] }
 tauri-plugin-opener = "2"
 tauri-plugin-shell = "2"

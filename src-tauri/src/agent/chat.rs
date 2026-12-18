@@ -1354,6 +1354,7 @@ fn exec_uking_action(task_id: &str, args: &Value, mode: &str, headless: bool, em
         Some(v @ Value::Object(_)) => v.clone(),
         Some(other) => return format!("uking_action 的 input 必须是 JSON 对象（收到 {other}）"),
     };
+    normalize_read_input(&action_id, &mut input);
     // 模型生成的参数不代表用户同意。首轮必须交给动作核心判定，不能携带授权。
     if let Some(obj) = input.as_object_mut() { obj.remove("confirm"); }
     emit(json!({ "kind": "tool", "name": "uking_action", "phase": "start", "action": action_id }));
@@ -1403,6 +1404,41 @@ fn exec_uking_action(task_id: &str, args: &Value, mode: &str, headless: bool, em
     }
 }
 
+// Only repair unambiguous read calls. All other fields still go through strict validation.
+fn normalize_read_input(id: &str, input: &mut Value) {
+    let Some(obj) = input.as_object_mut() else { return };
+    let Some(name) = obj.get("name").and_then(Value::as_str) else { return };
+    match id {
+        // This action always returns the complete tool inventory, including the requested tool.
+        crate::actions::TOOL_INSPECT if name.eq_ignore_ascii_case("openclaw")
+            || name.eq_ignore_ascii_case("clawx") => {
+            obj.remove("name");
+        }
+        crate::actions::CLAWX_INSPECT if name.eq_ignore_ascii_case("clawx") => { obj.remove("name"); }
+        crate::actions::PROVIDER_EFFECTIVE if !obj.contains_key("target") => {
+            let target = name.to_string();
+            obj.remove("name");
+            obj.insert("target".into(), Value::String(target));
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn read_aliases_preserve_conflicts_and_write_validation() {
+    for (id, before, after) in [
+        (crate::actions::TOOL_INSPECT, json!({"name":"openclaw"}), json!({})),
+        (crate::actions::CLAWX_INSPECT, json!({"name":"ClawX"}), json!({})),
+        (crate::actions::PROVIDER_EFFECTIVE, json!({"name":"claude"}), json!({"target":"claude"})),
+        (crate::actions::PROVIDER_EFFECTIVE, json!({"name":"a","target":"b"}), json!({"name":"a","target":"b"})),
+        ("write", json!({"name":"a"}), json!({"name":"a"})),
+    ] {
+        let mut input = before;
+        normalize_read_input(id, &mut input);
+        assert_eq!(input, after);
+    }
+}
+
 /// 动作清单（活读动作表，不硬编码）——模型不确定有哪些动作时用。
 fn uking_action_manifest() -> String {
     let specs = crate::actions::list();
@@ -1411,6 +1447,10 @@ fn uking_action_manifest() -> String {
         if a.id == crate::actions::CREATOR_VIDEO_SUBMIT { continue; }
         let flag = if a.confirmation == "required" { "【写·需确认】" } else { "【读】" };
         out.push_str(&format!("{flag} {} —— {}\n", a.id, a.description));
+        if let Some(fields) = a.input_schema.as_ref().and_then(|s| s["properties"].as_object()) {
+            let keys = fields.keys().filter(|k| *k != "confirm").cloned().collect::<Vec<_>>();
+            out.push_str(&format!("input 仅接受 [{}]，无字段时传 {{}}\n", keys.join(", ")));
+        }
     }
     out
 }
