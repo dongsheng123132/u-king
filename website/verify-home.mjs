@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
@@ -70,9 +71,11 @@ async function check(browser, [lang, prefix, width, device, action]) {
     const file = new URL('./' + path.replace(/(^|\/)$/, '$1index.html'), import.meta.url);
     return existsSync(file) ? fileURLToPath(file) : null;
   }
-  await page.route('**/*', route => {
+  await page.route('**/*', async route => {
     const url = route.request().url();
     const path = local(url);
+    // On slow connections both manifests can queue behind the main image.
+    if (width === 320 && /\/(stable-)?version\.json$/.test(url)) await delay(5500);
     if (path) return route.fulfill({ path });
     errors.push(url);
     return route.abort();

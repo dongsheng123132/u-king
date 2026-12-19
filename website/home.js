@@ -128,10 +128,12 @@
   }
 
   // If a manifest is missing, the static download links and manifest link still work.
-  request(new URL('version.json', base), 'GET', 5000).then(data => {
+  // Background requests can queue behind the hero image on slow connections.
+  const manifestTimeout = 30000;
+  request(new URL('version.json', base), 'GET', manifestTimeout).then(data => {
     if (data?.version) all('[data-version]').forEach(el => { el.textContent = 'v' + data.version; });
   });
-  request(new URL('stable-version.json', base), 'GET', 5000).then(data => {
+  request(new URL('stable-version.json', base), 'GET', manifestTimeout).then(data => {
     if (!data?.version || !data.downloads) return;
     find('[data-stable-version]').textContent = 'v' + data.version;
     for (const link of all('[data-stable-file]')) {
