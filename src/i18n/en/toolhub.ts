@@ -10,6 +10,10 @@
  *  +「AI 设置」出口（后者复用中央字典已有的「AI 设置」键，这里不重复翻）。
  *  「使用工具自带账号」这一条从此不再被引用，同上一条一起留着不删。 */
 export const toolhub: Record<string, string> = {
+  "打开并检查 Google 登录": "Open to check Google sign-in",
+  "打开并检查配置": "Open to check settings",
+  "设备钱包余额 {bal}": "Device wallet balance {bal}",
+  "重新查询": "Check again",
   // ---- 升级失败 → 交维护助手（2026-10-21）----
   "升级失败？让 AI 修": "Upgrade failed? Let AI fix it",
   "升级失败时：把这台机器的脱敏现状交给维护助手，让 AI 接着排查（不含 Key）": "When an upgrade fails: hand a redacted snapshot of this machine to the Maintenance Assistant so AI can continue diagnosing (no keys included)",

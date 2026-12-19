@@ -23,7 +23,7 @@ function hasHistory(tasks: readonly Task[]) {
   return t.kind === "tool" || !!(t.name && t.name !== dirBasename(t.dir));
 }
 
-export function ResumeSession({ onEnter, showStart }: { onEnter: () => void; showStart: boolean }) {
+export function ResumeSession({ onEnter }: { onEnter: () => void }) {
   const { t: tr } = useI18n();
   const { state, activate, retryLoad } = useWorkbench();
   if (state.loadFailed) {
@@ -37,7 +37,6 @@ export function ResumeSession({ onEnter, showStart }: { onEnter: () => void; sho
   if (!state.loaded) return <div className="h-9" />;
   const active = state.tasks.find((t) => t.id === state.activeId);
   if (!active || !hasHistory(state.tasks)) {
-    if (!showStart) return null;
     return (
       <button onClick={onEnter} className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12px] font-semibold hover:bg-accent-600">
         <MessageSquare size={13} />{tr("一键开始对话")}

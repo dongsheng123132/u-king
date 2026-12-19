@@ -644,11 +644,15 @@ fn run_chat_with_run(run: ChatRun, call: ChatCall<'_>) -> Result<(), String> {
         tlog.enter("等模型回话");
         let result = stream_once(&Value::Array(msgs.clone()), &tools, &model, &api_key, &endpoint, &run, emit);
         if is_cancelled(&task_id) { break; }
-        let (tool_calls, api_err) = match result {
-            Ok(x) => x,
-            Err(e) => { tlog.finish("error", None); emit(json!({ "kind": "done", "status": "error", "message": e })); return Ok(()); }
+        let tool_calls = match result {
+            Ok((calls, None)) => calls,
+            Err(e) | Ok((_, Some(e))) => {
+                let done = json!({ "kind": "done", "status": "error", "message": e });
+                tlog.finish_done(&done, None);
+                emit(done);
+                return Ok(());
+            }
         };
-        if let Some(e) = api_err { tlog.finish("error", None); emit(json!({ "kind": "done", "status": "error", "message": e })); return Ok(()); }
         if tool_calls.is_empty() { tlog.finish("ok", None); emit(json!({ "kind": "done", "status": "ok" })); return Ok(()); }
         let tc_json: Vec<Value> = tool_calls.iter().map(|t| json!({ "id": t.id, "type": "function", "function": { "name": t.name, "arguments": t.args } })).collect();
         msgs.push(json!({ "role": "assistant", "content": Value::Null, "tool_calls": tc_json }));

@@ -1,5 +1,13 @@
 /** 英文覆盖字典 · App 壳（App.tsx）。key = 中文原文，value = English。 */
 export const app: Record<string, string> = {
+  "暂时无法查询设备钱包余额，请稍后重试。": "Unable to check your device wallet balance. Try again later.",
+  "设备钱包额度不足。可以充值，或在「AI 设置」中使用自己的账号。": "Your device wallet has insufficient credit. Top up or use your own account in AI Settings.",
+  "安装与配置": "Installation and setup",
+  "推荐安装只检查 Claude Code 和必要环境。可以使用已有账号，或选择模型服务。": "Recommended setup checks Claude Code and its prerequisites. Keep your existing account or choose a model provider.",
+  "余额暂不可用": "Balance unavailable",
+  "可能不足一次请求": "May not cover one request",
+  "设备钱包额度不足": "Insufficient device wallet balance",
+  "安装 Claude Code 和必要环境": "Install Claude Code and prerequisites",
   // 2026-10-22：工作台里余额为 0 时的充值提示条（不制造焦虑，只给动作）
   "内置额度还是 0：AI 现在不会回话。充值后立刻能用（¥20 起，¥1 = 50 万 tokens）。":
     "Built-in balance is still 0: the AI won't reply until you top up. It works right after (from ¥20; ¥1 = 500k tokens).",

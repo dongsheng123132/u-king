@@ -216,7 +216,8 @@ try {
   await resume.waitFor();
   assert.match(await resume.getAttribute("title"), /D:\/demo\/site/);
   await p.evaluate(() => window.finishDetection());
-  await p.getByText("全部就绪").waitFor();
+  await p.getByTestId("toolhub-tile").first().waitFor();
+  assert.equal(await p.getByText("全部就绪").count(), 0);
   await p.keyboard.press("Control+k");
   await input.fill("user1 ＣＯＤＥＸ");
   await p.getByRole("dialog").getByRole("option").click();
@@ -247,7 +248,7 @@ try {
   await many.close();
 
   const fresh = await fixture({ empty: true });
-  await fresh.getByText("自动补齐环境并装好推荐 AI").waitFor();
+  await fresh.getByTestId("toolhub-go-setup").waitFor();
   assert.equal(await fresh.getByTestId("resume-session").count(), 0);
   assert.equal(await fresh.evaluate(() => calls.includes("upsert_task")), false);
   await fresh.getByText("一键开始对话", { exact: true }).click();

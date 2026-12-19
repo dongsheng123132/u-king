@@ -8,8 +8,10 @@ const dist = path.resolve("dist");
 const browser = await chromium.launch({ channel: process.env.UKING_TEST_CHANNEL });
 const errors = [];
 
-async function install(id, target, existing, wallet = false) {
-  const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+async function fixture({ id, target, existing, wallet, mode }) {
+  const page = await browser.newPage({
+    ...(mode === "windows" ? { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" } : {}),
+    viewport: { width: 1100, height: 800 } });
   page.setDefaultTimeout(12000);
   page.on("pageerror", (err) => errors.push(err.message));
   await page.route("**/*", (route) => {
@@ -18,41 +20,70 @@ async function install(id, target, existing, wallet = false) {
     if (url.hostname !== "fixture.invalid" || !file.startsWith(dist + path.sep)) return route.abort();
     return route.fulfill({ path: file });
   });
-  await page.addInitScript(({ id, target, existing, wallet }) => {
+  await page.addInitScript(({ id, target, existing, wallet, mode }) => {
     localStorage.setItem("uking.lang", "zh");
     const yes = { found: true, version: "demo" };
     const no = { found: false };
     const call = window.writes = [];
-    let installed = false;
+    let installed = mode === "existing" || mode === "oauth" || mode === "official" || mode === "custom";
+    const home = mode?.startsWith("home");
+    if (home) installed = true;
+    let version = 0;
+    let active = mode === "official" ? { claude: "official" } : {};
+    let failOnce = ["retry", "rotate", "restore"].includes(mode);
+    const disconnected = mode === "offline";
     window.__TAURI_INTERNALS__ = {
       metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
       convertFileSrc: (p) => p, transformCallback: () => 1, plugins: {},
       invoke: async (cmd, args) => {
         switch (cmd) {
           case "list_tools": return [{ id, config_target: target, action: "install", name: id,
-            desc: "demo", target: id, installed, hidden: false, launch_mode: "embedded_pty",
+            desc: "demo", target: id, installed: mode && !home ? false : installed, hidden: false, launch_mode: "embedded_pty",
             launch_cmd: id === "antigravity-cli" ? "agy" : id }];
           case "install_tool":
-            installed = true;
+            installed = mode !== "skip";
             call.push(["install", args.toolId]);
-            return { ok: true, tool: args.toolId, version: "demo", attempts: 1 };
+            return { ok: installed, tool: args.toolId, version: "demo", attempts: 1 };
           case "detect_stack": return { git: yes, node: yes, npm: yes,
-            claude: existing && id !== "claude-code" ? yes : no, codex: existing && id !== "codex" ? yes : no,
+            claude: (installed || (existing && id !== "claude-code")) ? yes : no, codex: existing && id !== "codex" ? yes : no,
             codex_app: false, claude_desktop: false };
           case "get_env": return { platform: "windows", home_dir: "D:/demo", installed: true };
-          case "get_driver_status": return { active: {} };
-          case "get_device_key": return { key: "sk-demo", charged: true, balance: { text: "demo" } };
-          case "get_setup_state": return { step: "done" };
+          case "install_capability_tool": call.push(["env", args.id]); return "ok";
+          case "get_driver_status":
+            if (mode === "unknown") throw Error("offline");
+            return { active, state_version: window.changed ? "changed" : "v" + version,
+              claude_own_key: mode === "oauth", claude_base: mode === "custom" ? "https://example.com" : null,
+              codex_own_key: existing };
+          case "get_device_key":
+            if (mode === "rotate" && !failOnce) return { key: "sk-replaced", charged: true, balance: { text: "demo" } };
+            if (disconnected || mode === "home-offline" && !window.reconnected) return { key: "sk-demo", charged: false, balance: null };
+            return { key: "sk-demo", charged: true, balance: { text: "demo" } };
+          case "get_setup_state": return mode === "home-offline" ? { next_step: "recharge", hint: "stale" } : { next_step: "done" };
           case "list_providers": return [{ id: "official", name: "官方直连" },
-            ...(wallet ? [{ id: "xiapan", name: "Demo wallet", builtin_recharge: true, recommended: false }] : [])];
+            ...(wallet ? [{ id: "xiapan", name: "Demo wallet", anthropic_base: "https://example.com", builtin_recharge: true, recommended: false }] : [])];
           case "apply_provider":
             call.push(["apply", args.providerId, args.targets]);
             return {};
-          case "apply_xiapan_everywhere": case "test_provider":
-            call.push([cmd]);
+          case "test_provider":
+            call.push(["test", args.api]);
+            if (["switch", "stale"].includes(mode)) return { ok: false, error: "403 forbidden" };
+            return { ok: true, latency_ms: 2, reply: "demo" };
+          case "apply_xiapan_everywhere":
+            call.push([cmd, args.targets]);
             return {};
           case "action_run": return { ok: true, data: { handoffs: [] } };
-          case "action_parity_call": return { ok: true, result: { packs: [] } };
+          case "action_parity_call": {
+            const { action_id: action, input, confirmed } = args.request;
+            if (action !== "runtime.driver.apply") return { ok: true, result: { packs: [] } };
+            if (!confirmed || input.expected_state_version !== "v" + version || window.changed) {
+              call.push(["conflict"]);
+              return { ok: false, error: { message: "conflict" } };
+            }
+            call.push(["apply", input.provider_id, input.targets]);
+            if (failOnce) { failOnce = false; return { ok: false, error: { message: "demo" } }; }
+            active = { claude: input.provider_id };
+            return { ok: true, result: { applied: {}, state_version: "v" + ++version } };
+          }
           default:
             if (cmd.startsWith("plugin:event|")) return 1;
             if (cmd.startsWith("list_") || cmd === "chat_archived_list") return [];
@@ -61,12 +92,18 @@ async function install(id, target, existing, wallet = false) {
       },
     };
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => Promise.resolve() };
-  }, { id, target, existing, wallet });
+  }, { id, target, existing, wallet, mode });
+  await page.goto("https://fixture.invalid/");
+  return page;
+}
+
+async function install(id, target, existing, wallet = false) {
+  const page = await fixture({ id, target, existing, wallet });
   try {
-    await page.goto("https://fixture.invalid/");
     await page.getByTestId("toolhub-tile").first().click();
     await page.getByTestId("toolhub-install-btn").first().click();
-    await page.getByRole("button", { name: /^安装 (pi|Antigravity|Hermes|Claude Code|Codex)/i }).first().click();
+    const names = { pi: "pi", "antigravity-cli": "Antigravity CLI（agy）", hermes: "Hermes Agent", "claude-code": "Claude Code CLI", codex: "Codex CLI" };
+    await page.getByRole("button", { name: `安装 ${names[id]}`, exact: true }).click();
     const official = page.getByRole("button", { name: "还原官方直连", exact: true });
     const done = page.getByText(/所选软件安装流程已结束/);
     await official.or(done).first().waitFor();
@@ -89,7 +126,97 @@ async function install(id, target, existing, wallet = false) {
   }
 }
 
+async function recommended(mode) {
+  const page = await fixture({ id: "claude-code", target: "claude", existing: true, wallet: true, mode });
+  const button = (name) => page.getByRole("button", { name }).first();
+  const preinstalled = ["existing", "oauth", "official", "custom"].includes(mode);
+  const expected = preinstalled ? [] : [["install", "claude-code"]];
+  if (mode === "windows") expected.push(...["windows-terminal", "pwsh", "git"].map((id) => ["env", id]));
+  const writes = () => page.evaluate(() => window.writes);
+  try {
+    // The stack may find an existing CLI that was missed by the initial tool list.
+    await page.getByTestId("toolhub-go-setup").click();
+    if (mode === "skip") await button(/跳过它/).click();
+    await page.waitForFunction(() => window.writes.some(([kind]) => !["install", "env"].includes(kind))
+      || /Demo wallet|保留现有|未检测到可用|无法确认 Claude Code/.test(document.body.innerText));
+    assert.deepEqual(await writes(), expected, mode + " must not write or test automatically");
+    if (mode === "skip") await page.getByText(/未检测到可用/).first().waitFor();
+    else if (mode === "unknown") await page.getByText(/无法确认 Claude Code/).first().waitFor();
+    else if (["oauth", "official", "custom"].includes(mode)) await page.getByText(/保留现有/).first().waitFor();
+    else if (mode === "cancel") {
+      await button(/暂不配置/).click();
+      await button(/去「我的 AI」启动工具/).waitFor();
+    } else if (mode === "restore") {
+      await button(/还原官方直连/).click();
+      await button(/^重新验证$/).click();
+      await page.getByText(/已为 Claude Code 还原官方直连/).waitFor();
+      expected.push(["apply", "official", ["claude"]], ["apply", "official", ["claude"]]);
+    } else {
+      await button(/Demo wallet/).click();
+      if (mode === "offline") {
+        await page.getByText(/暂时无法查询设备钱包余额/).first().waitFor();
+        assert.equal(await button(/去充值/).count(), 0);
+      } else {
+        await button(/用内置 Key/).click();
+        expected.push(["apply", "xiapan", ["claude"]]);
+        if (mode === "rotate") {
+          await button(/^重新验证$/).click();
+          await page.getByText(/设备钱包已变更/).waitFor();
+        } else if (mode === "switch" || mode === "stale") {
+          expected.push(["test", "anthropic"]);
+          await button(/换一个驱动/).click();
+          if (mode === "stale") await page.evaluate(() => { window.changed = true; });
+          await button(/还原官方直连/).click();
+          if (mode === "stale") {
+            await page.getByText(/检测到设置已变化/).waitFor();
+          } else {
+            await page.getByText(/已为 Claude Code 还原官方直连/).waitFor();
+            expected.push(["apply", "official", ["claude"]]);
+          }
+        } else {
+          if (mode === "retry") {
+            await button(/^重新验证$/).click();
+            expected.push(["apply", "xiapan", ["claude"]]);
+          }
+          await page.getByText(/连通测试通过/).waitFor();
+          expected.push(["test", "anthropic"]);
+        }
+      }
+    }
+    assert.deepEqual(await writes(), expected);
+    console.log("passed recommended", mode);
+  } finally { await page.close(); }
+}
+
+async function home(id, target, mode = "home") {
+  const page = await fixture({ id, target, mode, existing: true, wallet: true });
+  try {
+    await page.getByTestId("toolhub-tile").first().waitFor();
+    await page.getByTestId("toolhub-start").getByText("一键开始对话").waitFor();
+    assert.equal(await page.getByText("全部就绪").count(), 0);
+    assert.equal(await page.getByTestId("toolhub-go-setup").count(), id === "uu-remote" ? 1 : 0);
+    if (id === "antigravity-cli") await page.getByText("打开并检查 Google 登录").waitFor();
+    if (id === "pi") await page.getByText("打开并检查配置").waitFor();
+    if (mode === "home-offline") {
+      const wallet = page.getByTestId("toolhub-wallet");
+      await wallet.getByText("余额暂不可用").waitFor();
+      assert.equal(await page.getByText("stale").count(), 0);
+      assert.equal(await wallet.getByText("充值").count(), 0);
+      await page.evaluate(() => { window.reconnected = true; });
+      await wallet.getByText("重新查询").click();
+      await wallet.getByText(/设备钱包余额 demo/).waitFor();
+    }
+    assert.deepEqual(await page.evaluate(() => window.writes), []);
+    console.log("passed home", id, mode);
+  } finally { await page.close(); }
+}
+
 try {
+  await home("uu-remote", null);
+  await home("antigravity-cli", null);
+  await home("pi", "pi");
+  await home("claude-code", "claude", "home-offline");
+  for (const mode of ["windows", "rotate", "restore", "switch", "stale", "clean", "existing", "oauth", "official", "custom", "skip", "unknown", "cancel", "offline", "retry"]) await recommended(mode);
   for (const existing of [false, true]) {
     for (const [id, target] of [["pi", "pi"], ["antigravity-cli", null], ["hermes", "hermes"], ["claude-code", "claude"], ["codex", "codex"]]) {
       await install(id, target, existing);

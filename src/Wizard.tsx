@@ -94,8 +94,6 @@ type TestResult = {
 
 type Balance = { tokens: number; cny?: number; text: string };
 
-const short = (k: string) => (k.length > 16 ? `${k.slice(0, 10)}…${k.slice(-4)}` : k);
-
 /** 把原始错误串按关键词归因成一句人话（返回值是中文，经调用方 t() 翻译，跟其它文案同口径）。
  *  原始 err 不丢 —— 调用方仍要把完整 err 拼在归因句之后，这里只是加一句「大概是啥」。 */
 function humanizeErr(err: string): string {
@@ -241,16 +239,15 @@ export function Wizard({
     installed: string[]; // 本轮装成功 + 原本就有的
     provider: ProviderPreset | null;
     apiKey: string;
-    deviceKey: DeviceKey | null; // 设备指纹内置 Key
+    deviceKey: DeviceKey | null; // 本次选择的设备钱包
     usingDeviceWallet: boolean; // 当前凭据是否来自本机设备钱包（自填 Key 为 false，绝不误覆盖或误导去设备钱包充值）
+    recommendedVersion: string | null; // 推荐安装时读取或由本次写入返回的配置版本
     configApplied: boolean; // 本轮必需工具的驱动配置是否已确认写入成功（未写成功时重验必须先重写配置，绝不直接测接口或跳工作台）
-    lastApplyMode: "install_all" | "provider" | null; // 记录上一次配置写入动作，重试时严格沿原路径重试，绝不擅自切回设备钱包
     testTargets: string[] | null; // 本轮实际已写入配置、应执行连通实测的目标（保留自有账号的工具不纳入虾盘云实测）
     lastLog: string[]; // 全量安装日志（AI 诊断上下文）
     onChoice: ((v: string) => void) | null;
     onKey: ((k: string) => void) | null;
     logMsgId: number | null;
-    installAllThenXiapan: boolean; // 「一键全安装」流程：队列装完后自动接虾盘云 + 送进 U-Workspace
   }>({
     detect: null,
     queue: [],
@@ -259,14 +256,13 @@ export function Wizard({
     apiKey: "",
     deviceKey: null,
     usingDeviceWallet: false,
+    recommendedVersion: null,
     configApplied: false,
-    lastApplyMode: null,
     testTargets: null,
     lastLog: [],
     onChoice: null,
     onKey: null,
     logMsgId: null,
-    installAllThenXiapan: false,
   });
 
   const listRef = useRef<HTMLDivElement>(null);
@@ -381,92 +377,18 @@ export function Wizard({
       pushUser(t("安装所选软件：{list}", { list: ids.map((id) => TOOL_NAMES[id]).join("、") }));
       return installQueue();
     }
-    // 「一键全安装」：客户点首屏大按钮进来，不再逐个问，直接排队装好 Claude Code 和
-    // 必要环境（不是真的把工具市场里所有可装工具都装一遍，见下方 preselect === "all" 的队列）。
-    //
-    // 顺序定调（0.9.85 改）：**Claude Code 排第一，ClawX 退出默认队列**。
-    // 此前（v0.9.7）是反过来的 —— ClawX 当「主力工具」抢在最前面装 261MB。改的理由：
-    //   ① 主交互面已经是 U-Workspace（对话 + 终端 + 作图都在 U-King 内），ClawX 是第二个
-    //      对话壳，两个入口让小白二选一犯懵，还多一份配置面（clawx-providers.json）；
-    //   ② ClawX 装完必须重启才吃配置、首启还要过一道「允许访问网络」，是老售后重灾区；
-    //   ③ 261MB 卡在第一步，慢网客户还没见到任何能用的东西就先等十几分钟。
-    // **不是删功能**：ClawX 的安装/检测/切驱动能力一个没动，「进阶 / App 版」页仍可手动装，
-    // 存量已装的客户升级上来照常识别、照常切驱动。
-    // ★ 2026-08-05 定案：**主推四件 = Claude Code / Hermes / Codex CLI / pi**，
-    // ClawX 备选（不主推不主装，在「进阶 / App 版」页可装 —— 它的独有价值是
-    // 图形界面 + 微信等 IM 接入）。qwen / crush / opencode / openclaw CLI 已撤出露出面
-    // （能力全保留、已装的照配，只是不再推荐；判据见 apps.ts 各自的 hidden 注释）。
-    //
-    // 🔴 **「主推」≠「默认装」，别把这两个数对不上当成 bug**：主推四件说的是
-    // Dock 里露出、点了能一键装；这里的默认装队列仍是**三件套**（Claude Code / pi / Hermes），
-    // Codex 要用户自己点。理由是下面那条「能力不重叠」—— 默认装每多一件，客户就多等一程，
-    // 而 Codex 是全场最慢的一个（实测 35~52s，pi 7.1s / claude 9.6s），不值得挡在首次体验前面。
-    // ★ 2026-08-03：一键装从「5 个」收窄到**三件套**（Claude Code / pi / Hermes）。
-    //
-    // 收窄的判据不是"少就是好"，是**能力不重叠**：claude 是能力天花板、pi 同样的模型只花
-    // 1/5 的钱（实测同任务上下文 5,000 vs 24,300 token）、Hermes 是唯一有内置记忆的
-    //（MEMORY.md/USER.md 常开）。Codex / OpenClaw / Qwen / Crush / OpenCode 一个都没删，
-    // 只是不再默认装 —— 工具市场里随时可装，切驱动、竞技场跑分照旧。
-    //
-    // 🔴 **claude-code 必须排第一**：客户等的是"能开始干活"，不是"全部装完"。第一个装完
-    // 他就能进 U-Workspace 说话了，后面两个慢慢补。把最脆的（Hermes 是 pip 系，装机失败
-    // 重灾区）排最后，正是为了不让它挡住前面已经能用的东西。
+    // 推荐安装只包含 Claude Code 和 Windows 终端环境。配置范围独立于依赖队列。
     if (preselect === "all") {
-      const queue: string[] = [];
-      if (!detect.claude.found) queue.push("claude-code");
-      // ★ 环境地基（2026-08-03 定，`env:` 前缀分流到工具箱的 winget 安装）：
-      //   · Windows Terminal —— pc-***「满屏乱码」的真因就是它没装（**不是** PowerShell 版本低）。
-      //     装上这条客诉直接消失，比在建议引擎里提示他自己去装有效得多。
-      //   · PowerShell 7 —— 只有 5.1 时默认 GBK 输出，AI 判断不了命令成没成就会反复重试，
-      //     这笔 token 和时间的损耗不出现在任何报错统计里。
-      //   · git —— 缺了它 Claude Code 的 Bash 工具基本就废了（pc-*** 实锤）。
-      // 便携 Node / Python 不在这儿：它们由 skill 的 ensure_node / ensure_python 按需自动装，
-      // 排进来会重复装一遍。排在两件套**后面**：环境是体验，能不能干活先解决。
-      // Hermes **已移出默认队列**（见下方那段判据）。工具市场里随时可装。
-      // 前三个是「终端能不能好好说话」，后两个是**技能包的硬依赖** ——
-      // 不预装的话，llms.txt 里写着能做的事有两件当场就是空头支票：
-      //   · LibreOffice → `uking-pdf`「导出 PDF」整条废，老 .doc 预览也看不了
-      //   · ffmpeg      → `uking-aigc` 的视频拼接 / 一键成片废（出单条视频不受影响）
-      // 体积确实大（LibreOffice ~350MB、ffmpeg ~100MB），所以**排在最后、且走的是
-      // env: 那条不挡路的短路径**：装不上就跳过，客户该干的活一件都不耽误。
-      //   · MarkItDown → `uking-office-read` 的首选内核。办公九成场景是「我有一份文件，帮我…」，
-      //     读不了文件能力就断在第一步。**只装 [docx,pdf,pptx,xlsx] 四个转换器（≈65MB），
-      //     不要 [all]**（会拖进 pandas+numpy 91MB 和 azure/youtube/语音转写，办公一个都用不上）。
-      //     缺了不致命：read-doc.py 还有 pandoc 兜底，只是多付 33% token、表格差一截。
-      // 🔴 LibreOffice **撤出默认装**（我几小时前刚把它加进来，理由已经不成立了）：
-      // 当时的判据是「不装则 uking-pdf 整条废」。但 uking-pdf 随后改成了两条引擎 ——
-      // `.md`/`.html` 走系统自带的 Edge headless（**零安装、0.39s、中文可搜索**），
-      // 只有 Office 文档转 PDF 才要 LibreOffice，而技能自己就写着「AI 写完的报告九成是
-      // Markdown，优先走零安装那条」。为一个低频场景给每台客户机装 400MB 不划算，
-      // 何况客户机上大多已有 WPS/Office 能自己导 PDF。改成用到时再提示装（工具箱里一直都在）。
-      /* 🔴 **默认队列的判据是「claude 跑得起来」，不是「什么都装上」**（2026-08-18 用户定：
-         「ffmpeg 是必须的吗，markit 必须吗，以 claude 跑起来为基准才是对的」）。按这条重收：
-
-           留下  env:git            —— Claude Code 的 Bash 工具没它基本就废（pc-*** 实锤）
-           留下  env:windows-terminal / env:pwsh
-                                    —— 治的是**乱码**（pc-*** 的真因就是 Terminal 没装）和
-                                       PowerShell 5.1 的 GBK 输出让 AI 判断不了命令成没成、
-                                       反复重试烧 token。都是 winget 轻量装，不是百 MB 级。
-           **移出** env:ffmpeg      —— ~100MB，只服务 uking-aigc 的视频拼接
-           **移出** env:markitdown  —— ~65MB，只服务 uking-office-read 的首选内核
-           **移出** hermes          —— 第二个 AI，claude 跑起来不需要它
-
-         移出的三个**不是删掉**：工具市场里一直都在，用到时再装（同 LibreOffice 那次的处理，
-         理由一模一样 —— 为低频场景给每台客户机预装几百 MB 不划算）。
-         🔴 移出 hermes 是我按这条判据推的，比用户点名的多一个，理由：它是 pip 系、
-         装机失败重灾区（pc-*** 中文用户名那条就是它），而**装机失败占全部 bug 的 49%**。
-         把它从「新机第一次」这条路上挪走，直接降低首装失败率。要它回来说一声。 */
+      const queue = detect.claude.found ? [] : ["claude-code"];
       if (IS_WINDOWS) queue.push("env:windows-terminal", "env:pwsh", "env:git");
+      pushUser(t("安装 Claude Code 和必要环境"));
       push({
         role: "uking",
-        text:
-          t("好嘞，开始装 👇 只装「让 Claude Code 真能干活」必需的那几样：Claude Code 本体 + 终端环境。") +
-          t("全程走国内加速 + 自动验证修复。装完自动接好虾盘云驱动，并当场自检一遍能不能用。"),
+        text: IS_WINDOWS
+          ? t("检查 Claude Code、Windows Terminal、PowerShell 7 和 Git。只为 Claude Code 选择模型服务。")
+          : t("检查 Claude Code。保留已有账号和模型设置。"),
       });
-      pushUser(t("一键全安装"));
       ctx.current.queue = queue;
-      ctx.current.installAllThenXiapan = true;
-      // 队列结束自动走 finishInstallAll 接虾盘云 + 送进 U-Workspace。
       return installQueue();
     }
 
@@ -987,11 +909,9 @@ export function Wizard({
         }
       }
     }
-    // 「一键全安装」：队列装完后自动接虾盘云 + 铺技能包，不再让用户手动选驱动。
-    // （原注释写着「弹 ClawX 下载」—— 那是 0.9.85 之前的流程，ClawX 早已移出默认队列，
-    //   finishInstallAll 里一个字都没有。留着会让人以为这里还在推 261MB 的下载。）
-    if (ctx.current.installAllThenXiapan) {
-      return finishInstallAll();
+    if (preselect === "all") {
+      if (!(await checkRecommendedTarget())) return;
+      return pickDriver();
     }
     if (Array.isArray(preselect) || targetsFromInstalled().length === 0) {
       push({ role: "uking", text: t("所选软件安装流程已结束。请在「我的 AI」中启动；支持的工具可换模型或充值，需要账号的工具在首次启动时登录。") });
@@ -1022,139 +942,60 @@ export function Wizard({
         text: error
           ? t("DSH 已安装，但虾盘云自动配置失败：{error}。可在「我的 AI → DeepSeek Harness」右侧重试。", { error })
           : t("DSH 已接入虾盘云，可以在「我的 AI」中打开。") +
-            (dk?.charged
-              ? t("（内置 Key 余额 {bal}）", { bal: dk.balance?.text ?? "" })
-              : t("（内置 Key 余额为 0，使用前到「AI 设置」充值即可）")),
+            (dk?.balance ? t("（设备钱包余额 {bal}）", { bal: dk.balance.text }) : t("暂时无法查询设备钱包余额，请稍后重试。")),
       });
       return finish();
     }
     return pickDriver();
   }
 
-  /* ClawX 的静默安装步骤（installClawXStep）已从「一键全安装」删除（0.9.85）——
-   * 同一份能力在 App.tsx 的工具卡片点击路径里有更完整的一份（下载进度 + 失败回退图文教程 +
-   * 装完不擅自切驱动），客户从「进阶 / App 版」或工具卡片点它照样能装。留两份只会漂移。 */
-
-  /** 「一键全安装」收尾：用设备内置 Key 一次把虾盘云接进全部已装工具，
-   *  并复用同一套连通实测 + 余额不足充值重验闭环（绝不吞掉配置错误、绝不跳过默认入口 Claude 或实测直接送工作台）。 */
-  async function finishInstallAll(): Promise<void> {
-    push({ role: "uking", text: t("工具都装好了，正在自动接入虾盘云驱动（用本机专属 Key，无需配置）…") });
-    ctx.current.configApplied = false;
-    ctx.current.lastApplyMode = "install_all";
-    ctx.current.testTargets = null;
+  // 推荐安装和重试都只检查 Claude。安装成功、账号归属、连接验证是三件不同的事。
+  async function checkRecommendedTarget(): Promise<boolean> {
     setBusy(true);
-    let applyErr: string | null = null;
-    const applied = await invoke<{
-      configured: string[];
-      configured_ids?: string[];
-      skipped: string[];
-      skipped_ids?: string[];
-      preserved_ids?: string[];
-      clawx_needs_restart: boolean;
-    }>("apply_xiapan_everywhere", { providerId: "xiapan", apiKey: null, model: null }).catch((e) => {
-      applyErr = String(e);
-      return null;
-    });
-    const [dk, list, det] = await Promise.all([
-      invoke<DeviceKey>("get_device_key").catch(() => null),
-      invoke<ProviderPreset[]>("list_providers").catch(() => [] as ProviderPreset[]),
+    const [det, driver] = await Promise.all([
       invoke<StackDetect>("detect_stack").catch(() => null),
+      invoke<DriverStatus & { state_version: string }>("get_driver_status").catch(() => null),
     ]);
     setBusy(false);
-    if (det) ctx.current.detect = det;
-    const xp = list.find((x) => x.builtin_recharge || x.id === "xiapan") ?? null;
-    if (xp) {
-      ctx.current.provider = xp;
-      setActiveProvider(xp);
+    if (!det?.claude?.found || !ctx.current.installed.includes("claude-code")) {
+      push({ role: "uking", text: t("未检测到可用的 Claude Code（上一步安装可能被跳过或未完成），暂时无法进入工作台。请先重试安装后再验证。") });
+      return false;
     }
-    if (dk) {
-      ctx.current.deviceKey = dk;
-      ctx.current.apiKey = dk.key;
+    const expected = ctx.current.recommendedVersion;
+    if (!driver?.active || typeof driver.claude_own_key !== "boolean" || !driver.state_version) {
+      push({ role: "uking", text: t("无法确认 Claude Code 的账号和模型设置。请在「我的 AI」重新检查。") });
+    } else if (expected !== null && expected !== driver.state_version) {
+      push({ role: "uking", text: t("检测到设置已变化，已停止操作。请在「我的 AI」确认当前配置。") });
+    } else if (expected === null && (driver.claude_own_key || driver.claude_model || targetConfigured(["claude"], driver))) {
+      push({ role: "uking", text: t("Claude Code 已安装。保留现有账号和模型设置，未发起测试请求。") });
+    } else {
+      ctx.current.recommendedVersion = driver.state_version;
+      return true;
     }
-    ctx.current.usingDeviceWallet = true;
+    await offerWorkspace();
+    return false;
+  }
 
-    // 默认入口 Claude Code 必须确实已安装且可运行：跳过失败的 Claude 安装后，绝不能靠远端接口测通就宣称就绪。
-    const claudeInstalled = det ? Boolean(det.claude?.found) : ctx.current.installed.includes("claude-code");
-    if (!claudeInstalled) {
-      push({
-        role: "uking",
-        text: t("未检测到可用的 Claude Code（上一步安装可能被跳过或未完成），暂时无法进入工作台。请先重试安装后再验证。"),
-      });
-      return retryDriver(false);
+  // 推荐入口通过同一个驱动动作带上读到的状态版本，后端在真正写入前检查冲突。
+  async function writeProvider(providerId: string, apiKey: string, targets: string[]) {
+    if (preselect !== "all") {
+      return invoke("apply_provider", { providerId, apiKey, model: null, targets });
     }
-
-    const preservedIds = Array.isArray(applied?.preserved_ids) ? applied.preserved_ids : [];
-    const configuredIds = Array.isArray(applied?.configured_ids) ? applied.configured_ids : null;
-    // 默认入口 Claude Code 始终是必需配置项（不能因旧 `installed` 列表遗漏而被跳过）；
-    // 其它已装工具若被后端按规则主动保留自有账号（如已登录 ChatGPT 的 Codex），排除在必需配置项外。
-    const requiredIds = Array.from(new Set(["claude", ...targetsFromInstalled()])).filter(
-      (id) => id === "claude" || !preservedIds.includes(id),
-    );
-    const missingRequired = !applied
-      ? requiredIds
-      : configuredIds
-        ? requiredIds.filter((id) => !configuredIds.includes(id))
-        : applied.configured.length === 0
-          ? requiredIds
-          : [];
-    if (!applied || applyErr || missingRequired.length > 0) {
-      const reason =
-        applyErr ??
-        (applied?.skipped?.length
-          ? t("必需工具未能写入驱动配置（跳过：{list}）", { list: applied.skipped.join("、") })
-          : t("必需工具未能写入驱动配置（{list}）", {
-              list: missingRequired.map((tg) => TARGET_LABELS[tg] ?? tg).join(" + "),
-            }));
-      push({
-        role: "uking",
-        text: t("❌ 写配置失败 —— 看起来是：{reason}。\n{err}", { reason: t(humanizeErr(reason)), err: reason }),
-      });
-      return retryDriver(false);
+    const version = ctx.current.recommendedVersion;
+    if (!version || targets.length !== 1 || targets[0] !== "claude") {
+      throw new Error(t("检测到设置已变化，已停止操作。请在「我的 AI」确认当前配置。"));
     }
-    ctx.current.configApplied = true;
-    ctx.current.testTargets = Array.from(
-      new Set([
-        "claude",
-        ...(configuredIds
-          ? configuredIds.filter((id) => id === "claude" || id === "codex")
-          : requiredIds.filter((id) => id === "claude" || id === "codex")),
-      ]),
-    );
-    if (applied.skipped?.length) {
-      push({
-        role: "uking",
-        text: t("已接入已装工具（部分跳过：{list}）。", { list: applied.skipped.join("、") }),
-      });
-    }
-    // 缺少驱动定义或本机 Key 时，绝不能跳过实测直接宣称就绪 —— 停留在向导让用户重试。
-    if (!xp || !dk?.key) {
-      ctx.current.configApplied = false;
-      push({
-        role: "uking",
-        text: t("驱动配置已尝试写入，但暂时没取到内置驱动定义或本机 Key，无法完成连通验证。请点「重新验证」重试。"),
-      });
-      return retryDriver(false);
-    }
-    // 复用统一的连通实测与失败处理：必需链路实测全通才自动送进工作台；余额不足则留在向导里一键充值并重验。
-    return testAndConclude(true);
+    const result = await callAction(ACTION.RUNTIME_DRIVER_APPLY, {
+      provider_id: providerId, api_key: apiKey, targets: ["claude"], expected_state_version: version,
+    }, { confirmed: true });
+    if (!result.ok) throw new Error(result.error.message);
+    const next = result.result.state_version;
+    if (typeof next !== "string" || !next) throw new Error(t("无法确认 Claude Code 的账号和模型设置。请在「我的 AI」重新检查。"));
+    ctx.current.recommendedVersion = next;
+    return result.result.applied;
   }
 
   async function concludeInstallAllReady(): Promise<void> {
-    const dk = ctx.current.deviceKey;
-    push({
-      role: "uking",
-      text:
-        t("✅ 虾盘云已接好！Claude Code / Codex / Hermes / DSH 现在都国内直连，默认用 DeepSeek V4 Flash（最快最省）。") +
-        (dk?.charged
-          ? t("（内置 Key 余额 {bal}）", { bal: dk.balance?.text ?? "" })
-          : t("（内置 Key 余额为 0，首次使用前去「AI 设置」充值即可，支持 ¥1 起体验，¥1 = 50 万 token）")),
-    });
-    push({
-      role: "uking",
-      text: t(
-        "这些 AI 共用同一个 Key，可以互相调用：在任意终端里跑 claude -p / codex exec，把大任务拆开做再汇总。",
-      ),
-    });
     await runReadinessCheck();
     push({
       role: "uking",
@@ -1190,7 +1031,7 @@ export function Wizard({
     }
     const bad = r.checks.filter((c) => !c.ok);
     if (bad.length === 0) {
-      push({ role: "uking", text: t("🔎 自检通过：Claude Code 真跑得起来、驱动已接、余额可用、技能包已就位 —— 可以去 U-Workspace 干活了。") });
+      push({ role: "uking", text: t("本次自检项目均已通过。") });
       return;
     }
     push({
@@ -1205,6 +1046,7 @@ export function Wizard({
   /** 装完的落点：去「我的 AI」启动工具（2026-10-19 起不再指向已撤的 U-Workspace）。
    *  文案如实：装好后在工具中心一键启动，故障排查走维护助手。 */
   async function offerWorkspace(): Promise<void> {
+    onFinished?.();
     push({
       role: "uking",
       text: t("装好了！接下来去「我的 AI」一键启动工具。遇到装机/故障问题可以去「维护助手」描述现象（写操作每步确认）。"),
@@ -1225,8 +1067,35 @@ export function Wizard({
   /* ---------- AI 修复已改为「整理故障任务 → 转交轻助手/复制任务」（2026-10-19） ----------
    * 原 ai_diagnose + run_fix 链路（让模型指挥修复命令）已撤：UI 文案与实际行为保持一致。 */
 
+  async function restoreOfficial(): Promise<void> {
+    if (preselect === "all" && !(await checkRecommendedTarget())) return;
+    setBusy(true);
+    const targets = targetsFromInstalled();
+    // 别再「无论成没成都说已清除」——还原失败却报喜，用户回头发现照旧走我们的配置，
+    // 而我们这边什么记录都没有。失败就说失败，并且上报。
+    const err = await writeProvider("official", "-", targets)
+      .then(() => null)
+      .catch((e) => String(e));
+    setBusy(false);
+    if (err) {
+      push({
+        role: "uking",
+        text: t("❌ 写配置失败 —— 看起来是：{reason}。\n{err}", { reason: t(humanizeErr(err)), err }),
+      });
+      invoke("report_bug", {
+        kind: "driver_apply_failed",
+        summary: `还原官方直连失败: ${err}`.slice(0, 200),
+        detail: `provider=official\ntargets=${targets.join(",")}\nerror=${err}`,
+      }).catch(() => {});
+      return retryDriver();
+    }
+    push({ role: "uking", text: t("已为 {list} 还原官方直连。请打开工具完成登录。", { list: targets.map((id) => TARGET_LABELS[id] ?? id).join(" + ") }) });
+    return finish();
+  }
+
   async function pickDriver(): Promise<void> {
-    if (!targetsFromInstalled().length) {
+    const scope = targetsFromInstalled();
+    if (!scope.length) {
       push({ role: "uking", text: t("还没有可配置的工具，请先到「我的 AI」选择要安装的工具。") });
       return;
     }
@@ -1240,6 +1109,9 @@ export function Wizard({
         ? t("现在给 AI 接上大脑 —— 也就是选一家大模型服务。推荐虾盘云：U-King 内置，国内直连、充值即用；也可以用你自己的 DeepSeek / GLM / Kimi Key。")
         : t("现在给 AI 接上大脑 —— 也就是选一家大模型服务。用你自己的 Key 即可；想用内置的虾盘云，可以到「AI 设置」把它加回列表。"),
     });
+    push({ role: "uking", text: t("本次配置范围为 {list}。选择云服务后，连通测试会发送一条消息，可能产生费用。", {
+      list: scope.map((id) => TARGET_LABELS[id] ?? id).join(" + "),
+    }) });
     const opts: Choice[] = ps
       .filter((p) => p.id !== "official")
       .map((p) => ({
@@ -1248,54 +1120,47 @@ export function Wizard({
         tone: p.recommended ? "gold" : undefined,
       }));
     opts.push({ label: t("还原官方直连"), value: "official", tone: "plain" });
+    opts.push({ label: t("暂不配置"), value: "later", tone: "plain" });
     const v = await ask(opts);
-    const p = ps.find((x) => x.id === v)!;
-    // 用户在向导里显式切到「选其他供应商/自填 Key」后，不再属于一键默认批量路径，
-    // 避免后续配置失败点「重新验证」时被拉回设备钱包批量写入。
-    ctx.current.installAllThenXiapan = false;
-    ctx.current.lastApplyMode = "provider";
+    if (v === "later") {
+      pushUser(t("暂不配置"));
+      return offerWorkspace();
+    }
+    const p = ps.find((x) => x.id === v);
+    if (!p) {
+      push({ role: "uking", text: t("未能读取所选服务，请在「我的 AI」中重新检查。") });
+      return;
+    }
+    ctx.current.usingDeviceWallet = false;
+    ctx.current.apiKey = "";
     ctx.current.configApplied = false;
     ctx.current.testTargets = null;
     ctx.current.provider = p;
     setActiveProvider(p);
     pushUser(p.name);
 
-    if (p.id === "official") {
-      setBusy(true);
-      const targets = targetsFromInstalled();
-      // 别再「无论成没成都说已清除」——还原失败却报喜，用户回头发现照旧走我们的配置，
-      // 而我们这边什么记录都没有。失败就说失败，并且上报。
-      const err = await invoke("apply_provider", { providerId: "official", apiKey: "-", model: null, targets })
-        .then(() => null)
-        .catch((e) => String(e));
-      setBusy(false);
-      if (err) {
-        push({
-          role: "uking",
-          text: t("❌ 写配置失败 —— 看起来是：{reason}。\n{err}", { reason: t(humanizeErr(err)), err }),
-        });
-        invoke("report_bug", {
-          kind: "driver_apply_failed",
-          summary: `还原官方直连失败: ${err}`.slice(0, 200),
-          detail: `provider=official\ntargets=${targets.join(",")}\nerror=${err}`,
-        }).catch(() => {});
-        return retryDriver();
-      }
-      push({ role: "uking", text: t("已清除 U-King 写入的驱动配置，Claude Code / Codex 还原为官方登录。") });
-      return finish();
-    }
+    if (p.id === "official") return restoreOfficial();
 
     // 虾盘云：默认走设备内置 Key（不送 token，充值即开通）
     if (p.builtin_recharge) {
       setBusy(true);
       const dk = await invoke<DeviceKey>("get_device_key").catch(() => null);
       setBusy(false);
-      if (dk) {
+      if (!dk?.balance) {
+        push({ role: "uking", text: t("暂时无法查询设备钱包余额，请稍后重试。") });
+        const next = await ask([
+          { label: t("重新选择服务"), value: "retry", tone: "gold" },
+          { label: t("用我自己的 Key"), value: "own" },
+          { label: t("暂不配置"), value: "later", tone: "plain" },
+        ]);
+        if (next === "retry") return pickDriver();
+        if (next === "later") return offerWorkspace();
+      } else {
         ctx.current.deviceKey = dk;
         if (dk.charged) {
           push({
             role: "uking",
-            text: t("这台电脑已有 U-King 专属 Key：{key}（硬件指纹生成，重装系统前恒定），余额 {bal}。直接用它？", { key: short(dk.key), bal: dk.balance?.text ?? "" }),
+            text: t("设备钱包余额 {bal}。使用设备钱包将按实际用量计费。", { bal: dk.balance.text }),
           });
           const v = await ask([
             { label: t("用内置 Key（余额 {bal}）", { bal: dk.balance?.text ?? "" }), value: "device", tone: "gold" },
@@ -1312,7 +1177,7 @@ export function Wizard({
         } else {
           push({
             role: "uking",
-            text: t("U-King 已为这台电脑生成专属虾盘云 Key：{key}（硬件指纹，无需注册，已保存在本机 ~/.uking/device.json，重装系统前可备份）。默认余额为 ¥0.00，充值即开通 —— 支持 ¥1 起自定义体验，¥1 = 50 万 token，驱动是 DeepSeek-V4 Pro 满血版。", { key: short(dk.key) }),
+            text: t("设备钱包余额 {bal}，当前额度不足。也可以使用自己的 Key 或稍后配置。", { bal: dk.balance.text }),
           });
           let useOwn = false;
           while (!useOwn) {
@@ -1320,7 +1185,7 @@ export function Wizard({
               { label: t("去充值（打开充值页，已带 Key）"), value: "open", tone: "gold" },
               { label: t("我已充值，查余额"), value: "check" },
               { label: t("用我自己的 Key"), value: "own", tone: "plain" },
-              { label: t("先跳过，回头再充"), value: "skiprecharge", tone: "plain" },
+              { label: t("暂不配置"), value: "skiprecharge", tone: "plain" },
             ]);
             if (v === "own") {
               pushUser(t("用自己的 Key"));
@@ -1333,24 +1198,18 @@ export function Wizard({
               continue;
             }
             if (v === "skiprecharge") {
-              // 「先跳过」不是死路 —— 走跟「已充值、直接用内置 Key」完全相同的写配置分支，
-              // 只是余额为 0；别新造一条路（否则又是一份要维护两遍的配置逻辑）。
-              pushUser(t("先跳过，回头再充"));
-              push({
-                role: "uking",
-                text: t(
-                  "好，先把配置接好。余额为 0 时模型不回话，想用了到「AI 设置 → 账号 · 充值」补上就行。",
-                ),
-              });
-              ctx.current.apiKey = dk.key;
-              ctx.current.usingDeviceWallet = true;
-              return applyAndTest();
+              pushUser(t("暂不配置"));
+              return offerWorkspace();
             }
             pushUser(t("查余额"));
             setBusy(true);
             const dk2 = await invoke<DeviceKey>("get_device_key").catch(() => null);
             setBusy(false);
-            if (dk2?.charged) {
+            if (!dk2?.balance) {
+              push({ role: "uking", text: t("暂时无法查询设备钱包余额，请稍后重试。") });
+              continue;
+            }
+            if (dk2.charged) {
               push({ role: "uking", text: t("到账！余额 {bal}。用内置 Key 继续。", { bal: dk2.balance?.text ?? "" }) });
               ctx.current.deviceKey = dk2;
               ctx.current.apiKey = dk2.key;
@@ -1373,13 +1232,15 @@ export function Wizard({
     const key = await askKey();
     ctx.current.apiKey = key;
     ctx.current.usingDeviceWallet = false;
-    pushUser(key.length > 12 ? `${key.slice(0, 8)}…${key.slice(-4)}` : key);
+    pushUser(t("用自己的 Key"));
     return applyAndTest();
   }
 
   function targetsFromInstalled(): string[] {
     // 单装只改本次选中且装好的工具。单独选择「跳过安装，直接配驱动」时才沿用检测结果。
     const { queue, installed } = ctx.current;
+    // macOS 已装 Claude 时队列为空，Windows 可能只排了终端依赖。不能退回全机工具。
+    if (preselect === "all") return installed.includes("claude-code") ? ["claude"] : [];
     const requested = queue.length ? queue.filter((id) => installed.includes(id)) : installed;
     return [...new Set(requested.flatMap(targetsForTool))];
   }
@@ -1412,18 +1273,13 @@ export function Wizard({
       return retryDriver();
     }
 
+    // 选服务或输入凭据期间，其他窗口可能完成了登录。写入前复查，避免覆盖。
+    if (preselect === "all" && !(await checkRecommendedTarget())) return;
     ctx.current.configApplied = false;
-    ctx.current.lastApplyMode = "provider";
     ctx.current.testTargets = willWrite;
     setBusy(true);
     push({ role: "uking", text: t("写入底层配置（{list}）…", { list: willWrite.map((tg) => TARGET_LABELS[tg] ?? tg).join(" + ") }) });
-    const applied = await invoke<{ claude: string | null; codex: string | null }>("apply_provider", {
-      providerId: p.id,
-      apiKey: key,
-      model: null,
-      // 传过滤后的 targets：已经告诉用户跳过了，就别再让后端去试一次
-      targets: willWrite,
-    }).catch((e) => {
+    const applied = await writeProvider(p.id, key, willWrite).catch((e) => {
       const applyErr = String(e);
       push({
         role: "uking",
@@ -1447,11 +1303,12 @@ export function Wizard({
       return retryDriver();
     }
     ctx.current.configApplied = true;
-    return testAndConclude(ctx.current.installAllThenXiapan);
+    return testAndConclude();
   }
 
-  /** 使用当前凭据实测连通并决定收尾（被 `applyAndTest`、`finishInstallAll` 和「重新验证」共用，不再重写未变更的配置）。 */
-  async function testAndConclude(fromInstallAll = false): Promise<void> {
+  /** 使用当前凭据实测连通并决定收尾（被 `applyAndTest` 和「重新验证」共用，不再重写未变更的配置）。 */
+  async function testAndConclude(): Promise<void> {
+    const fromInstallAll = preselect === "all";
     const p = ctx.current.provider!;
     const key = ctx.current.apiKey;
     const targets = ctx.current.testTargets ?? targetsFromInstalled();
@@ -1463,15 +1320,18 @@ export function Wizard({
     if (canAutoTest) {
       push({ role: "uking", text: t("配置已写入。现在实测连通 —— 让模型真实回一句话…") });
     }
+    const test = (api: string) =>
+      invoke<TestResult>("test_provider", { providerId: p.id, apiKey: key, model: null, api })
+        .catch((e): TestResult => ({ ok: false, api, latency_ms: 0, reply: null, error: String(e) }));
     const tests: { label: string; r: TestResult }[] = [];
     let testedClaude = false;
     if (targets.includes("claude") && claudeOk) {
-      const r = await invoke<TestResult>("test_provider", { providerId: p.id, apiKey: key, model: null, api: "anthropic" });
+      const r = await test("anthropic");
       tests.push({ label: t("Claude Code 链路（Anthropic 格式）"), r });
       testedClaude = true;
     }
     if (targets.includes("codex")) {
-      const r = await invoke<TestResult>("test_provider", { providerId: p.id, apiKey: key, model: null, api: "openai" });
+      const r = await test("openai");
       tests.push({ label: t("Codex 链路（OpenAI 格式）"), r });
     }
 
@@ -1487,7 +1347,7 @@ export function Wizard({
       if (isDeviceWallet && balance !== null && balance.tokens < 100) {
         push({
           role: "uking",
-          text: t("工具和连接都已经配好了，只差最后一步：当前余额不足以发起对话。支持 ¥1 起自定义体验，充完点「我已充好，重新验证」即可开始用。"),
+          text: t("当前额度不足以发起请求。请检查设备钱包，或换其他服务。"),
         });
         return retryDriver(true);
       }
@@ -1508,7 +1368,7 @@ export function Wizard({
 
     const allOk = tests.every((x) => x.r.ok);
     if (allOk) {
-      push({ role: "uking", text: t("🎉 全部链路打通！配置已生效，现在就能开始用。") });
+      push({ role: "uking", text: t("连通测试通过，已收到模型回复。") });
       if (fromInstallAll) {
         return concludeInstallAllReady();
       }
@@ -1521,7 +1381,7 @@ export function Wizard({
     if (isDeviceWallet && allQuotaErr) {
       push({
         role: "uking",
-        text: t("工具和连接都已经配好了，只差最后一步：当前余额不足以发起对话。支持 ¥1 起自定义体验，充完点「我已充好，重新验证」即可开始用。"),
+        text: t("当前额度不足以发起请求。请检查设备钱包，或换其他服务。"),
       });
       return retryDriver(true);
     }
@@ -1532,8 +1392,24 @@ export function Wizard({
       });
       return retryDriver(false);
     }
-    push({ role: "uking", text: t("有链路没通。常见原因：余额不足 / Key 没填对 / 网络波动。") });
+    push({ role: "uking", text: t("连接验证失败。请查看上面的错误，重试或更换服务。") });
     return retryDriver(false);
+  }
+
+  async function retryConnection(): Promise<void> {
+    if (!ctx.current.provider) return pickDriver();
+    if (ctx.current.provider.id === "official") return restoreOfficial();
+    if (ctx.current.usingDeviceWallet) {
+      const dk = await invoke<DeviceKey>("get_device_key").catch(() => null);
+      if (!dk?.balance || dk.key !== ctx.current.apiKey) {
+        push({ role: "uking", text: t("设备钱包已变更或暂时不可用。请重新选择服务，原配置已保留。") });
+        return pickDriver();
+      }
+      ctx.current.deviceKey = dk;
+    }
+    if (!ctx.current.configApplied) return applyAndTest();
+    if (preselect === "all" && !(await checkRecommendedTarget())) return;
+    return testAndConclude();
   }
 
   async function retryDriver(quotaBlocked = false): Promise<void> {
@@ -1557,23 +1433,7 @@ export function Wizard({
         }
         if (v === "retest") {
           pushUser(t("我已充好，重新验证"));
-          if (!ctx.current.configApplied) {
-            return ctx.current.lastApplyMode === "install_all"
-              ? finishInstallAll()
-              : ctx.current.provider
-                ? applyAndTest()
-                : pickDriver();
-          }
-          const dk2 = await invoke<DeviceKey>("get_device_key").catch(() => null);
-          if (dk2) {
-            const keyChanged = Boolean(ctx.current.apiKey) && dk2.key !== ctx.current.apiKey;
-            ctx.current.deviceKey = dk2;
-            if (!ctx.current.apiKey || keyChanged) {
-              ctx.current.apiKey = dk2.key;
-              return ctx.current.lastApplyMode === "install_all" ? finishInstallAll() : applyAndTest();
-            }
-          }
-          return testAndConclude(ctx.current.lastApplyMode === "install_all");
+          return retryConnection();
         }
         if (v === "switch") {
           pushUser(t("换其他服务"));
@@ -1583,60 +1443,23 @@ export function Wizard({
         return finish();
       }
     }
-    const opts: Choice[] = [];
-    if (isDeviceWallet) {
-      opts.push({ label: t("重新验证"), value: "retest", tone: "gold" });
-      opts.push({ label: t("立即充值（支持 ¥1 起体验）"), value: "recharge" });
-    } else {
-      opts.push({ label: t("重新验证"), value: "retest", tone: "gold" });
+    const opts: Choice[] = [{ label: t("重新验证"), value: "retest", tone: "gold" }];
+    if (!isDeviceWallet && p?.id !== "official") {
       opts.push({ label: t("重新输入 Key"), value: "rekey" });
     }
     opts.push({ label: t("换一个驱动"), value: "switch" });
     opts.push({ label: t("先这样，稍后再说"), value: "done", tone: "plain" });
     const v = await ask(opts);
-    if (v === "recharge" && isDeviceWallet) {
-      pushUser(t("立即充值"));
-      const url = ctx.current.deviceKey?.recharge_url;
-      if (onRecharge) onRecharge(url);
-      else await openRecharge(url);
-      push({ role: "uking", text: t("已为你打开充值页（支持微信/支付宝，自定义金额最低 ¥1）。付完款回来点「我已充好，重新验证」。") });
-      return retryDriver(true);
-    }
     if (v === "retest") {
       pushUser(t("重新验证"));
-      // 若上一轮配置写入未成功，必须严格按上一次写入模式重试写配置，绝不跳过写配置也不擅自切回设备钱包。
-      if (!ctx.current.configApplied) {
-        return ctx.current.lastApplyMode === "install_all"
-          ? finishInstallAll()
-          : ctx.current.provider
-            ? applyAndTest()
-            : pickDriver();
-      }
-      // 保留当前凭据直接重测：只有设备钱包场景才刷新设备余额，绝不覆盖用户自填的 Key。
-      if (isDeviceWallet) {
-        const dk2 = await invoke<DeviceKey>("get_device_key").catch(() => null);
-        if (dk2) {
-          const keyChanged = Boolean(ctx.current.apiKey) && dk2.key !== ctx.current.apiKey;
-          ctx.current.deviceKey = dk2;
-          if (!ctx.current.apiKey || keyChanged) {
-            ctx.current.apiKey = dk2.key;
-            return ctx.current.lastApplyMode === "install_all" ? finishInstallAll() : applyAndTest();
-          }
-        }
-      }
-      if (!ctx.current.provider) {
-        return ctx.current.lastApplyMode === "install_all" ? finishInstallAll() : pickDriver();
-      }
-      return testAndConclude(ctx.current.lastApplyMode === "install_all");
+      return retryConnection();
     }
     if (v === "rekey") {
       pushUser(t("重新输入 Key"));
       const key = await askKey();
       ctx.current.apiKey = key;
       ctx.current.usingDeviceWallet = false;
-      ctx.current.installAllThenXiapan = false;
-      ctx.current.lastApplyMode = "provider";
-      pushUser(`${key.slice(0, 8)}…`);
+      pushUser(t("用自己的 Key"));
       return applyAndTest();
     }
     if (v === "switch") {
@@ -1665,9 +1488,6 @@ export function Wizard({
         (lines.length ? "\n" + lines.join("\n") : "") +
         t("\n以后随时回到这里：换驱动、查余额、修复安装都行。"),
     });
-    onFinished?.();
-    // 落点引导放在 onFinished 之后：先让外面刷新「已装工具」，再问要不要进工作台，
-    // 免得客户点了按钮过去、Dock 图标还是灰的。
     await offerWorkspace();
   }
 

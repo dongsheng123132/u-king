@@ -58,7 +58,6 @@ import {
   Cpu,
   Download,
   LayoutGrid,
-  MessageSquare,
   Play,
   Plus,
   Loader2,
@@ -187,7 +186,7 @@ export function ToolHub({
   dshBusy = false,
   detecting = false,
   historyButton,
-  renderResume,
+  resume,
   tools,
   driver,
   deviceKey,
@@ -204,8 +203,7 @@ export function ToolHub({
   onGoSetup,
   onGoDoctor,
   onGoChat,
-  onGoWorkbench,
-  usingOwnKey = false,
+  onRefreshBalance,
   // onGoTermWb —— 2026-10-19 起不再渲染「在工作台开终端」按钮（U-CLI 工作台已撤）。
   // prop 签名保留兼容旧调用方；解构时故意不用，避免 noUnusedLocals 报错。
   onGoTermWb: _onGoTermWb,
@@ -258,13 +256,10 @@ export function ToolHub({
   /** 详情条「交给维护助手」→ App.tsx 的 `setTab("maintenance")`（2026-10-19 起，
    *  UChat/UCLI 工作台入口已收敛为维护助手；不再提供假的「在工作台开终端」按钮）。 */
   onGoChat: () => void;
-  /** 小白三步引导条「一键使用」直达 U-Chat 工作台。 */
-  onGoWorkbench?: () => void;
+  onRefreshBalance: () => void;
   detecting?: boolean;
   historyButton?: ReactNode;
-  renderResume: (showStart: boolean) => ReactNode;
-  /** 是否已使用用户自己的 API Key / 官方登录（是则跳过「一键充值」催促）。 */
-  usingOwnKey?: boolean;
+  resume: ReactNode;
   /** @deprecated 2026-10-19：U-CLI 工作台入口已撤。保留 prop 签名兼容旧调用方，不再渲染按钮。 */
   onGoTermWb?: () => void;
   /** 上次自升级时留下的终端快照（后端 `term_snapshot_pending`）。有就在页顶显示「一键重开」条。
@@ -616,7 +611,9 @@ export function ToolHub({
   function renderInstalledTile(t: ToolInfo, registerRef: (el: HTMLButtonElement | null) => void) {
     const isSelected = selectedId === t.id;
     const model = currentModelFor(t, driver, effectiveByTarget) ?? (configurationLabelFor(t, driver) ? tr(configurationLabelFor(t, driver)!) : null);
-    const subtitle = model || (t.launch_app ? tr("桌面应用") : "");
+    const subtitle = t.id === "antigravity-cli"
+      ? tr("打开并检查 Google 登录")
+      : model || (t.config_target ? tr("打开并检查配置") : t.launch_app ? tr("桌面应用") : "");
     return (
       <button
         ref={registerRef}
@@ -1067,175 +1064,36 @@ export function ToolHub({
         </section>
       )}
 
-      {/* 小白三步极简引导（一键安装 · 一键充值 · 一键使用）：
-          尚未全就绪时展开三步步进卡片，小白按 1 → 2 → 3 点三下直接用起来；
-          全就绪后自动收拢成极轻巧的一行快捷栏，不打扰老用户看瓷砖墙。 */}
-      {(() => {
-        const stepInstallDone = installed.length > 0;
-        const stepPayDone = usingOwnKey || !!deviceKey?.charged;
-        const allReady = stepInstallDone && stepPayDone;
-        const balanceLabel = deviceKey?.balance?.text;
-        const primaryTool = installed[0] ?? null;
-        if (detecting || allReady) {
-          return (
-            <section className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-white/[0.08] bg-bg-2 px-4 py-3 shadow-card empty:hidden">
-              {renderResume(allReady)}
-              {!detecting && (
-                <div className="ml-auto flex items-center gap-3 flex-wrap">
-                  <div className="text-right">
-                    <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-success-600 dark:text-success-400">
-                      <Check size={13} />
-                      {tr("全部就绪")}
-                    </span>
-                    <div className="text-[11.5px] text-ink-3">
-                      {usingOwnKey
-                        ? tr("当前使用自有账号 / API Key")
-                        : balanceLabel
-                          ? tr("内置余额：{bal}", { bal: balanceLabel })
-                          : tr("已开通内置额度")}
-                    </div>
-                  </div>
-                  {!usingOwnKey && (
-                    <button
-                      onClick={onRecharge}
-                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-white/[0.10] bg-bg-1 text-[12px] text-ink-2 hover:text-ink-0 hover:border-accent/40 transition-colors"
-                    >
-                      <Wallet size={13} className="text-accent" />
-                      {tr("一键充值")}
-                    </button>
-                  )}
-                </div>
-              )}
-            </section>
-          );
-        }
-        return (
-          <section className="rounded-2xl border border-accent/25 bg-bg-2 p-4 sm:p-5 shadow-card space-y-3.5">
-            <div className="flex min-w-0 border-b border-white/[0.08] pb-3 empty:hidden">{renderResume(false)}</div>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-[14.5px] font-semibold text-ink-0">
-                  {tr("三步快速上手 AI")}
-                </h2>
-                <p className="text-[12px] text-ink-3 mt-0.5">
-                  {tr("不用懂配置，按下面三步点一下就能直接开始用")}
-                </p>
-              </div>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-              {/* Step 1: 一键安装 */}
-              <div className={cn(
-                "flex flex-col justify-between gap-3 rounded-xl border p-3.5 transition-colors",
-                stepInstallDone
-                  ? "border-success-500/25 bg-success-500/[0.04]"
-                  : "border-accent/35 bg-accent/[0.05]",
-              )}>
-                <div className="flex items-start gap-2.5">
-                  <span className={cn(
-                    "shrink-0 grid place-items-center w-6 h-6 rounded-full text-[12px] font-semibold",
-                    stepInstallDone ? "bg-success-500 text-white" : "bg-accent text-white",
-                  )}>
-                    {stepInstallDone ? <Check size={13} /> : "1"}
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-semibold text-ink-0">{tr("一键安装")}</div>
-                    <div className="text-[11.5px] text-ink-3 mt-0.5">
-                      {stepInstallDone
-                        ? tr("已装好 {n} 个 AI 工具", { n: installed.length })
-                        : tr("自动补齐环境并装好推荐 AI")}
-                    </div>
-                  </div>
-                </div>
-                {!stepInstallDone && (
-                  <button
-                    data-testid="toolhub-go-setup"
-                    onClick={onGoSetup}
-                    className="w-full inline-flex items-center justify-center gap-1.5 h-8 rounded-lg bg-accent text-white text-[12px] font-semibold hover:bg-accent-600 transition-colors"
-                  >
-                    <Download size={13} /> {tr("一键安装推荐 AI")}
-                  </button>
-                )}
-              </div>
-
-              {/* Step 2: 一键充值 */}
-              <div className={cn(
-                "flex flex-col justify-between gap-3 rounded-xl border p-3.5 transition-colors",
-                stepPayDone
-                  ? "border-success-500/25 bg-success-500/[0.04]"
-                  : stepInstallDone
-                    ? "border-accent/35 bg-accent/[0.05]"
-                    : "border-white/[0.08] bg-bg-1/60",
-              )}>
-                <div className="flex items-start gap-2.5">
-                  <span className={cn(
-                    "shrink-0 grid place-items-center w-6 h-6 rounded-full text-[12px] font-semibold",
-                    stepPayDone ? "bg-success-500 text-white" : stepInstallDone ? "bg-accent text-white" : "bg-bg-3 text-ink-2",
-                  )}>
-                    {stepPayDone ? <Check size={13} /> : "2"}
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-semibold text-ink-0">{tr("一键充值")}</div>
-                    <div className="text-[11.5px] text-ink-3 mt-0.5">
-                      {usingOwnKey
-                        ? tr("已检测到自有账号 / Key，免充值")
-                        : stepPayDone
-                          ? (balanceLabel ? tr("余额充足 · {bal}", { bal: balanceLabel }) : tr("已开通内置额度"))
-                          : tr("免填密钥，支持 ¥1 起体验，按量即用")}
-                    </div>
-                  </div>
-                </div>
-                {!stepPayDone && (
-                  <button
-                    onClick={onRecharge}
-                    className={cn(
-                      "w-full inline-flex items-center justify-center gap-1.5 h-8 rounded-lg text-[12px] font-semibold transition-colors",
-                      stepInstallDone
-                        ? "bg-accent text-white hover:bg-accent-600"
-                        : "border border-white/[0.10] bg-bg-2 text-ink-1 hover:border-accent/40",
-                    )}
-                  >
-                    <Wallet size={13} /> {tr("一键充值")}
-                  </button>
-                )}
-              </div>
-
-              {/* Step 3: 一键使用 */}
-              <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/[0.08] bg-bg-1/60 p-3.5">
-                <div className="flex items-start gap-2.5">
-                  <span className="shrink-0 grid place-items-center w-6 h-6 rounded-full bg-bg-3 text-ink-2 text-[12px] font-semibold">
-                    3
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-semibold text-ink-0">{tr("一键使用")}</div>
-                    <div className="text-[11.5px] text-ink-3 mt-0.5">
-                      {tr("打开 U-Chat 对话工作台，说人话让 AI 干活")}
-                    </div>
-                  </div>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  {onGoWorkbench && (
-                    <button
-                      onClick={onGoWorkbench}
-                      className="flex-1 inline-flex items-center justify-center gap-1.5 h-8 rounded-lg border border-white/[0.10] bg-bg-2 text-ink-1 text-[12px] font-medium hover:border-accent/40 hover:text-ink-0 transition-colors"
-                    >
-                      <MessageSquare size={13} /> {tr("一键开始对话")}
-                    </button>
-                  )}
-                  {primaryTool && (
-                    <button
-                      onClick={() => void handleLaunch(primaryTool)}
-                      className="inline-flex items-center justify-center gap-1 h-8 px-2.5 rounded-lg border border-white/[0.10] bg-bg-2 text-ink-2 text-[12px] hover:border-accent/40 hover:text-ink-0 transition-colors"
-                      title={tr("直接启动 {name}", { name: primaryTool.name })}
-                    >
-                      <Play size={12} />
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          </section>
-        );
-      })()}
+      {/* 工具安装、登录、余额分别展示。真正的连通性只能由该工具的请求确认。 */}
+      <section data-testid="toolhub-start" className="flex flex-wrap items-center gap-x-4 gap-y-3 rounded-xl border border-white/[0.08] bg-bg-2 px-4 py-3 shadow-card">
+        <div className="flex min-w-0 flex-1 basis-52">{resume}</div>
+        {!detecting && !installed.some((tool) => !DAILY_APPS.has(tool.id)) && (
+          <button
+            data-testid="toolhub-go-setup"
+            onClick={onGoSetup}
+            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-accent/30 text-[12px] font-medium text-accent hover:bg-accent/[0.08]"
+          >
+            <Download size={13} /> {tr("安装 Claude Code 和必要环境")}
+          </button>
+        )}
+        {deviceKey && (
+          <div className="flex items-center gap-2 text-[11.5px] text-ink-3" data-testid="toolhub-wallet">
+            <Wallet size={13} />
+            {deviceKey.balance ? (
+              <>
+                {tr("设备钱包余额 {bal}", { bal: deviceKey.balance.text })}
+                {deviceKey.low_balance && <span className="text-warning-600 dark:text-warning-400">{tr("可能不足一次请求")}</span>}
+                <button className="text-accent hover:underline" onClick={onRecharge}>{tr("充值")}</button>
+              </>
+            ) : (
+              <>
+                {tr("余额暂不可用")}
+                <button className="text-accent hover:underline" onClick={onRefreshBalance}>{tr("重新查询")}</button>
+              </>
+            )}
+          </div>
+        )}
+      </section>
 
       {!detecting && installed.length > 0 && (
         <section className="space-y-2.5">

@@ -221,6 +221,44 @@ fn flush_live(map: &std::collections::HashMap<String, LiveTurn>) {
 
 const LIVE_FILE: &str = ".chat-live.json";
 
+// 只允许这些固定值进日志和诊断结果。旧日志可能夹有任意上游原文。
+fn known_turn_error(code: &str) -> Option<&'static str> {
+    const KINDS: &[&str] = &[
+        "insufficient_balance", "forbidden", "unauthorized", "rate_limited",
+        "network", "timeout", "upstream_transient", "other",
+    ];
+    KINDS.iter().copied().find(|&kind| kind == code)
+}
+
+fn classify_turn_error(message: &str) -> &'static str {
+    let low = message.to_ascii_lowercase();
+    let has = |patterns: &[&str]| patterns.iter().any(|&s| low.contains(s));
+    let has_code = |code: &str| low.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| s == code);
+    // 通用动作把单独的 quota / insufficient 也算作余额不足。对话中还可能是权限不足，
+    // 只有明确的额度错误才优先于 403 / 429，且不推断是谁的账户。
+    if low.trim() == "no quota" || has(&[
+        "quota is not enough", "insufficient_quota", "insufficient quota",
+        "insufficient user quota", "insufficient balance", "insufficient funds",
+        "credit balance is too low", "quota exceeded", "余额不足", "额度不足",
+    ]) {
+        return "insufficient_balance";
+    }
+    if has_code("403") || has(&["forbidden", "permission_error", "request not allowed"]) {
+        return "forbidden";
+    }
+    if has_code("401") || has(&["invalid_api_key", "authentication_error"]) {
+        return "unauthorized";
+    }
+    if has(&["timed out", "timeout", "超时", "curl: (28)"]) {
+        return "timeout";
+    }
+    if has(&["could not resolve host", "failed to connect", "network error", "econnreset", "econnrefused"]) {
+        return "network";
+    }
+    let error = crate::actions::ActionError::classify(message);
+    known_turn_error(&error.code).filter(|&kind| kind != "insufficient_balance").unwrap_or("other")
+}
+
 /// 一轮对话的**静默账本** —— 回答的是「卡在哪一步」，不是「卡了多久」。
 ///
 /// pc-***（2026-08-03）逼出来的：客户 u-chat 里同一条消息静默了 21 分 19 秒，
@@ -231,8 +269,8 @@ const LIVE_FILE: &str = ".chat-live.json";
 /// [`Watchdog`] 管的是「卡死了要收尾」，这份账本管的是「收尾之后查得出原因」。两件事，
 /// 少哪个都不行：只有看门狗 = 每次都只知道「又挂了」；只有日志 = 客户已经等了二十分钟。
 ///
-/// **只记时长和阶段**：不记提示词、不记工具入参、不记文件内容 —— 客户的活是他自己的，
-/// 而这份日志会随「技术支持」整份上传（`ulog::all_tails` 扫目录自动带上）。
+/// 只记时长、阶段、计数和固定错误分类，不记错误原文、提示词、工具入参或文件内容。
+/// 这份日志会随「技术支持」上传（`ulog::all_tails` 扫目录自动带上）。
 pub(crate) struct TurnLog {
     module: &'static str,
     /// 这一轮在 [`live`] 表里的键（= task_id）。
@@ -245,6 +283,7 @@ pub(crate) struct TurnLog {
     worst: (Duration, String),
     events: u32,
     tools: u32,
+    error_kind: Option<&'static str>,
 }
 
 impl TurnLog {
@@ -286,6 +325,7 @@ impl TurnLog {
             worst: (Duration::ZERO, "启动中".into()),
             events: 0,
             tools: 0,
+            error_kind: None,
         }
     }
 
@@ -330,6 +370,21 @@ impl TurnLog {
         self.enter_inner(phase);
     }
 
+    // 部分 CLI 只在结构化事件中给出错误，最后的 stderr 可能为空。保留分类即可。
+    fn note_error(&mut self, message: &str) {
+        if self.error_kind.is_none() && !message.is_empty() {
+            self.error_kind = Some(classify_turn_error(message)).filter(|&kind| kind != "other");
+        }
+    }
+
+    fn finish_done(&mut self, done: &serde_json::Value, code: Option<i32>) {
+        let status = done["status"].as_str().unwrap_or("?");
+        if status == "error" {
+            self.note_error(done["message"].as_str().unwrap_or_default());
+        }
+        self.finish(status, code);
+    }
+
     /// 收尾：把最后一段静默也算进去，写一行汇总。
     ///
     /// **status 由调用方给**（它才知道 stalled / interrupted / ok 的优先级），这里不猜。
@@ -341,10 +396,15 @@ impl TurnLog {
             flush_live(&g);
         }
         let (worst, at) = (self.worst.0.as_secs(), self.worst.1.clone());
+        let error = match status {
+            "timeout" => " error_kind=timeout".to_owned(),
+            "error" => format!(" error_kind={}", self.error_kind.unwrap_or("other")),
+            _ => String::new(),
+        };
         ulog::write(
             self.module,
             &format!(
-                "turn end status={status} code={} total={}s events={} tools={} 最长静默={worst}s@{at}",
+                "turn end status={status} code={} total={}s events={} tools={} 最长静默={worst}s@{at}{error}",
                 code.map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
                 self.t0.elapsed().as_secs(),
                 self.events,
@@ -390,6 +450,63 @@ impl TurnLog {
 mod turnlog_tests {
     use super::*;
 
+    #[test]
+    fn turn_errors_require_explicit_quota_evidence() {
+        for (message, kind) in [
+            ("API Error: 403 token quota is not enough", "insufficient_balance"),
+            ("HTTP 429: insufficient_quota", "insufficient_balance"),
+            ("当前额度不足", "insufficient_balance"),
+            ("403", "forbidden"),
+            ("HTTP 403 insufficient permissions", "forbidden"),
+            ("HTTP 401", "unauthorized"),
+            ("insufficient memory", "other"),
+            ("quota status unavailable", "other"),
+            ("no quota information available", "other"),
+            ("HTTP 429 too many requests", "rate_limited"),
+            ("HTTP 503 service unavailable", "upstream_transient"),
+            ("invalid API key", "unauthorized"),
+            ("curl: (6) Could not resolve host", "network"),
+            ("connection timed out", "timeout"),
+            ("unknown demo problem", "other"),
+        ] {
+            assert_eq!(classify_turn_error(message), kind, "{message}");
+        }
+    }
+
+    #[test]
+    fn recent_turns_show_only_known_error_kinds_and_keep_old_rows() {
+        let _sandbox = crate::testsandbox::enter("demo-turn-errors", &[]);
+        let raw = "HTTP 403 token quota is not enough demo-secret user1@example.com demo-prompt";
+        let done = serde_json::json!({ "kind": "done", "status": "error", "message": raw });
+        let mut t = TurnLog::start("chat", "uking", "demo-turn", None, false);
+        t.finish_done(&done, None);
+        assert_eq!(done["message"], raw);
+        let logged = ulog::tail("chat", 4096).unwrap();
+        assert!(logged.contains("error_kind=insufficient_balance"));
+        for private in ["demo-secret", "user1@example.com", "demo-prompt", "token quota"] {
+            assert!(!logged.contains(private));
+        }
+        let mut t = TurnLog::start("chat", "codex", "demo-cli", None, false);
+        t.note_error("connection reset");
+        t.finish_done(&serde_json::json!({"status":"error","message":""}), Some(1));
+        let mut t = TurnLog::start("chat", "claude", "demo-stall", None, false);
+        t.note_error(raw);
+        t.finish("timeout", None);
+        ulog::write("chat", "turn err=demo-secret turn end status=error");
+        ulog::write("chat", "turn end status=error code=1 total=3s events=1 tools=0 最长静默=2s@启动中");
+        ulog::write("chat", "turn end status=error code=1 error_kind=demo-secret");
+        let report = chat_inspect();
+        let rows = report["recent"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0]["error_kind"], "insufficient_balance");
+        assert_eq!(rows[1]["error_kind"], "network");
+        assert_eq!(rows[2]["error_kind"], "timeout");
+        assert_eq!(rows[3]["total_secs"], 3);
+        assert!(rows[3]["error_kind"].is_null());
+        assert!(rows[4]["error_kind"].is_null());
+        assert!(!report["recent"].to_string().contains("demo-secret"));
+    }
+
     /// 账本的价值全在「把静默算到对的阶段头上」。算错阶段比不记更坏 ——
     /// 它会把「等模型」的问题指成「工具卡住」，下一个人照着查一整天。
     #[test]
@@ -420,6 +537,7 @@ mod turnlog_tests {
         let line = "[2026-08-03 09:12:52] turn end status=timeout code=- total=1279s events=4 tools=2 最长静默=1279s@等模型回话";
         let v = parse_turn_end(line);
         assert_eq!(v["status"], "timeout");
+        assert_eq!(v["error_kind"], "timeout");
         assert_eq!(v["total_secs"], 1279);
         assert_eq!(v["worst_idle_secs"], 1279, "最长静默解析成 0 = 报告永远说「没卡过」");
         assert_eq!(v["worst_phase"], "等模型回话");
@@ -509,9 +627,16 @@ fn parse_turn_end(l: &str) -> serde_json::Value {
     };
     let worst = f("最长静默=").unwrap_or_default();
     let (secs, phase) = worst.split_once('@').unwrap_or((worst.as_str(), ""));
+    let status = f("status=").unwrap_or_default();
+    let error_kind = match status.as_str() {
+        "timeout" => Some("timeout"),
+        "error" => f("error_kind=").as_deref().and_then(known_turn_error),
+        _ => None,
+    };
     serde_json::json!({
         "at": l.split(']').next().map(|s| s.trim_start_matches('[')).unwrap_or(""),
-        "status": f("status=").unwrap_or_default(),
+        "status": status,
+        "error_kind": error_kind,
         "total_secs": f("total=").unwrap_or_default().trim_end_matches('s').parse::<u64>().unwrap_or(0),
         "worst_idle_secs": secs.trim_end_matches('s').parse::<u64>().unwrap_or(0),
         "worst_phase": phase,
@@ -585,7 +710,7 @@ pub fn chat_inspect() -> serde_json::Value {
     let tail = ulog::tail("chat", 16 * 1024).unwrap_or_default();
     let mut recent: Vec<serde_json::Value> = tail
         .lines()
-        .filter(|l| l.contains("turn end"))
+        .filter(|l| l.split_once("] ").is_some_and(|(_, msg)| msg.starts_with("turn end status=")))
         .rev()
         .take(10)
         .map(parse_turn_end)

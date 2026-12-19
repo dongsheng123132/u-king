@@ -918,7 +918,11 @@ fn browser_runtime_install_decision(preflight: Result<serde_json::Value, String>
 /// 状态变不变**，不会出现「文件时间戳动了但内容没变」的假冲突。多终端 / uu-switch /
 /// 用户手改配置，任何一种改动都会让它变。
 fn driver_state_version() -> String {
-    let snapshot = serde_json::to_string(&providers::driver_status()).unwrap_or_default();
+    driver_snapshot_version(&providers::driver_status())
+}
+
+fn driver_snapshot_version(status: &providers::DriverStatus) -> String {
+    let snapshot = serde_json::to_string(status).unwrap_or_default();
     actions::version_of(&snapshot)
 }
 
@@ -1467,11 +1471,14 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
             10_000,
             &["active", "clawx_installed", "hermes_installed", "claude_own_key", "state_version"],
             |_, _, _| {
-                let mut v = action_json(providers::driver_status())?;
+                // 状态与版本来自同一次读取，避免检查期间刚切换的账号被旧视图覆盖。
+                let status = providers::driver_status();
+                let version = driver_snapshot_version(&status);
+                let mut v = action_json(status)?;
                 // 把状态版本一并交出去：调用方读到它、决定要改什么、再带着它调
                 // runtime.driver.apply。中间被别的终端/uu-switch 改过 → 版本对不上 → 拒绝覆盖。
                 if let Some(o) = v.as_object_mut() {
-                    o.insert("state_version".into(), serde_json::Value::String(driver_state_version()));
+                    o.insert("state_version".into(), serde_json::Value::String(version));
                 }
                 Ok(v)
             },
@@ -2366,7 +2373,7 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
             serde_json::json!({}),
             &[],
             &["node", "git", "pwsh", "command_guard"],
-            |_, _, progress| action_json(installer::install_env_tools(progress)),
+            |_, _, progress| action_json(installer::install_env_tools(progress)?),
             None,
         )),
         // 浏览器面板的运行时安装：同一条有确认门的动作供 GUI / CLI / MCP 调用。
@@ -2389,7 +2396,7 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
                         progress("浏览器运行时缺失或版本不匹配，开始安装固定版本…");
                     }
                 }
-                let skill = installer::load_skill();
+                let skill = installer::load_skill()?;
                 let installed = installer::install_tool(&skill, "agent-browser", &|phase, line| {
                     progress(&format!("{phase}: {line}"));
                 });
@@ -2800,20 +2807,27 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
             "Run the exact same install pipeline the home page installer buttons use: fetch the skill manifest (server first, embedded fallback), run its steps, verify, best-effort repair on failure.",
             900_000,
             "required",
-            serde_json::json!({
-                "tool_id": {
-                    "type": "string",
-                    "enum": installer::embedded_tool_ids(),
-                    "description": "Tool id from the home page cards, e.g. claude-code, codex, openclaw, hermes."
-                }
-            }),
+            match installer::embedded_tool_ids() {
+                Ok(ids) => serde_json::json!({
+                    "tool_id": {
+                        "type": "string",
+                        "enum": ids,
+                        "description": "Tool id from the home page cards, e.g. claude-code, codex, openclaw, hermes."
+                    }
+                }),
+                // 没有合法的安装目标。完整 JSON Schema 校验器拒绝所有值；
+                // 内部校验器只看基本类型，进入共享入口后也会先返回清单错误。
+                Err(error) => serde_json::json!({
+                    "tool_id": { "type": "string", "not": {}, "description": error }
+                }),
+            },
             &["tool_id"],
             &["ok", "tool", "version", "attempts"],
             |_, input, progress| {
                 let tool_id = input["tool_id"].as_str().unwrap_or_default().to_string();
                 let r = install_ai_tool_shared(&tool_id, &move |phase: &str, line: &str| {
                     progress(&format!("{phase}: {line}"));
-                });
+                })?;
                 action_json(r)
             },
             None,
@@ -3849,7 +3863,7 @@ mod action_parity_adapter_tests {
         assert_eq!(spec.confirmation, "required");
         assert!(spec.progress_events, "装机是分钟级下载，声明「无进度」= 让 UI 只能干等转圈");
 
-        let known_ids = installer::embedded_tool_ids();
+        let known_ids = installer::embedded_tool_ids().expect("内嵌清单应当能解析");
         assert!(!known_ids.is_empty(), "内嵌清单应当至少能装一个工具");
         let real_id = known_ids[0].clone();
 
@@ -4373,7 +4387,7 @@ async fn install_capability_tool(app: AppHandle, id: String) -> Result<String, S
 async fn load_skill() -> Result<installer::Skill, String> {
     tauri::async_runtime::spawn_blocking(installer::load_skill)
         .await
-        .map_err(|e| format!("加载 skill 失败: {e}"))
+        .map_err(|e| format!("加载 skill 失败: {e}"))?
 }
 
 /// 装一个 AI 工具的**共享核心**：GUI 的 `install_tool` 命令和影核动作
@@ -4384,8 +4398,8 @@ async fn load_skill() -> Result<installer::Skill, String> {
 fn install_ai_tool_shared(
     tool_id: &str,
     on_log: &(dyn Fn(&str, &str) + Send + Sync),
-) -> installer::InstallToolResult {
-    let skill = installer::load_skill();
+) -> Result<installer::InstallToolResult, String> {
+    let skill = installer::load_skill()?;
     // 日志尾巴 + 首个错误快照 + 失败上报规则（预检拦截不报）都在 `report::InstallLogTail`，
     // 与 `upgrade_cli_tool` 共用同一份，别在这里再抄一遍。
     let log_tail = report::InstallLogTail::new();
@@ -4405,7 +4419,7 @@ fn install_ai_tool_shared(
         &r,
         &format!("skill v{} ({})", skill.version, skill.source),
     );
-    r
+    Ok(r)
 }
 
 /// 对话式安装：跑某个工具的安装流，日志走事件 `uking:wizard`。
@@ -4424,7 +4438,7 @@ async fn install_tool(app: AppHandle, tool_id: String) -> Result<installer::Inst
         })
     })
     .await
-    .map_err(|e| format!("安装任务异常: {e}"))
+    .map_err(|e| format!("安装任务异常: {e}"))?
 }
 
 /// 环境预检 + 免提权自动修（PATH 丢 System32 等）。
@@ -5912,7 +5926,7 @@ async fn upgrade_cli_tool(
 ) -> Result<installer::InstallToolResult, String> {
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let skill = installer::load_skill();
+        let skill = installer::load_skill()?;
         // 未安装的先拦下：**没装谈不上升级**，让一键升级逐个跳过而不是白跑一遍流水线。
         // 注意判「装没装」要用 spec.bin（claude-code 的 bin 是 claude），不是 skill id。
         if let Some(spec) = skill.tools.get(&tool_id) {
@@ -6269,7 +6283,13 @@ fn run_install_gate_test(tools: &[String]) -> i32 {
         let broken = probe_broken_fingerprint(tool);
         eprintln!("[gate-test] {tool} 装前探伤: {:?}", broken);
         let logs = std::sync::Mutex::new(Vec::<String>::new());
-        let skill = installer::load_skill();
+        let skill = match installer::load_skill() {
+            Ok(skill) => skill,
+            Err(error) => {
+                println!("{}", serde_json::json!({ "ok": false, "error": error }));
+                return 1;
+            }
+        };
         let r = installer::install_tool(&skill, tool, &|phase: &str, line: &str| {
             eprintln!("[{phase}] {line}");
             if let Ok(mut g) = logs.lock() {
@@ -6458,7 +6478,14 @@ fn run_install_test_cjk(tool: &str) -> i32 {
     std::env::set_var("HOME", &sb);
     std::env::set_var("UKING_TEST_HOME", &sb);
 
-    let skill = installer::load_skill();
+    let skill = match installer::load_skill() {
+        Ok(skill) => skill,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&sandbox);
+            println!("{}", serde_json::json!({ "ok": false, "error": error }));
+            return 1;
+        }
+    };
     let logs = std::sync::Mutex::new(Vec::<String>::new());
     let r = installer::install_tool(&skill, tool, &|phase: &str, line: &str| {
         eprintln!("[{phase}] {line}");
@@ -6520,7 +6547,15 @@ fn run_selfcheck(out_path: Option<String>) -> ! {
     let act = |id: &str| actions::run(id, serde_json::json!({}))
         .unwrap_or_else(|e| serde_json::json!({ "error": e }));
     let detect = act(actions::STACK_INSPECT);
-    let skill = installer::load_skill();
+    let skill = match installer::load_skill() {
+        Ok(skill) => skill,
+        Err(error) => {
+            let path = out_path.unwrap_or_else(|| "uking-selfcheck.json".into());
+            let report = serde_json::json!({ "ok": false, "error": error });
+            let _ = std::fs::write(path, report.to_string());
+            std::process::exit(1);
+        }
+    };
 
     let mut apply_check = serde_json::json!(null);
     let mut custom_check = serde_json::json!(null);

@@ -1,5 +1,23 @@
 /** 英文覆盖字典 · 新手引导 + 装机向导（Guide.tsx / Wizard.tsx）。 */
 export const onboarding: Record<string, string> = {
+  "检查 Claude Code、Windows Terminal、PowerShell 7 和 Git。只为 Claude Code 选择模型服务。": "Checking Claude Code, Windows Terminal, PowerShell 7 and Git. Only Claude Code will be configured.",
+  "检查 Claude Code。保留已有账号和模型设置。": "Checking Claude Code. Existing accounts and model settings will be preserved.",
+  "（设备钱包余额 {bal}）": " (Device wallet balance {bal})",
+  "无法确认 Claude Code 的账号和模型设置。请在「我的 AI」重新检查。": "Could not verify your Claude Code account and model settings. Check again in My AI.",
+  "Claude Code 已安装。保留现有账号和模型设置，未发起测试请求。": "Claude Code is installed. Your account and model settings were kept. No test request was sent.",
+  "本次自检项目均已通过。": "All checks passed.",
+  "本次配置范围为 {list}。选择云服务后，连通测试会发送一条消息，可能产生费用。": "Applies to {list}. Testing a cloud service sends a message and may incur a charge.",
+  "检测到设置已变化，已停止操作。请在「我的 AI」确认当前配置。": "Settings changed. Setup stopped. Check the current settings in My AI.",
+  "暂不配置": "Skip setup",
+  "未能读取所选服务，请在「我的 AI」中重新检查。": "Could not load this service. Check again in My AI.",
+  "已为 {list} 还原官方直连。请打开工具完成登录。": "Restored direct access for {list}. Open the tool to sign in.",
+  "重新选择服务": "Choose a service again",
+  "设备钱包余额 {bal}。使用设备钱包将按实际用量计费。": "Device wallet balance {bal}. Usage will be billed to this wallet.",
+  "设备钱包余额 {bal}，当前额度不足。也可以使用自己的 Key 或稍后配置。": "Device wallet balance {bal}. There is not enough credit. Use your own key or finish setup later.",
+  "当前额度不足以发起请求。请检查设备钱包，或换其他服务。": "Not enough credit for this request. Check your device wallet or choose another service.",
+  "连通测试通过，已收到模型回复。": "Connection test passed. The model replied.",
+  "连接验证失败。请查看上面的错误，重试或更换服务。": "Connection test failed. Check the error above, then retry or switch services.",
+  "设备钱包已变更或暂时不可用。请重新选择服务，原配置已保留。": "Your wallet changed or is temporarily unavailable. Your settings were kept. Select a service again.",
   // ---- Wizard：「让 AI 来安装」（2026-10-21）----
   "让 AI 来安装": "Let AI install",
   "勾选后不跑自动安装，直接把脱敏的安装任务交给维护助手": "When checked, skip the automatic install and hand a redacted install task to the Maintenance Assistant",

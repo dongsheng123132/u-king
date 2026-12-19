@@ -588,29 +588,6 @@ fn run_turn(
         let from_stderr = err_buf.lock().map(|g| g.clone()).unwrap_or_default();
         failure_text(&from_stderr, state.result_error())
     };
-    // 🔴 失败原文落盘（2026-11-02 客户「咋老跳出这个」）。
-    //
-    // 客户截图里只剩半句「我没认出这是哪种问题」，原始报错被截掉了 —— 而我们手里唯一的
-    // 证据原本就是客户那张截图。客户**拿不到**：他得先找回那个会话、还得保证窗口没关。
-    // 所以把正文写进 `~/.uking/logs/chat.log`（「技术支持」整包会带上它），
-    // 排障不必再回头求客户重新截图。
-    //
-    // 脱敏边界：**只写报错正文**（上游错误 / CLI 诊断），不写提示词、不写工具入参 ——
-    // 跟 `TurnLog` 既有规矩一致（这份日志会随技术支持整份上传）。
-    // 截尾 400 字：关键信息通常在最后，跟界面上折进代码块的口径一致。
-    // 成功轮一个字都不写 —— 日志不是聊天记录。
-    let will_fail = !wd.stalled() && !interrupted && code != Some(0);
-    if will_fail && !err_text.trim().is_empty() {
-        let tail: String = err_text
-            .chars()
-            .rev()
-            .take(400)
-            .collect::<Vec<char>>()
-            .into_iter()
-            .rev()
-            .collect();
-        crate::ulog::write("chat", &format!("turn err={tail}"));
-    }
     // 收尾事件：卡死/成功/中断/错误。
     // **卡死判定必须排在 interrupted 前面** —— 看门狗是靠杀进程收场的，进程状态上跟「人按了停止」
     // 长得一模一样。谁在前面谁定性，摆错顺序就会把「它挂了」报成「你停了它」，客户再也不会告诉我们。
@@ -630,10 +607,7 @@ fn run_turn(
     }
     // 日志里的定性**读同一个 done 事件**，不另起一套判断 —— 否则界面说「你停了它」、
     // 日志说「它挂了」，两边都不可信（同一事实只留一份，宪法第 8 条）。
-    tlog.finish(
-        done.get("status").and_then(|s| s.as_str()).unwrap_or("?"),
-        code,
-    );
+    tlog.finish_done(&done, code);
     let _ = on_event.send(done);
     Ok(())
 }

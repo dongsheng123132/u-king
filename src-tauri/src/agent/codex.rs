@@ -369,6 +369,9 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
                     ev.get("name").and_then(|n| n.as_str()),
                 );
                 if ev.get("kind").and_then(|k| k.as_str()) == Some("done") {
+                    if ev["status"] == "error" {
+                        tlog.note_error(ev["message"].as_str().unwrap_or_default());
+                    }
                     if let Some(obj) = ev.as_object_mut() {
                         obj.insert("billing".into(), json!(billing));
                     }
@@ -409,7 +412,7 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
         obj.insert("billing".into(), json!(billing));
     }
     // 定性读同一个 done 事件，不另起一套判断（同 claude.rs）。
-    tlog.finish(done.get("status").and_then(|s| s.as_str()).unwrap_or("?"), code);
+    tlog.finish_done(&done, code);
     let _ = on_event.send(done);
     Ok(())
 }

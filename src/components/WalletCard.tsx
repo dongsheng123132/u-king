@@ -68,7 +68,7 @@ export function WalletCard({
       } else {
         const dk = await invoke<DeviceKey>("get_device_key");
         onDeviceKeyChange?.(dk);
-        if (toast) onToast(toast);
+        if (toast) onToast(dk.balance ? toast : t("暂时无法查询设备钱包余额，请稍后重试。"));
       }
     } catch (e) {
       onToast(t("刷新余额失败：") + String(e));
@@ -181,16 +181,16 @@ export function WalletCard({
         <span
           className={cn(
             "font-mono text-[13px] font-semibold",
-            deviceKey && !charged ? "text-red-300" : "text-accent",
+            deviceKey?.balance && !charged ? "text-red-300" : "text-accent",
           )}
         >
-          {deviceKey?.balance?.text ?? (deviceKey ? t("待充值") : t("检测中…"))}
+          {deviceKey?.balance?.text ?? (deviceKey ? t("余额暂不可用") : t("检测中…"))}
         </span>
         <button
           onClick={onRecharge}
           className="ml-auto inline-flex items-center gap-1.5 px-3 h-7 rounded-md bg-accent text-white text-[11.5px] font-semibold hover:bg-accent-600"
         >
-          {charged ? t("继续充值") : t("去充值开通")}
+          {t("充值")}
         </button>
         <button
           onClick={() => void reload(t("已刷新余额"))}

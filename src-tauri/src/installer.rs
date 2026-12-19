@@ -471,9 +471,9 @@ pub struct InstallToolResult {
 /// 给 `runtime.aitool.install` 的 schema 当 enum 用：这是唯一真相源
 /// （`install-windows.json`）本身的 key，不是另抄一份 id 列表——热下发清单换了新工具，
 /// 这里要等下一次内嵌清单同步才跟上，属于「enum 略保守」而不是「凭空编了一份」。
-pub fn embedded_tool_ids() -> Vec<String> {
-    let skill: Skill = serde_json::from_str(EMBEDDED_SKILL).expect("内嵌 install-windows.json 解析失败");
-    skill.tools.into_keys().filter(|id| !is_retired_tool(id)).collect()
+pub fn embedded_tool_ids() -> Result<Vec<String>, String> {
+    let skill = parse_embedded_skill(EMBEDDED_SKILL)?;
+    Ok(skill.tools.into_keys().filter(|id| !is_retired_tool(id)).collect())
 }
 
 /// 已经下架的一方集成 / 工具 —— **清单里还留着它们的安装步骤，那是给老客户端用的兼容层**。
@@ -491,12 +491,26 @@ fn is_retired_tool(id: &str) -> bool {
     RETIRED_TOOL_IDS.iter().any(|r| r.eq_ignore_ascii_case(id.trim()))
 }
 
-/// 加载 skill：先内嵌，再尝试服务器下发（version 更大才覆盖）。
-pub fn load_skill() -> Skill {
-    let mut skill: Skill =
-        serde_json::from_str(EMBEDDED_SKILL).expect("内嵌 install-windows.json 解析失败");
+fn parse_embedded_skill(raw: &str) -> Result<Skill, String> {
+    // 动作表在安装之外也会读取本清单。损坏时只停用依赖它的操作。
+    const DAMAGED: &str = "U-King 内置安装清单损坏，请从官网下载并重新安装最新版 U-King";
+    let mut skill: Skill = serde_json::from_str(raw)
+        .map_err(|e| format!("{DAMAGED}（install-windows.json 第 {} 行，第 {} 列）", e.line(), e.column()))?;
+    if skill.tools.keys().all(|id| is_retired_tool(id)) {
+        return Err(format!("{DAMAGED}（没有可安装的工具）"));
+    }
     skill.source = "embedded".into();
-    select_skill(skill, fetch_remote_skill())
+    Ok(skill)
+}
+
+/// 内嵌清单决定可用工具与版本基线。无法读取基线时不请求远端清单。
+pub fn load_skill() -> Result<Skill, String> {
+    load_skill_with(EMBEDDED_SKILL, fetch_remote_skill)
+}
+
+fn load_skill_with(raw: &str, fetch: impl FnOnce() -> Option<Skill>) -> Result<Skill, String> {
+    let embedded = parse_embedded_skill(raw)?;
+    Ok(select_skill(embedded, fetch()))
 }
 
 fn select_skill(skill: Skill, remote: Option<Skill>) -> Skill {
@@ -6058,9 +6072,9 @@ pub struct EnvToolsResult {
 /// 进度回调故意用裸 `&(dyn Fn(&str) + Send + Sync)` 而不是 `actions::ProgressSink`：
 /// 那样 installer 就要反向依赖协议层，而依赖方向只能「新模块 → 老的公共助手」。
 /// 两者结构完全一致，调用点直接传得进去。
-pub fn install_env_tools(progress: &(dyn Fn(&str) + Send + Sync)) -> EnvToolsResult {
+pub fn install_env_tools(progress: &(dyn Fn(&str) + Send + Sync)) -> Result<EnvToolsResult, String> {
     let log = |_stream: &str, msg: &str| progress(msg);
-    let skill = load_skill();
+    let skill = load_skill()?;
     let node = match ensure_node(&skill, &log) {
         Ok(()) => "ok".to_string(),
         Err(e) => format!("fail: {e}"),
@@ -6085,7 +6099,7 @@ pub fn install_env_tools(progress: &(dyn Fn(&str) + Send + Sync)) -> EnvToolsRes
         Ok(()) => (if cfg!(windows) { "ok" } else { "skip" }).to_string(),
         Err(e) => format!("fail: {e}"),
     };
-    EnvToolsResult { node, git, pwsh, command_guard }
+    Ok(EnvToolsResult { node, git, pwsh, command_guard })
 }
 
 /// 停掉「可执行文件落在 `dir` 底下」的所有进程，返回停掉的个数（Windows 专用；其他平台恒 0）。
@@ -6392,7 +6406,7 @@ pub fn ensure_git(on_log: &(dyn Fn(&str, &str) + Send + Sync)) -> Result<(), Str
 
     let pkg = std::env::temp_dir().join("uking-portablegit.7z.exe");
     let pkg_s = pkg.display().to_string();
-    let skill = load_skill();
+    let skill = load_skill()?;
     // 便携 Git ~60MB；50MB 兜底挡代理错误页/半包（SHA 已核对确切字节）。
     download_with_fallback(GIT_URL, &pkg_s, &skill.mirror_fallback, GIT_SHA, 50_000_000, 0, on_log)
         .map_err(|e| format!("下载便携 Git 失败: {e}"))?;
@@ -9012,12 +9026,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn broken_embedded_skill_stops_before_remote_lookup() {
+        let mut empty: serde_json::Value = serde_json::from_str(EMBEDDED_SKILL).unwrap();
+        empty["tools"] = serde_json::json!({});
+        for raw in ["{\n  \"version\": 1,\n?", "{}", &empty.to_string()] {
+            let error = load_skill_with(raw, || panic!("内置清单损坏时不得请求远端")).unwrap_err();
+            assert!(error.contains("内置安装清单损坏") && error.contains("重新安装"));
+        }
+    }
+
     /// 反向判据：真正跑在 exe 里的那份内嵌清单（`skills/install-windows.json`）
     /// 本身必须一直能被当前 `Skill` 结构体解析——防止只改了 JSON 却没跟结构体对齐。
     #[test]
     fn embedded_skill_still_parses_with_provider_templates_field() {
-        let skill: Skill = serde_json::from_str(EMBEDDED_SKILL).expect("内嵌清单应当能解析");
+        let skill = load_skill_with(EMBEDDED_SKILL, || None).expect("内嵌清单应当能解析");
+        assert_eq!(skill.source, "embedded");
         assert!(!skill.tools.is_empty(), "内嵌清单不该是空的");
+        let ids = embedded_tool_ids().unwrap();
+        assert!(ids.iter().any(|id| id == "claude-code"));
+        assert!(ids.iter().all(|id| !is_retired_tool(id)));
     }
 
     /// 长路径检测的解析。装机失败存量里第 2 大桶（23 台）走的就是这条判据，

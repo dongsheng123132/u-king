@@ -484,7 +484,7 @@ export function App() {
       setDeviceKey(dk);
       invoke<typeof setupState>("get_setup_state").then(setSetupState).catch(() => {});
       if (!silent) {
-        flash(dk.charged ? tr("已刷新余额：{text}", { text: dk.balance?.text ?? tr("可用") }) : tr("还没查到充值到账，稍等几秒再刷新"));
+        flash(dk.balance ? tr("已刷新余额：{text}", { text: dk.balance.text }) : tr("暂时无法查询设备钱包余额，请稍后重试。"));
       }
       return dk;
     } catch (e) {
@@ -875,8 +875,7 @@ export function App() {
   // 历史实现（dockApps / onLaunchDock / DockApp 类型）看 git。
 
   const startWizard = () => setWizard((w) => ({ runId: (w?.runId ?? 0) + 1, preselect: null }));
-  // 一键全安装：进装机向导，预选 "all" —— Wizard 自动排队装好 Claude Code 和必要环境
-  // + 自动接虾盘云 + 弹 ClawX 下载（不是把工具市场里所有可装工具都装一遍）
+  // "all" 保留旧入口参数。只装 Claude Code 和必要环境，已有账号保持原样。
   const startInstallAll = () => {
     setTab("setup");
     setWizard((w) => ({ runId: (w?.runId ?? 0) + 1, preselect: "all" }));
@@ -1087,10 +1086,10 @@ export function App() {
             <div className="flex h-full min-h-0 flex-col">
               {/* 2026-10-22 用户口径：余额 0 时在对话里直接给「一键充值」按钮，不只闪一句提示。
                   只在用内置钱包且没充值时出现；用自己的 Key 的用户不打扰。 */}
-              {deviceKey && !deviceKey.charged && !usingOwnKey && (
+              {deviceKey?.balance && !deviceKey.charged && !usingOwnKey && (
                 <div className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-warning-500/30 bg-warning-500/[0.08] px-4 py-2 text-[12px] text-warning-700 dark:text-warning-400">
                   <span className="min-w-0 flex-1 font-medium">
-                    {tr("内置额度还是 0：充个值马上就能开始聊（支持 ¥1 起体验，¥1 = 50 万 tokens）。")}
+                    {tr("设备钱包额度不足。可以充值，或在「AI 设置」中使用自己的账号。")}
                   </span>
                   <button
                     onClick={() => openRechargeAndWatch(deviceKey.recharge_url)}
@@ -1207,7 +1206,8 @@ export function App() {
               // 例外：「该充值了」是开始使用前的最后一步 —— 一键安装完即落 myai，必须在这里也提醒，
               //（否则装完落地页吞掉充值入口，客户反馈「提醒不够」）。
               setupState={
-                tab === "localllm" || tab === "feedback" || tab === "xiapan" || tab === "skills"
+                tab === "localllm" || tab === "feedback" || tab === "xiapan" || tab === "skills" ||
+                (setupState?.next_step === "recharge" && (tab === "toolhub" || !deviceKey?.balance || deviceKey.charged || usingOwnKey))
                   ? null
                   : tab === "myai" || tab === "toolhub"
                     ? setupState?.next_step === "recharge" || setupState?.clawx_needs_xiapan
@@ -1352,7 +1352,7 @@ export function App() {
                   dshBusy={!!dshProgress}
                   detecting={detectingTools}
                   historyButton={<SessionJump onEnter={() => setTab("workbench")} />}
-                  renderResume={(showStart) => <ResumeSession showStart={showStart} onEnter={() => setTab("workbench")} />}
+                  resume={<ResumeSession onEnter={() => setTab("workbench")} />}
                   tools={tools}
                   driver={driver}
                   deviceKey={deviceKey}
@@ -1375,8 +1375,7 @@ export function App() {
                   onGoSetup={startInstallAll}
                   onGoDoctor={() => setTab("myai")}
                   onGoChat={() => setTab("workbench")}
-                  onGoWorkbench={() => setTab("workbench")}
-                  usingOwnKey={usingOwnKey}
+                  onRefreshBalance={() => void refreshDeviceKey()}
                   onGoTermWb={() => setTab("workbench")}
                   termSnapshot={termSnapshot}
                   recoveringTermSnapshot={recoveringTermSnapshot}
@@ -1802,9 +1801,9 @@ function DriverBar({
         <Wand2 size={18} />
       </span>
       <div className="flex-1 min-w-[220px]">
-        <h2 className="text-[15px] font-semibold text-ink-0">{t("AI 装机 · 软件免费，用 AI 才充值")}</h2>
+        <h2 className="text-[15px] font-semibold text-ink-0">{t("安装与配置")}</h2>
         <p className="text-[12px] text-ink-3 mt-1">
-          {t("第一次用点「一键全安装」最省事，工具全部免费，真正用 AI 时才消耗余额。")}
+          {t("推荐安装只检查 Claude Code 和必要环境。可以使用已有账号，或选择模型服务。")}
         </p>
         {/* 装不上的兜底入口：放在装机向导顶部（客户反复装、装失败都在这页），点开通用手动安装
             与排错教程（清代理 / 装 Node / 换源 / 放开脚本策略 + 各工具逐条命令）。 */}
@@ -1831,12 +1830,14 @@ function DriverBar({
           </div>
           <div className="font-mono text-[10px] mt-0.5">
             {deviceKey ? (
-              lowBalance ? (
-                <span className="text-red-300">{t("余额偏低，Codex 可能不够一次请求")}</span>
+              !deviceKey.balance ? (
+                <span className="text-ink-3">{t("余额暂不可用")}</span>
+              ) : lowBalance ? (
+                <span className="text-red-300">{t("可能不足一次请求")}</span>
               ) : deviceKey.charged ? (
                 <span className="text-accent">{t("虾盘云已开通")}</span>
               ) : (
-                <span className="text-ink-3">{t("未充值（软件免费，对话前充值）")}</span>
+                <span className="text-ink-3">{t("设备钱包额度不足")}</span>
               )
             ) : (
               <span className="text-ink-4">{t("内置 Key 检测中…")}</span>
@@ -1850,14 +1851,14 @@ function DriverBar({
           className="inline-flex items-center gap-1.5 px-3.5 h-10 rounded-lg border border-white/[0.10] text-accent text-[12px] font-medium hover:bg-white/[0.04] transition-colors"
           title={t("充值开通虾盘云")}
         >
-          {deviceKey?.charged ? t("补充余额") : t("充值开通")}
+          {t("充值")}
         </button>
         <button
           onClick={onInstallAll}
           className="inline-flex items-center gap-2 px-5 h-10 rounded-lg bg-accent text-white text-[13px] font-semibold hover:bg-accent-600 transition-shadow"
         >
           <Download size={14} />
-          {t("一键全安装")}
+          {t("安装 Claude Code 和必要环境")}
         </button>
         <button
           onClick={onStart}
@@ -2420,13 +2421,13 @@ function MyAI({
               <Wand2 size={26} className="text-accent" />
             </span>
             <p className="text-[15px] font-medium text-ink-0 mb-1">{tr("还没装任何 AI 工具")}</p>
-            <p className="text-[12px] text-ink-3 mb-5">{tr("点「一键全安装」自动装好 Claude Code 和必要环境 + 接好虾盘云，开箱即用")}</p>
+            <p className="text-[12px] text-ink-3 mb-5">{tr("推荐安装只检查 Claude Code 和必要环境。可以使用已有账号，或选择模型服务。")}</p>
             <div className="flex items-center justify-center gap-2">
               <button
                 onClick={onInstallAll}
                 className="inline-flex items-center gap-1.5 px-5 h-10 rounded-xl bg-accent text-white text-[13px] font-semibold hover:bg-accent-600 shadow-sm transition-colors"
               >
-                <Download size={14} /> {tr("一键全安装")}
+                <Download size={14} /> {tr("安装 Claude Code 和必要环境")}
               </button>
               <button
                 onClick={onGoInstall}
