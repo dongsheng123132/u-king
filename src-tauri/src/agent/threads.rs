@@ -217,11 +217,13 @@ pub fn norm_model(s: Option<&str>) -> Option<String> {
 
 /// 记住这一轮的线程 id。**每轮都调**（那家工具可能在续接后换了 id），
 /// id 相同就只刷新时间戳、不重复写盘。
+#[cfg(test)]
 pub fn remember(agent: &str, task_id: &str, id: &str) {
     remember_with_model(agent, task_id, id, None);
 }
 
 /// 连模型一起记。model = 本轮顶栏"换模型"的值（None = 跟 preset 默认）。
+#[cfg(test)]
 pub fn remember_with_model(agent: &str, task_id: &str, id: &str, model: Option<&str>) {
     remember_with_model_at_epoch(agent, task_id, id, model, None);
 }

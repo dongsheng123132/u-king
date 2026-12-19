@@ -387,6 +387,7 @@ pub fn claude_context_limit_probe() -> Option<(String, String, String)> {
 /// 🔴 判据必须按工具分开 —— `delegation_env` 返回的列表是 claude 半边 + codex 半边拼的，
 /// 只要有一半没自持凭据它就非空；拿「列表非空」判 claude 轮，会在「codex 自持、claude 也自持」
 /// 的机器上误判成委托（claude 明明直连官方却按镜像策略清代理，bug 复活）。
+#[cfg(test)]
 pub fn claude_delegated() -> bool {
     !claude_owns_config()
 }

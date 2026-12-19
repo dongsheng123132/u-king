@@ -184,6 +184,8 @@ mod tests {
 
     // 同一份测试程序分别扮演宿主、命令和命令派生的写入者。仅宿主持有托管句柄。
     #[test]
+    // service 模式故意让 writer 活到 release，Job Object 会负责回收它，不能提前 wait。
+    #[allow(clippy::zombie_processes)]
     fn host_exit_and_stop() {
         if let Ok(role) = std::env::var("UKING_TEST_PROCESS_ROLE") {
             let root = std::path::PathBuf::from(std::env::var_os("UKING_TEST_HOME").unwrap());
@@ -235,7 +237,13 @@ mod tests {
                     None
                 };
                 until(|| child.try_wait().unwrap().is_some());
-                assert_eq!(child.wait().unwrap().success(), ok);
+                let status = child.wait().unwrap();
+                // Windows Job Object 终止子进程时，退出码可能仍然报告为 0。
+                // 该测试在下面用 writer-late / command-late 的副作用确认确实已收走，
+                // 因此只在 Unix 保留「被停止必须非 0」这一退出码断言。
+                if ok || !cfg!(windows) {
+                    assert_eq!(status.success(), ok, "{mode}: 子进程状态 {status:?}");
+                }
                 assert_eq!(stop.finish(ok), !ok);
                 if let Some(wd) = wd {
                     assert!(wd.stalled());

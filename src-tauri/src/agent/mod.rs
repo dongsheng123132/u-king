@@ -524,6 +524,8 @@ impl TurnLog {
 }
 
 #[cfg(test)]
+// 该测试模块固定放在 TurnLog 实现旁边，方便审阅日志账本契约，后面的平台看门狗测试仍需留在文件末尾。
+#[allow(clippy::items_after_test_module)]
 mod turnlog_tests {
     use super::*;
 
