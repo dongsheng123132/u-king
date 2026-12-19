@@ -9,10 +9,11 @@
  *
  * 会话是 display 保活的：切会话不杀 PTY、不丢对话；切走再回来接着看。
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useWorkbench } from "./store";
 import { dirBasename, type Task, type Engine } from "./types";
+import { StartClaudeChat } from "./SessionJump";
 import { SessionList } from "./SessionList";
 import { Chat } from "./Chat";
 import { queueHandoff } from "./handoff";
@@ -43,7 +44,6 @@ export function UWorkspace({ visible = true, onToast, pendingChatPrompt, onConsu
 }) {
   const { t: tr } = useI18n();
   const { state, addTask, setTaskStatus, activate, renameTask, retryLoad } = useWorkbench();
-  const autoCreated = useRef(false);
   // LRU 已访问会话 id 列表（队头最新）；只挂载「最近访问的 KEEP_ALIVE_MAX 个 ∪ 正在跑任务的 ∪ 锁定保活（开过终端或有待落盘消息）的」。
   const [recentIds, setRecentIds] = useState<string[]>([]);
   const [pinnedIds, setPinnedIds] = useState<Set<string>>(() => new Set());
@@ -76,20 +76,8 @@ export function UWorkspace({ visible = true, onToast, pendingChatPrompt, onConsu
     return state.tasks.filter((t) => keep.has(t.id));
   }, [visible, state.tasks, state.activeId, recentIds, pinnedIds]);
 
-  // 首次加载后一个会话都没有 → 用主目录自动建一个（不必先选文件夹就能聊，对齐 OpenCodex）
-  useEffect(() => {
-    if (!visible || !state.loaded || pendingChatPrompt || autoCreated.current || state.tasks.length > 0) return;
-    autoCreated.current = true;
-    invoke<{ home_dir?: string }>("get_env")
-      .then((env) => { if (env?.home_dir) void addTask(env.home_dir, "manual", true); })
-      .catch(() => {});
-  }, [visible, state.loaded, state.tasks.length, addTask, pendingChatPrompt]);
-
-  // 「发一句话」handoff（AI 优化大师等页面的「让 AI 帮你…」）——
-  // 建一个会话 → 把提示词投进信箱 → 激活它（Chat 挂载时自取并自动发给 AI）。
   useEffect(() => {
     if (!state.loaded || !pendingChatPrompt) return;
-    autoCreated.current = true;
     void (async () => {
       const env = await invoke<{ home_dir?: string }>("get_env").catch(() => null);
       const dir = env?.home_dir || ".";
@@ -126,7 +114,7 @@ export function UWorkspace({ visible = true, onToast, pendingChatPrompt, onConsu
       <div className="flex-1 min-w-0 min-h-0 relative bg-bg-2">
         {state.tasks.length === 0 ? (
           <div className="absolute inset-0 grid place-items-center text-center px-8">
-            <div className="text-ink-3 text-[13px]">{tr("左侧「新建项目」选个文件夹，开始干活")}</div>
+            <StartClaudeChat />
           </div>
         ) : (
           mountedTasks.map((t: Task) => {

@@ -15,6 +15,7 @@ mod cmdline;
 pub mod codex;
 mod launcher;
 mod protocol;
+pub(crate) mod replies;
 pub mod threads;
 
 /// 「AI 工具专项修复」体检的两个对象。加一个新的 agent 只改这里。

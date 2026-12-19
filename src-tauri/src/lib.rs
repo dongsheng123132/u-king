@@ -601,10 +601,16 @@ fn open_dir_external(path: String, app: String) -> Result<(), String> {
 /// 目录不在 scope 里就 **HTTP 403（文件预览失败）**。这里按用户实际打开的根目录动态放行，
 /// 既能预览任意文件夹，又不必把全盘静态开进配置（比 `**` 静态放行更收敛）。
 #[tauri::command]
-fn allow_fs_preview(app: AppHandle, path: String) -> Result<(), String> {
+fn allow_fs_preview(app: AppHandle, path: String, file_only: Option<bool>) -> Result<(), String> {
     let p = path.trim();
     if p.is_empty() {
         return Err("空路径".into());
+    }
+    // 对话里的图片路径来自工具输出，只放行这一份文件，不能扩大到整个项目目录。
+    if file_only == Some(true) {
+        return app.asset_protocol_scope()
+            .allow_file(p)
+            .map_err(|e| format!("授权预览文件失败: {e}"));
     }
     app.asset_protocol_scope()
         .allow_directory(p, true)
@@ -912,18 +918,9 @@ fn browser_runtime_install_decision(preflight: Result<serde_json::Value, String>
     }
 }
 
-/// 「当前各工具在用哪个驱动」这份状态的版本号。
-///
-/// 直接对 `driver_status()` 的序列化结果取版本 —— 这样版本变不变**完全等于用户看到的
-/// 状态变不变**，不会出现「文件时间戳动了但内容没变」的假冲突。多终端 / uu-switch /
-/// 用户手改配置，任何一种改动都会让它变。
+/// 同一服务下更换凭据不会改变公开的 DriverStatus，版本还需覆盖本机的配置摘要。
 fn driver_state_version() -> String {
-    driver_snapshot_version(&providers::driver_status())
-}
-
-fn driver_snapshot_version(status: &providers::DriverStatus) -> String {
-    let snapshot = serde_json::to_string(status).unwrap_or_default();
-    actions::version_of(&snapshot)
+    agent::replies::Configs::read().version(&providers::driver_status())
 }
 
 /// 逐项清理的**唯一实现**。返回「是否需要退出进程才能完成」（删 `~/.uking` 要走延迟脚本）。
@@ -1049,6 +1046,10 @@ fn sync_device_wallet_consumers(key: Option<&str>) -> Result<(), String> {
     // 保留已从工具目录下架的存量消费者。
     for &tool in providers::APPLY_ALL_TARGETS.iter().chain(providers::LEGACY_RETIRED_TARGETS) {
         if !status.active.get(tool).is_some_and(|id| id == "xiapan") {
+            continue;
+        }
+        if tool == "claude" && (!status.claude_base.as_deref().is_some_and(providers::is_xiapan_endpoint)
+            || !device::claude_wallet_matches()) {
             continue;
         }
         let model = match tool {
@@ -1472,13 +1473,15 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
             &["active", "clawx_installed", "hermes_installed", "claude_own_key", "state_version"],
             |_, _, _| {
                 // 状态与版本来自同一次读取，避免检查期间刚切换的账号被旧视图覆盖。
+                let configs = agent::replies::Configs::read();
                 let status = providers::driver_status();
-                let version = driver_snapshot_version(&status);
+                let version = configs.version(&status);
                 let mut v = action_json(status)?;
                 // 把状态版本一并交出去：调用方读到它、决定要改什么、再带着它调
                 // runtime.driver.apply。中间被别的终端/uu-switch 改过 → 版本对不上 → 拒绝覆盖。
                 if let Some(o) = v.as_object_mut() {
                     o.insert("state_version".into(), serde_json::Value::String(version));
+                    o.insert("last_reply_at".into(), configs.last_replies());
                 }
                 Ok(v)
             },
@@ -3676,6 +3679,48 @@ mod device_wallet_sync_tests {
     }
 
     #[test]
+    fn wallet_rotation_and_reset_only_update_the_matching_key_with_oauth_present() {
+        crate::testsandbox::with_sandbox("demo-wallet-oauth", &[".uking", ".claude"], |root| {
+            let path = root.join(".claude/settings.json");
+            let oauth = root.join(".claude/.credentials.json");
+            std::fs::write(&oauth, r#"{"oauth":"demo"}"#).unwrap();
+            let digest = device::sha256_hex_bytes(b"demo-old");
+            let wallet = serde_json::json!({"key":"demo-wallet", "previousKeyDigest":digest});
+            std::fs::write(root.join(".uking/device.json"), wallet.to_string()).unwrap();
+            let data = serde_json::json!({"env": {
+                "ANTHROPIC_BASE_URL":"https://api.u-claw.org.cn",
+                "ANTHROPIC_AUTH_TOKEN":"demo-old"
+            }});
+            std::fs::write(&path, data.to_string()).unwrap();
+            sync_device_wallet_consumers(Some("demo-wallet")).unwrap();
+            assert!(std::fs::read_to_string(&path).unwrap().contains("demo-wallet"));
+            sync_device_wallet_consumers(None).unwrap();
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("demo-wallet"));
+            assert_eq!(std::fs::read_to_string(&oauth).unwrap(), r#"{"oauth":"demo"}"#);
+        });
+    }
+
+    #[test]
+    fn same_endpoint_own_key_survives_wallet_sync_and_reset() {
+        crate::testsandbox::with_sandbox("demo-own-route", &[".uking", ".claude"], |root| {
+            let path = root.join(".claude/settings.json");
+            std::fs::write(root.join(".uking/device.json"), r#"{"key":"demo-wallet"}"#).unwrap();
+            let data = serde_json::json!({"env": {
+                "ANTHROPIC_BASE_URL":"https://api.u-claw.org.cn",
+                "ANTHROPIC_AUTH_TOKEN":"demo-own"
+            }}).to_string();
+            std::fs::write(&path, &data).unwrap();
+            let env = providers::delegation_env("demo-wallet");
+            assert!(!env.iter().any(|(key, _)| key.starts_with("ANTHROPIC_")));
+            assert_eq!(providers::turn_billing_source("claude", &env, Some("demo-wallet")), "other");
+            for key in [Some("demo-wallet"), None] {
+                sync_device_wallet_consumers(key).unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
+            }
+        });
+    }
+
+    #[test]
     fn wallet_sync_preserves_builtin_providers_without_custom_endpoints() {
         crate::testsandbox::with_sandbox("wallet-builtin-provider", &[".uking", ".pi/agent", ".config/opencode"], |root| {
             let fixtures = [
@@ -4696,7 +4741,7 @@ fn report_bug(kind: String, summary: String, detail: String) {
 fn require_image_b64(r: Result<providers::ImageResult, String>) -> Result<providers::ImageResult, String> {
     match r {
         Ok(img) if img.b64.is_some() => Ok(img),
-        Ok(_) => Err("图已经生成好了，但传回来时网络中断（图片刚生成时服务器中转最忙，慢是暂时的）。请稍等一两分钟点「重试」，一般第二次就能拿到。".into()),
+        Ok(_) => Err("服务已返回结果，但图片未能完整下载。请先检查服务商的历史记录，重新生成可能再次计费。".into()),
         Err(e) => Err(e),
     }
 }
@@ -4768,10 +4813,9 @@ async fn generate_image_edit(
 async fn export_draw(app: AppHandle, id: i64) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     tauri::async_runtime::spawn_blocking(move || {
-        let src = draw::draw_file_path(id).ok_or("找不到该图片（可能已被清空）")?;
-        let bytes = std::fs::read(&src).map_err(|e| format!("读取本地图片失败: {e}"))?;
+        let bytes = draw::export_bytes(id)?;
         let (_, ext) = draw::detect_image_format(&bytes)
-            .ok_or("这张图片文件已损坏，无法下载；请点「再画一版」重新生成")?;
+            .ok_or("无法导出这张图片，请检查本地文件或已另存的副本。")?;
         let filter_name = match ext {
             "jpg" => "JPEG 图片",
             "webp" => "WebP 图片",
@@ -4790,7 +4834,7 @@ async fn export_draw(app: AppHandle, id: i64) -> Result<Option<String>, String> 
         match dest {
             Some(fp) => {
                 let p = fp.into_path().map_err(|e| format!("路径无效: {e}"))?;
-                std::fs::copy(&src, &p).map_err(|e| format!("导出失败: {e}"))?;
+                crate::fs::atomic::atomic_write_with_mode(&p, &bytes, true).map_err(|e| format!("导出失败: {e}"))?;
                 Ok(Some(p.display().to_string()))
             }
             None => Ok(None),

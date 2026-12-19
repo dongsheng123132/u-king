@@ -7,9 +7,11 @@
  * 会话历史存组件内 state；面板靠 PanelArea 的 display 切换保活（切任务不丢历史）。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { invoke, convertFileSrc, Channel } from "@tauri-apps/api/core";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { Bot, FileEdit, Terminal as TermIcon, Eye, Globe, Wrench, RotateCcw, AlertTriangle, Copy, Check, X, ChevronDown, ChevronRight, Info, Play, Loader2, FolderOpen, Cpu, File as FileIcon, Sparkles } from "lucide-react";
+import { resolvePath } from "../term/fileLinks";
 import { panelChatKey } from "../session";
+import { TurnRecovery, finishTurn, invokeTurn, latestGap, turnGap, type TurnGap, type Stage } from "../TurnRecovery";
 import { DiffView } from "./DiffView";
 import { copyToClipboard } from "../../lib/clipboard";
 import { useDropZone, pathsToText } from "../../lib/fileDrop";
@@ -54,13 +56,18 @@ const MODEL_KEY = "uking.chatpanel.model.";
 
 // 对话历史持久化：存 localStorage（跨刷新/重启不丢，治「刷新后对话全清空」）。key 用 taskId
 // （= sessionId-engine，每会话每引擎一份）。工具输出可能很大，存档时截断防撑爆配额。
-function loadChatItems(key: string): Item[] {
+function closeUnconfirmedTools(items: Item[]): Item[] {
+  return items.map((it) => it.kind === "tool" && !it.done
+    ? { ...it, done: true, isError: true, unconfirmed: true } : it);
+}
+
+function loadChatItems(key: string): Item[] | null {
   try {
     const raw = localStorage.getItem(panelChatKey(key));
     const arr = raw ? JSON.parse(raw) : [];
-    return Array.isArray(arr) ? arr : [];
+    return Array.isArray(arr) ? closeUnconfirmedTools(arr) : null;
   } catch {
-    return [];
+    return null;
   }
 }
 function saveChatItems(key: string, items: Item[]) {
@@ -71,22 +78,11 @@ function saveChatItems(key: string, items: Item[]) {
         : it,
     );
     localStorage.setItem(panelChatKey(key), JSON.stringify(trimmed));
+    return true;
   } catch {
-    /* 配额满/隐私模式：放弃持久化，不影响使用 */
+    return false;
   }
 }
-
-/** 对话前置体检：claude 装没装 + 驱动配没配。 */
-type ReadyState = {
-  claudeFound: boolean;
-  hasDriver: boolean;
-  /** 这一轮**记在谁账上**：true = 客户自己的官方登录 / 自己的 Key，我们一个 env 都没注入。
-   *  见 `providers.rs::delegation_env` —— 客户自己配过就绝不覆盖（产品红线：不许抢登录态）。
-   *  只在报错时用得上，但正因为平时不显示，出事时它就是唯一能分清「谁家的 403」的依据。 */
-  ownAccount: boolean;
-  /** 本轮计费账户归属：仅 `xiapan` 允许露出内置设备钱包的直达充值入口。 */
-  billing: BillingSource;
-} | null;
 
 /** 「多久没新动静就该提醒一句」。后端的硬死线是 300s（agent/claude.rs::STALL_SECS），
  *  这里 90s 就先开口 —— 提醒在前、动手在后，别让人先干等五分钟再看到一句「已自动停止」。 */
@@ -98,7 +94,6 @@ const IDLE_HINT_SECS = 90;
  *  为什么非要分：原先这行写死「多半卡在一条很慢的命令上」。pc-***（2026-08-03）那次静默
  *  21 分钟，**一条命令都没在跑**，它停在「等模型回话」上 —— 客户照着这句去查自己的电脑，
  *  查一整天也查不到。替人做判断还把判断说错，比不说更伤。 */
-type Stage = "startup" | "tool" | "await" | "stream";
 
 /** 每个阶段一句**只陈述事实**的话（都是从事件流直接读出来的，不含推测），外加下一步怎么办。 */
 function stageHint(
@@ -145,8 +140,9 @@ type ToolItem = {
   output?: string;
   isError?: boolean;
   done: boolean;
+  unconfirmed?: boolean;
 };
-type TextItem = { kind: "text"; role: "user" | "assistant"; text: string; detail?: string; needRecharge?: boolean };
+type TextItem = { kind: "text"; gap?: TurnGap; role: "user" | "assistant"; text: string; detail?: string; needRecharge?: boolean };
 type UsageItem = { kind: "usage"; inTok: number; outTok: number; cacheRead: number; cacheWrite: number; costUsd: number; ms: number };
 type Item = TextItem | ToolItem | UsageItem;
 
@@ -409,7 +405,6 @@ export function ChatPanel({
   seedPrompt,
   onSeedSent,
   onSwitchToLight,
-  onAutoFallbackToLight,
   onBusyChange,
   isClosing,
 }: {
@@ -421,8 +416,6 @@ export function ChatPanel({
   onRecharge?: () => void;
   /** 没装 Claude Code 时允许小白一键切到内置轻助手，充完值马上就能聊 */
   onSwitchToLight?: () => void;
-  /** 空会话且未安装 Claude Code 时，自动平滑切到内置轻助手，避免先弹黄条拦人 */
-  onAutoFallbackToLight?: () => void;
   /** 通知宿主当前面板是否处于流式回复或识图忙碌态，避免被 LRU 淘汰或在回复中被归档截断 */
   onBusyChange?: (busy: boolean) => void;
   /** 宿主会话是否已进入归档关闭栅栏（返回 true 时拦下新发送） */
@@ -465,10 +458,16 @@ export function ChatPanel({
   /** 这个面板驱动的是哪个大脑 —— 一切对客户说话的地方都用它，别再写死「Claude」
    *  （codex 引擎下显示「Claude 正在干活」是明确的错话，小白会照着它去排错 Claude）。 */
   const agentName = agent === "codex" ? "Codex" : "Claude";
-  const [items, setItems] = useState<Item[]>(() => loadChatItems(taskId));
-  // 每次消息变化落盘（跨刷新/重启保活）
+  // 无法解析或读取时保留旧存档，避免一挂载就用空数组覆盖上轮记录。
+  const unreadable = useRef(false);
+  const [items, setItems] = useState<Item[]>(() => {
+    const stored = loadChatItems(taskId);
+    unreadable.current = stored === null;
+    return stored ?? [];
+  });
+  const [saveFailed, setSaveFailed] = useState(unreadable.current);
   useEffect(() => {
-    saveChatItems(taskId, items);
+    if (!unreadable.current) setSaveFailed(!saveChatItems(taskId, items));
   }, [taskId, items]);
   // 单条移除（报错/无用消息可单独关，不必清空整段——治「报错只能靠刷新/清空消除」）
   const removeItem = useCallback((i: number) => setItems((prev) => prev.filter((_, j) => j !== i)), []);
@@ -587,7 +586,8 @@ export function ChatPanel({
   useEffect(() => () => {
     onBusyChangeRef.current?.(false);
   }, []);
-  const [ready, setReady] = useState<ReadyState>(null);
+  const [missing, setMissing] = useState(false);
+  const stopping = useRef(false);
   // 「看命令」：只留最近一轮（不落 localStorage —— 重启后那条命令的 --resume 会话早失效，
   // 摆一条跑不通的命令比不摆更坏）。首轮发送前不显示，因为确实还没有命令可摆。
   const [cmd, setCmd] = useState<CmdInfo | null>(null);
@@ -636,58 +636,18 @@ export function ChatPanel({
   const idle = busy && lastBeatAt.current ? Math.floor((Date.now() - lastBeatAt.current) / 1000) : 0;
   void tick; // tick 只用来触发重渲，值本身不参与计算（时长一律现算，切后台回来也准）
   const scrollRef = useRef<HTMLDivElement>(null);
-  // 流式：当前正在累积的 assistant 文本下标
-  const streamingIdx = useRef<number | null>(null);
+  const streaming = useRef(false);
   // 本轮后端事件上报的实际计费归属（由后端在 spawn 前计算并随 command / done 事件下发，
   // 彻底与界面上的 driver 状态快照解耦，避免未写驱动配置漏掉充值或运行中刷新串轮）。
   const turnBillingRef = useRef<BillingSource>("unknown");
 
-  // 前置体检：claude 装没装 + 驱动配没配（决定是否拦在发送前给引导；空会话没装 Claude 时自动无缝回落内置轻助手）
-  const autoFallbackDone = useRef(false);
+  // 只检查本引擎是否缺失。探测失败不是缺失，账号归属由本轮实际计费事件确定。
   const readyReqIdRef = useRef(0);
   const checkReady = useCallback(async () => {
     const reqId = ++readyReqIdRef.current;
-    const [detect, driver] = await Promise.all([
-      invoke<any>("detect_stack").catch(() => null),
-      invoke<any>("get_driver_status").catch(() => null),
-    ]);
-    // 丢弃过期并发探测结果，避免旧的「未安装」响应把新装好的状态刷回黄条。
-    if (reqId !== readyReqIdRef.current) return;
-    // `active.<tool>` 是后端 `runtime.driver.inspect` 给的「这台机器上它现在挂在谁身上」。
-    // "xiapan" = 内置设备钱包；"official" = 客户官方登录；其余非空字符串 = 第三方自填供应商；缺省 = 未知。
-    const activeFor = agent === "codex" ? driver?.active?.codex : driver?.active?.claude;
-    const ownKey = agent === "codex" ? !!driver?.codex_own_key : !!driver?.claude_own_key;
-    const billing: BillingSource = ownKey
-      ? activeFor === "official"
-        ? "official"
-        : "other"
-      : activeFor === "xiapan"
-        ? "xiapan"
-        : activeFor === "official"
-          ? "official"
-          : typeof activeFor === "string" && activeFor.length > 0
-            ? "other"
-            : "unknown";
-    const claudeFound = agent === "codex" ? !!detect?.codex?.found : !!detect?.claude?.found;
-    setReady({
-      claudeFound,
-      hasDriver: agent === "codex" ? !!driver?.codex_provider : !!(driver?.claude_base || driver?.codex_provider),
-      ownAccount: billing === "official" || billing === "other",
-      billing,
-    });
-    if (
-      agent === "claude" &&
-      detect != null &&
-      !claudeFound &&
-      !autoFallbackDone.current &&
-      items.length === 0 &&
-      !busy &&
-      onAutoFallbackToLight
-    ) {
-      autoFallbackDone.current = true;
-      onAutoFallbackToLight();
-    }
-  }, [agent, busy, items.length, onAutoFallbackToLight]);
+    const detect = await invoke<Record<string, { found?: boolean }>>("detect_stack").catch(() => null);
+    if (reqId === readyReqIdRef.current) setMissing(detect?.[agent]?.found === false);
+  }, [agent]);
   useEffect(() => {
     if (!active) return;
     void checkReady();
@@ -707,6 +667,11 @@ export function ChatPanel({
     });
   }, []);
 
+  const recovery = busy ? undefined : latestGap(items);
+  useEffect(() => {
+    if (active && recovery) scrollToEnd();
+  }, [active, recovery, scrollToEnd]);
+
   // 把一个后端事件并进消息流
   const applyEvent = useCallback(
     (ev: any) => {
@@ -722,6 +687,7 @@ export function ChatPanel({
       } else if (kind === "text" || kind === "text_done") {
         stage.current = "stream";
       } else if (kind === "session") {
+        streaming.current = false;
         stage.current = "await";
       }
       const evBilling: BillingSource | null =
@@ -733,6 +699,7 @@ export function ChatPanel({
       }
       // 「看命令」事件不进消息流（它描述的是这一轮怎么跑的，不是对话内容）
       if (kind === "command") {
+        streaming.current = false;
         setCmd({ display: ev.display ?? "", teach: ev.teach ?? "", program: ev.program ?? agent, prompt_inlined: !!ev.prompt_inlined });
         return;
       }
@@ -741,80 +708,50 @@ export function ChatPanel({
         setNotice(ev.text ?? "");
         return;
       }
-      setItems((prev) => {
-        const next = [...prev];
-        if (kind === "text") {
-          // 流式片段：追加到当前 assistant 文本（没有则新建）
-          if (streamingIdx.current == null) {
-            next.push({ kind: "text", role: "assistant", text: ev.text });
-            streamingIdx.current = next.length - 1;
-          } else {
-            const it = next[streamingIdx.current];
-            if (it && it.kind === "text") it.text += ev.text;
+      if (kind === "text" || kind === "text_done") {
+        // React 可能重放更新函数。流式片段不在函数中修改 ref，也不原地修改上一帧。
+        const append = streaming.current;
+        streaming.current = kind === "text";
+        setItems((prev) => {
+          const last = prev[prev.length - 1];
+          if (append && last?.kind === "text" && last.role === "assistant") {
+            const text = kind === "text" ? last.text + ev.text
+              : ev.text?.startsWith(last.text) ? ev.text : last.text;
+            return [...prev.slice(0, -1), { ...last, text }];
           }
-        } else if (kind === "text_done") {
-          // 完整文本：若没流式过则补一条（避免重复：流式已有就跳过）
-          if (streamingIdx.current == null && ev.text) {
-            next.push({ kind: "text", role: "assistant", text: ev.text });
-          }
-          streamingIdx.current = null;
-        } else if (kind === "tool_start") {
-          streamingIdx.current = null;
-          next.push({ kind: "tool", id: ev.id, name: ev.name, done: false });
-        } else if (kind === "tool_input") {
-          const ti = next.find((x) => x.kind === "tool" && x.id === ev.id) as ToolItem | undefined;
-          if (ti) ti.input = ev.input;
-          else next.push({ kind: "tool", id: ev.id, name: ev.name, input: ev.input, done: false });
-        } else if (kind === "tool_end") {
-          const ti = next.find((x) => x.kind === "tool" && x.id === ev.id) as ToolItem | undefined;
-          if (ti) {
-            ti.output = ev.output;
-            ti.isError = ev.is_error;
-            ti.done = true;
-          }
-        } else if (kind === "usage") {
-          streamingIdx.current = null;
-          const inTok = ev.input_tokens ?? 0, outTok = ev.output_tokens ?? 0;
-          const cr = ev.cache_read_input_tokens ?? ev.cache_read_tokens ?? 0;
-          const cw = ev.cache_creation_input_tokens ?? ev.cache_write_tokens ?? 0;
-          next.push({
-            kind: "usage",
-            inTok,
-            outTok,
-            cacheRead: cr,
-            cacheWrite: cw,
-            costUsd: ev.cost_usd ?? 0,
-            ms: ev.duration_ms ?? 0,
-          });
-          setSpentTok((v) => v + inTok + outTok + cr + cw);
-        }
-        return next;
-      });
-      if (kind === "done") {
-        streamingIdx.current = null;
-        inFlightRef.current = false; // 这一轮真结束了才放槽（不放的话下一句永远发不出去）
+          return ev.text ? [...prev, { kind: "text", role: "assistant", text: ev.text }] : prev;
+        });
+      } else if (kind === "tool_start" || kind === "tool_input" || kind === "tool_end") {
+        streaming.current = false;
+        setItems((prev) => {
+          // 工具 id 可能跨轮重复。已收尾的文件卡和历史结果不接受新一轮的更新。
+          const i = prev.findIndex((it) => it.kind === "tool" && !it.done && it.id === ev.id);
+          const next = [...prev];
+          const item = i >= 0 ? next[i] as ToolItem : { kind: "tool" as const, id: ev.id, name: ev.name, done: false };
+          next[i >= 0 ? i : next.length] = kind === "tool_end"
+            ? { ...item, done: true, output: ev.output, isError: ev.is_error }
+            : kind === "tool_input" ? { ...item, input: ev.input } : item;
+          return next;
+        });
+      } else if (kind === "usage") {
+        streaming.current = false;
+        const inTok = ev.input_tokens ?? 0, outTok = ev.output_tokens ?? 0;
+        const cr = ev.cache_read_input_tokens ?? ev.cache_read_tokens ?? 0;
+        const cw = ev.cache_creation_input_tokens ?? ev.cache_write_tokens ?? 0;
+        setItems((prev) => [...prev, {
+          kind: "usage", inTok, outTok, cacheRead: cr, cacheWrite: cw,
+          costUsd: ev.cost_usd ?? 0, ms: ev.duration_ms ?? 0,
+        }]);
+        setSpentTok((v) => v + inTok + outTok + cr + cw);
+      } else if (kind === "done") {
+        const gap = turnGap(ev, stage.current);
+        setItems((prev) => finishTurn(closeUnconfirmedTools(prev), gap));
+        streaming.current = false;
+        inFlightRef.current = false;
+        stopping.current = false;
         setBusy(false);
-        setNotice(null); // 这一轮结束，瞬时状态清掉
-        // 左侧小圆点的真相源：这一轮到底成没成。以前只在对话里贴一句「⚠️ 对话失败」，
-        // 会话一多、或者人不在这个会话上，跑挂了就**没有任何地方会说**。
-        // timeout 算「没成」——它确实没给出结果，拿绿点糊过去等于把故障藏起来。
-        onStatus?.(ev.status === "error" || ev.status === "timeout" ? "error" : "idle");
-        // 卡死收尾：说清楚「发生了什么 / 为什么 / 现在能怎么办」三件事。
-        // 只说一句「超时」没有用 —— 客户既不知道是自己问错了还是软件坏了，也不知道下一步该干嘛。
-        if (ev.status === "timeout") {
-          const mins = Math.max(1, Math.round((ev.stall_secs ?? 300) / 60));
-          setItems((prev) => [
-            ...prev,
-            {
-              kind: "text",
-              role: "assistant",
-              text: t(
-                "⏱️ 这一轮卡住了：整整 {mins} 分钟没有任何动静，已经自动帮你停下（它在后台起的命令也一并收掉了，不会继续占着你的电脑）。\n\n**最常见的原因**：它跑了一个不会自己结束的命令，比如启动一个服务器、或者一直在等你输入什么。\n\n**接下来可以试**：\n1. 把要做的事说得更具体一点，再发一次；\n2. 或者点上面「看命令」把这条命令复制到终端里自己跑一遍 —— 终端里能看到完整过程，也能随时按 Ctrl+C 停。",
-                { mins },
-              ),
-            },
-          ]);
-        }
+        setNotice(null);
+        onStatus?.(gap && gap.status !== "interrupted" ? "error" : "idle");
         // 出错收尾：把失败原因显式贴出来（不再默默卡住），并触发一次体检刷新引导横幅。
         // **认得出就给准话，认不出就承认认不出** —— 以前不管什么错都硬贴「多半是没接驱动/没装」，
         // 那是一句写死的猜测：真因是余额用完时，这句话会把客户支去重装驱动，越搞越远。
@@ -859,7 +796,7 @@ export function ChatPanel({
     inFlightRef.current = true;
     turnBillingRef.current = "unknown";
     onBusyChangeRef.current?.(true);
-    setItems((prev) => [...prev, { kind: "text", role: "user", text }]);
+    setItems((prev) => [...prev, { kind: "text", role: "user", text, gap: { status: "pending" } }]);
     setBusy(true);
     onStatus?.("running");
     startedAt.current = Date.now();
@@ -867,23 +804,12 @@ export function ChatPanel({
     // 阶段跟着这一轮重置：不重置的话，上一轮停在「工具执行」，新一轮刚卡住就会报上一轮的工具名
     stage.current = "startup";
     stageTool.current = null;
-    streamingIdx.current = null;
+    streaming.current = false;
+    setCmd(null);
     scrollToEnd();
-    const ch = new Channel<any>();
-    ch.onmessage = applyEvent;
-    try {
-      // model 空 = 不覆盖，跟着驱动配置里的默认走（虾盘云 preset）。
-      // 宿主传入合并选择器时必须用它的 value：本组件自己的 model 只服务独立使用场景。
-      // 否则界面显示新选择，真正发送仍读旧的 localStorage 副本。
-      const sendModel = modelPicker ? modelPicker.value : model;
-      await invoke(`${agent}_send`, { taskId, prompt: text, cwd, model: sendModel || null, system: system ?? null, onEvent: ch });
-    } catch (e) {
-      applyEvent({ kind: "text_done", text: t("\n[启动 {agent} 失败: {err}]", { agent, err: String(e) }) });
-      inFlightRef.current = false;
-      setBusy(false);
-      onStatus?.("error"); // 连起都没起来，同样是「跑挂了」
-    }
-  }, [taskId, cwd, applyEvent, scrollToEnd, agent, system, model, modelPicker, t, onStatus]);
+    const sendModel = modelPicker ? modelPicker.value : model;
+    await invokeTurn(`${agent}_send`, { taskId, prompt: text, cwd, model: sendModel || null, system: system ?? null }, applyEvent);
+  }, [taskId, cwd, applyEvent, scrollToEnd, agent, system, model, modelPicker, onStatus]);
 
   const send = useCallback(async () => {
     if (isClosingRef.current?.()) return;
@@ -945,16 +871,22 @@ export function ChatPanel({
   }, [seedPrompt, runTurn, onSeedSent]);
 
   const interrupt = useCallback(() => {
-    invoke(`${agent}_interrupt`, { taskId }).catch(() => {});
-    inFlightRef.current = false; // 人自己按的停必须立刻放槽，否则下一句发不出去
-    setBusy(false);
-    onStatus?.("idle"); // 人自己按的停，不是出错 —— 别拿红点吓他
-  }, [taskId, agent, onStatus]);
+    if (!inFlightRef.current || stopping.current) return;
+    stopping.current = true;
+    setNotice(t("仍在等待上一轮收尾，请稍候…"));
+    void invoke(`${agent}_interrupt`, { taskId }).catch(() => {
+      if (stopping.current) {
+        stopping.current = false;
+        setNotice(null);
+      }
+    });
+  }, [taskId, agent, t]);
 
   const reset = useCallback(() => {
+    if (inFlightRef.current || describingCountRef.current > 0) return;
     invoke(`${agent}_reset`, { taskId }).catch(() => {});
     setItems([]);
-    streamingIdx.current = null;
+    streaming.current = false;
   }, [taskId, agent]);
 
   // 输入框的 `@`（引用 cwd 里的文件）和 `/`（指令 + 起手词全表）。跟轻助手共用同一个 hook。
@@ -967,10 +899,7 @@ export function ChatPanel({
     commands: useMemo(() => [{ label: "清空对话", hint: "这个会话从头开始", run: reset }], [reset]),
   });
 
-  // 只在「没装 claude」时拦一条引导（少干涉：原版 claude code 用户有自己的官方授权，
-  // 不该催他配驱动）。装了但没配驱动 → 不弹横幅，让他自己用；真连不上时对话失败会提示。
-  const notReady = ready && !ready.claudeFound;
-  const notReadyMsg = t("还没装 Claude Code —— 这里的对话靠它驱动。先去装一下。");
+  const notReadyMsg = t("未检测到 {agent}，可先检查安装情况。", { agent: agent === "codex" ? "Codex" : "Claude Code" });
 
   return (
     <div
@@ -994,7 +923,7 @@ export function ChatPanel({
           <div className="text-accent text-[13px] font-semibold">{t("松手把文件路径插进输入框")}</div>
         </div>
       )}
-      {notReady && (
+      {missing && !busy && !describing && (
         <div className="shrink-0 mx-4 mt-3 flex flex-wrap items-center gap-2.5 rounded-xl border border-warning-500/35 bg-warning-500/[0.08] px-3.5 py-2.5 text-[12.5px]">
           <AlertTriangle size={15} className="text-warning-700 dark:text-warning-400 shrink-0" />
           <span className="flex-1 min-w-[200px] text-ink-1">{notReadyMsg}</span>
@@ -1007,7 +936,7 @@ export function ChatPanel({
                 {t("先用内置轻助手直接聊")}
               </button>
             )}
-            {onGoManage && (
+            {agent === "claude" && onGoManage && (
               <button
                 onClick={onGoManage}
                 className="px-3 h-7 rounded-lg bg-accent text-white text-[12px] font-medium hover:bg-accent-600 shadow-sm transition-colors"
@@ -1077,15 +1006,25 @@ export function ChatPanel({
             /* A3：本轮文件汇总放在消耗尾注上方，只在 usage 节点前插一次（2026-09-06 Astra UI 规格） */
             it.kind === "usage" ? (
               <div key={i}>
-                <TurnFiles files={collectTurnFiles(items, i)} onPreview={onPreview} />
-                <Bubble item={it} onDismiss={() => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
+                <TurnFiles files={collectTurnFiles(items, i, cwd)} onPreview={onPreview} />
+                <Bubble item={it} onDismiss={busy ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
               </div>
             ) : (
-              <Bubble key={i} item={it} onDismiss={() => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
+              <Bubble key={i} cwd={cwd} item={it} onDismiss={busy ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
             ),
           )}
+          <TurnRecovery gap={recovery}
+            draft={describing || input || pendingImages.length ? undefined : (text) => {
+              setInput(text);
+              inputRef.current?.focus();
+            }} />
         </div>
       </div>
+      {saveFailed && (
+        <div role="alert" className="px-4 text-[12px] text-warning-700 dark:text-warning-400">
+          {t("未能保存这次对话，请在关闭前复制需要的内容。")}
+        </div>
+      )}
 
       {/* 「看命令」：这一轮对话底下真实跑的就是这行 CLI —— 摆出来，别让人以为对话框是魔法 */}
       {cmd && <CommandStrip cmd={cmd} onRunInTerminal={onRunInTerminal} />}
@@ -1435,7 +1374,7 @@ function MsgActions({ text, onDismiss, inline = false }: { text: string; onDismi
 }
 
 /* ---- 单条消息渲染（成熟桌面对话流：用户右柔和气泡 + AI 左精致标识文档流）---- */
-function Bubble({ item, onDismiss, onPreview, onRunInTerminal, onRecharge }: { item: Item; onDismiss?: () => void; onPreview?: (path: string) => void; onRunInTerminal?: (cmd: string) => void; onRecharge?: () => void }) {
+function Bubble({ item, cwd, onDismiss, onPreview, onRunInTerminal, onRecharge }: { item: Item; cwd?: string; onDismiss?: () => void; onPreview?: (path: string) => void; onRunInTerminal?: (cmd: string) => void; onRecharge?: () => void }) {
   const { t } = useI18n();
   if (item.kind === "text") {
     const user = item.role === "user";
@@ -1485,7 +1424,7 @@ function Bubble({ item, onDismiss, onPreview, onRunInTerminal, onRecharge }: { i
     return <UsageFooter item={item} />;
   }
   // tool 卡片
-  return <ToolBubble item={item} onPreview={onPreview} />;
+  return <ToolBubble item={item} cwd={cwd} onPreview={onPreview} />;
 }
 
 /**
@@ -1524,13 +1463,21 @@ function UsageFooter({ item }: { item: Extract<Item, { kind: "usage" }> }) {
   );
 }
 
+// 同一份绝对路径用于检查、打开、复制和重载。相对路径属于会话项目，不能按应用启动目录查找。
+function toolFiles(item: Extract<Item, { kind: "tool" }>, cwd?: string): string[] {
+  const input = item.input as { file_path?: unknown; path?: unknown } | undefined;
+  const raw = input?.file_path || input?.path;
+  const paths = typeof raw === "string" && deliverableExt(raw) ? [raw] : producedFiles(item.output);
+  return paths.filter((path) => !/^[a-z][\w+.-]+:\/\//i.test(path)).map((path) => resolvePath(path, cwd));
+}
+
 /**
  * A3｜本轮文件汇总（2026-09-06 Astra UI 规格）：只汇总**这一轮**（上一个 usage 节点之后、
  * 当前 usage 节点之前）工具节点已经识别到的路径，按完整路径去重 —— 判据跟 `ToolBubble`
  * 里挂「看得见的产出」用的是同一套（`deliverableExt` / `producedFiles`），不再造第二份识别逻辑。
  * 首批叫「本轮文件」不叫「所有产物」：路径识别本身有限，不能保证完整发现（规格原文）。
  */
-function collectTurnFiles(items: Item[], usageIdx: number): string[] {
+function collectTurnFiles(items: Item[], usageIdx: number, cwd: string): string[] {
   let start = 0;
   for (let i = usageIdx - 1; i >= 0; i--) {
     if (items[i].kind === "usage") {
@@ -1542,10 +1489,7 @@ function collectTurnFiles(items: Item[], usageIdx: number): string[] {
   for (let i = start; i < usageIdx; i++) {
     const it = items[i];
     if (it.kind !== "tool" || !it.done || it.isError) continue;
-    const input = it.input as any;
-    const fromPath = input?.file_path || input?.path || "";
-    const targets = deliverableExt(fromPath) ? [fromPath] : producedFiles(it.output);
-    for (const p of targets) if (!hits.includes(p)) hits.push(p);
+    for (const p of toolFiles(it, cwd)) if (!hits.includes(p)) hits.push(p);
   }
   return hits;
 }
@@ -1572,7 +1516,7 @@ function TurnFiles({ files, onPreview }: { files: string[]; onPreview?: (p: stri
       {open && (
         <div className="mt-1 rounded-md border border-ink-5/30 bg-bg-1 p-3 space-y-2">
           {files.map((p) => (
-            <ProducedFile key={p} path={p} onPreview={onPreview} />
+            <ProducedFile key={p} path={p} onPreview={onPreview} trackImage />
           ))}
         </div>
       )}
@@ -1593,7 +1537,7 @@ function TurnFiles({ files, onPreview }: { files: string[]; onPreview?: (p: stri
  *  - 出错 → 直接摊开，那正是他要读的东西，再让他多点一下就是折磨。
  * Edit/Write 的 diff 不动 —— 那是「改了什么」，是结论不是过程。
  */
-export function ToolBubble({ item, onPreview }: { item: Extract<Item, { kind: "tool" }>; onPreview?: (path: string) => void }) {
+export function ToolBubble({ item, cwd, onPreview }: { cwd?: string; item: Extract<Item, { kind: "tool" }>; onPreview?: (path: string) => void }) {
   const { t } = useI18n();
   const Icon = toolIcon(item.name);
   const isEdit = item.name === "Edit" || item.name === "Write";
@@ -1612,7 +1556,7 @@ export function ToolBubble({ item, onPreview }: { item: Extract<Item, { kind: "t
    * 执行中 = accent、完成 = success-400、失败 = danger-400；仅失败节点保留边框 —— 其余
    * 轻行默认透明底、无独立外框，悬停才有 bg-2（见下方容器 className）。 */
   const StatusIcon = !item.done ? Loader2 : item.isError ? AlertTriangle : Check;
-  const statusLabel = !item.done ? t("执行中") : item.isError ? t("失败") : t("完成");
+  const statusLabel = item.unconfirmed ? t("结果待核对") : !item.done ? t("执行中") : item.isError ? t("失败") : t("完成");
   const statusTone = !item.done ? "text-accent" : item.isError ? "text-danger-400" : "text-success-400";
   return (
     <div className={"overflow-hidden rounded-card " + (item.isError ? "border border-danger-500/25" : "")}>
@@ -1671,9 +1615,7 @@ export function ToolBubble({ item, onPreview }: { item: Extract<Item, { kind: "t
           文件类工具看路径，Bash 看输出里认得出的产出文件（认不出就不给按钮）。
           例外条款：产物卡保留原有可见性，不藏进普通过程行。 */}
       {item.done && !item.isError && (() => {
-        const fromPath = input?.file_path || input?.path || "";
-        const targets = deliverableExt(fromPath) ? [fromPath] : producedFiles(item.output);
-        return targets.map((p) => <ProducedFile key={p} path={p} onPreview={onPreview} />);
+        return toolFiles(item, cwd).map((p) => <ProducedFile key={p} path={p} onPreview={onPreview} trackImage />);
       })()}
       {/* 输出本体。开关已并进头部行 —— 这里不再单独占一行（见头部那段注释）。
           A2：展开区 bg-1、12px 等宽、行高 18px、最大高 192px，保留原截断提示。 */}
@@ -1710,7 +1652,7 @@ function fmtSize(n: number): string {
  * 「点了必失败的按钮比没有按钮更伤」是这一块既有的原则，办公产物同样适用。
  * 0 字节也当没做成 —— 一个打开就是空白的 PPT，比没有更让人恼火。
  */
-export function ProducedFile({ path, onPreview }: { path: string; onPreview?: (p: string) => void }) {
+export function ProducedFile({ path, onPreview, trackImage }: { path: string; onPreview?: (p: string) => void; trackImage?: boolean }) {
   const { t } = useI18n();
   const [info, setInfo] = useState<{ exists: boolean; size: number; openable: boolean } | null>(null);
   const [err, setErr] = useState("");
@@ -1722,44 +1664,49 @@ export function ProducedFile({ path, onPreview }: { path: string; onPreview?: (p
   const [menu, setMenu] = useState(false);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
   const [copied, setCopied] = useState("");
-  /**
-   * 图片产物直接**内联显示那张图**，不是「一张卡片 + 一个『看这张图』按钮」。
-   *
-   * AI 画完图，人第一件事是看它画成什么样 —— 让他为此点两下（点按钮 → 跳右侧面板）
-   * 是把最高频的动作放到了第二层。Claude / Codex 那侧都是直接出图，我们这侧不该更绕。
-   * 点缩略图仍然进右侧大图（放大/标注在那儿），所以没丢任何能力。
-   *
-   * asset 协议要先放行所在目录，否则 403 白图（同 FilesPanel 那条历史 bug）。
-   */
+  const isImage = previewableExt(path) === "image";
+  const [attempt, setAttempt] = useState(0);
   const [imgSrc, setImgSrc] = useState("");
+  const [previewFailed, setPreviewFailed] = useState(false);
   useEffect(() => {
     let alive = true;
-    invoke<{ exists: boolean; size: number; openable: boolean }>("produced_file_info", { path })
-      .then((r) => alive && setInfo(r))
-      .catch(() => alive && setInfo({ exists: false, size: 0, openable: false }));
-    return () => {
-      alive = false;
-    };
-  }, [path]);
-
-  // 图片：放行目录后拿 asset 地址（拿不到就退回原来的「按钮」形态，不至于什么都没有）
-  useEffect(() => {
-    if (previewableExt(path) !== "image") return;
-    let alive = true;
-    const dir = path.replace(/[\\/][^\\/]*$/, "");
-    invoke("allow_fs_preview", { path: dir })
-      .catch(() => {})
-      .then(() => {
+    setInfo(null);
+    setPreviewFailed(false);
+    setImgSrc("");
+    setErr("");
+    void (async () => {
+      const file = await invoke<{ exists: boolean; size: number; openable: boolean }>("produced_file_info", { path })
+        .catch(() => null);
+      if (!alive) return;
+      setInfo(file ?? { exists: false, size: 0, openable: false });
+      if (!isImage || !file?.exists || !file.size) return;
+      try {
+        await invoke("allow_fs_preview", { path, fileOnly: true });
         if (alive) setImgSrc(convertFileSrc(path));
-      });
-    return () => {
-      alive = false;
-    };
-  }, [path]);
+      } catch {
+        if (alive) setPreviewFailed(true);
+      }
+    })();
+    return () => { alive = false; };
+  }, [path, isImage, attempt]);
 
-  if (!info?.exists || info.size === 0) return null;
+  const recheck = (
+    <button type="button" className="ml-2 text-accent hover:underline" onClick={() => setAttempt((n) => n + 1)}>
+      {t("重新检查文件")}
+    </button>
+  );
+  if (!info) return null;
+  if (!info.exists || !info.size) {
+    if (!isImage || !trackImage) return null;
+    return (
+      <div role="status" className="mx-3 mb-2 break-all text-[12px] text-ink-3">
+        {t("未找到原图或文件为空，请检查原路径。")}{recheck}
+        <div className="mt-1 select-text font-mono">{path}</div>
+      </div>
+    );
+  }
   const kind = onPreview ? previewableExt(path) : "";
-  const name = path.split(/[\\/]/).pop() || path;
+  const name = path.split(/[\/]/).pop() || path;
   const ext = (path.split(/[?#]/)[0].split(".").pop() ?? "").toLowerCase();
   const act = (cmd: string) => invoke(cmd, { path }).catch((e) => setErr(String(e)));
   const flash = (m: string) => {
@@ -1795,12 +1742,17 @@ export function ProducedFile({ path, onPreview }: { path: string; onPreview?: (p
         </span>
         <span className="text-[10.5px] text-ink-4 shrink-0">{fmtSize(info.size)}</span>
       </div>
-      {/* 图就是图本身 —— 点它放大到右侧（那儿有缩放和标注） */}
-      {imgSrc && (
+      {previewFailed && (
+        <div role="status" className="mt-1.5 text-[12px] text-ink-3">
+          {t("无法显示缩略图，可检查原文件。")}{recheck}
+        </div>
+      )}
+      {imgSrc && !previewFailed && (
         <img
           src={imgSrc}
           alt={name}
-          onClick={() => onPreview?.(path)}
+          onError={() => setPreviewFailed(true)}
+          onClick={() => onPreview ? onPreview(path) : info.openable && void act("open_produced_file")}
           className="mt-1.5 max-h-[180px] max-w-full rounded-md border border-white/[0.08] cursor-zoom-in object-contain"
         />
       )}

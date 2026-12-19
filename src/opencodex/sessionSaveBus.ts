@@ -22,6 +22,7 @@ type SessionUiState = {
   engine?: Engine;
   draft?: string;
   panelDraft?: string;
+  followDriver?: boolean;
 };
 
 type QueuedBatch = {
@@ -202,6 +203,7 @@ export function clearSessionUiState(sid: string): void {
 
 /** 彻底删除（purge）后释放该会话的全部内存槽位。 */
 export function clearSessionMemory(sid: string): void {
+  setFollowDriver(sid, false);
   try { localStorage.removeItem(chatEngineKey(sid)); } catch { /* 隐私模式 */ }
   const slot = saveSlots.get(sid);
   if (slot) {
@@ -225,9 +227,25 @@ export function getSessionUiState(sid: string): SessionUiState {
 export function patchSessionUiState(sid: string, patch: SessionUiState): void {
   const prev = uiStates.get(sid) ?? {};
   const next: SessionUiState = { ...prev, ...patch };
-  if ((!next.engine || next.engine === "claude") && !next.draft && !next.panelDraft) {
+  if ((!next.engine || next.engine === "claude") && !next.draft && !next.panelDraft && !next.followDriver) {
     uiStates.delete(sid);
   } else {
     uiStates.set(sid, next);
   }
+}
+
+// 推荐安装的首个会话跟随刚验证的配置。只标记这个会话，旧会话沿用自己的模型偏好。
+const driverFlag = (sid: string) => "uking.followDriver." + sid;
+
+export function setFollowDriver(sid: string, enabled: boolean) {
+  patchSessionUiState(sid, { followDriver: enabled });
+  try {
+    if (enabled) localStorage.setItem(driverFlag(sid), "1");
+    else localStorage.removeItem(driverFlag(sid));
+  } catch { /* 存储不可用时仍保留本次启动的选择。 */ }
+}
+
+export function followsDriver(sid: string) {
+  if (getSessionUiState(sid).followDriver) return true;
+  try { return localStorage.getItem(driverFlag(sid)) === "1"; } catch { return false; }
 }

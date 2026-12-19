@@ -111,13 +111,11 @@ fn codex_thread_on_disk(tid: &str) -> bool {
 }
 
 /// 把一行 codex JSONL 事件映射成 ChatPanel 认的统一事件（与 protocol.rs 同形）。
-fn map_codex_event(v: &Value, threads_key: &str) -> Vec<Value> {
+fn map_codex_event(v: &Value, _threads_key: &str) -> Vec<Value> {
     let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
     match ty {
         "thread.started" => {
             if let Some(tid) = v.get("thread_id").and_then(|s| s.as_str()) {
-                // 落盘（见 threads.rs）：关掉 U-King 再打开，这个会话依旧接着上文说。
-                super::threads::remember(AGENT, threads_key, tid);
                 return vec![json!({ "kind": "session", "session_id": tid })];
             }
             vec![]
@@ -234,6 +232,7 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
     // 取上一轮 thread_id（有则 resume 续接）。**从盘上取** —— 关掉 U-King 再打开、
     // 甚至重启电脑，这个会话依旧接着上文说。以前记在进程内存里，界面上会话和聊天记录
     // 都还在、只有模型不知道「刚才」是什么，看起来像 AI 变笨了。见 `threads.rs`。
+    let epoch = super::threads::reset_epoch(&task_id);
     let resume = super::threads::recall(AGENT, &task_id);
 
     // 🔴 **续接前先看盘上还有没有这份记录**（补齐到 claude 侧同等待遇；2026-08-18 那次
@@ -256,7 +255,7 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
         other => (other, None),
     };
     if let Some(n) = &thread_note {
-        let _ = on_event.send(serde_json::json!({ "kind": "text", "text": n }));
+        let _ = on_event.send(serde_json::json!({ "kind": "text_done", "text": n }));
     }
     // 静默账本 —— 和 claude 那条路共用一份实现（理由见 `agent/mod.rs::TurnLog`）。
     let mut tlog = TurnLog::start("chat", "codex", &task_id, model.as_deref(), resume.is_some());
@@ -276,6 +275,7 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
     let l = launcher::resolve("codex");
     let mut c = base_command(&l);
     // 注入虾盘云端点 + 设备 Key：让 Codex 大脑免客户单独配置直连同一套计费（同 claude.rs / 委派）。
+    let mut reply = super::replies::Reply::start(AGENT, model.as_deref());
     let device_key = crate::device::device_key_offline().ok();
     let delegation_env: Vec<(String, String)> = match device_key.as_deref() {
         Some(key) => crate::providers::delegation_env(key),
@@ -353,6 +353,7 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
         })
     });
 
+    let mut turn = CodexTurn::default();
     if let Some(so) = stdout {
         for line in BufReader::new(so).lines().map_while(Result::ok) {
             wd.beat(); // 有一行就算「还活着」——空行/非 JSON 行也算
@@ -363,19 +364,13 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            for mut ev in map_codex_event(&v, &task_id) {
+            for ev in map_codex_event(&v, &task_id) {
+                if !turn.accept(&ev) { continue; }
+                reply.observe(&ev);
                 tlog.on_event(
                     ev.get("kind").and_then(|k| k.as_str()).unwrap_or(""),
                     ev.get("name").and_then(|n| n.as_str()),
                 );
-                if ev.get("kind").and_then(|k| k.as_str()) == Some("done") {
-                    if ev["status"] == "error" {
-                        tlog.note_error(ev["message"].as_str().unwrap_or_default());
-                    }
-                    if let Some(obj) = ev.as_object_mut() {
-                        obj.insert("billing".into(), json!(billing));
-                    }
-                }
                 let _ = on_event.send(ev);
             }
         }
@@ -399,15 +394,13 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
     let err_text = err_buf.lock().map(|g| g.trim().to_string()).unwrap_or_default();
     // 卡死判定排在 interrupted 前面：看门狗靠杀进程收场，进程状态跟「人按了停止」一模一样，
     // 顺序摆错就会把「它挂了」报成「你停了它」（同 claude.rs）。
-    let mut done = if wd.stalled() {
-        json!({ "kind": "done", "status": "timeout", "stall_secs": STALL_SECS })
-    } else if interrupted {
-        json!({ "kind": "done", "status": "interrupted" })
-    } else if code == Some(0) {
-        json!({ "kind": "done", "status": "ok" })
-    } else {
-        json!({ "kind": "done", "status": "error", "code": code, "message": err_text })
-    };
+    let mut done = turn.settle(wd.stalled(), interrupted, code, &err_text);
+    if done["status"] == "ok" && turn.completed {
+        if let Some(id) = turn.thread.as_deref() {
+            super::threads::remember_with_model_at_epoch(AGENT, &task_id, id, None, Some(epoch));
+        }
+    }
+    reply.finish(&done, turn.completed);
     if let Some(obj) = done.as_object_mut() {
         obj.insert("billing".into(), json!(billing));
     }
@@ -415,6 +408,44 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
     tlog.finish_done(&done, code);
     let _ = on_event.send(done);
     Ok(())
+}
+
+/// CLI 的 turn.failed 先于进程结束。只在进程收尾时发送一次 done，
+/// 失败、超时或清空后的迟到事件不能覆盖上一次能续上的 thread。
+#[derive(Default)]
+struct CodexTurn {
+    thread: Option<String>,
+    error: Option<String>,
+    completed: bool,
+}
+
+impl CodexTurn {
+    fn accept(&mut self, event: &Value) -> bool {
+        match event["kind"].as_str() {
+            Some("session") => self.thread = event["session_id"].as_str().map(String::from),
+            // 只有 turn.completed 映射到 usage。
+            Some("usage") => self.completed = true,
+            Some("done") => {
+                self.error = Some(event["message"].as_str().unwrap_or_default().to_string());
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn settle(&self, stalled: bool, stopped: bool, code: Option<i32>, stderr: &str) -> Value {
+        if stalled {
+            json!({ "kind": "done", "status": "timeout", "stall_secs": STALL_SECS })
+        } else if stopped {
+            json!({ "kind": "done", "status": "interrupted" })
+        } else if code == Some(0) && self.error.is_none() && self.completed {
+            json!({ "kind": "done", "status": "ok" })
+        } else {
+            let msg = self.error.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(stderr);
+            json!({ "kind": "done", "status": "error", "code": code, "message": msg })
+        }
+    }
 }
 
 /// 中断某任务正在跑的 codex。**杀整棵树**（理由见 `claude.rs::claude_interrupt`：
@@ -567,7 +598,7 @@ mod resume_guard_tests {
     }
 
     #[test]
-    fn thread_started_emits_session_and_persists_thread_id() {
+    fn thread_started_defers_persistence_until_success() {
         struct ResetReadonly;
         impl Drop for ResetReadonly {
             fn drop(&mut self) {
@@ -586,9 +617,19 @@ mod resume_guard_tests {
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0]["kind"], "session");
         assert_eq!(evs[0]["session_id"], tid);
-        assert_eq!(super::super::threads::recall("codex", task).as_deref(), Some(tid));
-        let disk: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(sb.root().join(".uking/agent-threads.json")).unwrap()).unwrap();
-        assert_eq!(disk.pointer("/agents/codex/test-codex-thread-start-t5/id").and_then(|v| v.as_str()), Some(tid));
+        let mut turn = CodexTurn::default();
+        assert!(turn.accept(&evs[0]));
+        assert_eq!(turn.thread.as_deref(), Some(tid));
+        assert!(super::super::threads::recall("codex", task).is_none());
+        assert_eq!(turn.settle(false, false, Some(0), "")["status"], "error");
+        let fatal = map_codex_event(&json!({"type":"turn.failed","error":{"message":"demo failed"}}), task);
+        assert!(!turn.accept(&fatal[0]));
+        assert_eq!(turn.settle(false, false, Some(0), "")["message"], "demo failed");
+        assert_eq!(turn.settle(true, true, None, "")["status"], "timeout");
+        assert_eq!(turn.settle(false, true, None, "")["status"], "interrupted");
+        let mut ok = CodexTurn::default();
+        assert!(ok.accept(&map_codex_event(&json!({"type":"turn.completed"}), task)[0]));
+        assert_eq!(ok.settle(false, false, Some(0), "")["status"], "ok");
 
         assert!(map_codex_event(&serde_json::json!({"type":"thread.started"}), "test-codex-thread-start-missing").is_empty());
         assert_eq!(super::super::threads::recall("codex", "test-codex-thread-start-missing"), None);

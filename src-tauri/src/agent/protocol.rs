@@ -28,6 +28,7 @@ pub struct ProtocolState {
     last_tool_use_id: Option<String>,
     /// 已收 result（防重复收尾）
     got_result_event: bool,
+    pub(super) failed: bool,
     /// 本轮是 --resume 续接（首个 init 不算「新会话」）
     is_resume: bool,
     /// 已见首个 system/init
@@ -49,6 +50,7 @@ impl ProtocolState {
             input_json_accum: HashMap::new(),
             last_tool_use_id: None,
             got_result_event: false,
+            failed: false,
             is_resume,
             seen_first_init: false,
             result_error: None,
@@ -58,6 +60,10 @@ impl ProtocolState {
     /// CLI 在 stdout 上报的失败正文。收尾时 stderr 为空就用它 —— 见 `result_error` 的注释。
     pub fn result_error(&self) -> Option<&str> {
         self.result_error.as_deref()
+    }
+
+    pub(super) fn completed(&self) -> bool {
+        self.got_result_event && !self.failed
     }
 
     /// 把一行原始 JSON 映射成 0..n 个统一事件。
@@ -263,6 +269,7 @@ impl ProtocolState {
                 .and_then(|s| s.as_str())
                 .is_some_and(|s| s.contains("error"));
         if is_error {
+            self.failed = true;
             let text = v
                 .get("result")
                 .and_then(|x| x.as_str())

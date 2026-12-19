@@ -1,22 +1,9 @@
-/**
- * 「启动前按需配好虾盘云」—— 免配置启动的那几个工具（openclaw / hermes / dsh）共用的一份实现。
- *
- * 原来住在 `opencodex/ToolAppView.tsx`（工具专属页点「启动」时调）。2026-10-02 起 Hermes 从
- * 「点启动先切到专属页再点一次」改成「我的 AI 双击 = 选文件夹 → 开终端」，启动链路
- * （`App.tsx::runLaunchAction`）也要在开终端之前做同一件事——同一段逻辑不许抄第二遍
- * （宪法第 8 条），所以抽到这里，两边都调它。
- *
- * 规矩没变（对齐「无主动不切换、全部纯手动」）：
- *  · 只在用户**主动点了启动**时调，打开页面不偷偷写；
- *  · 只在「还没被任何驱动接管」时配；用户已手动切过的（含官方直连 / 自备 Key）一律尊重、绝不覆盖；
- *  · claude / codex 不在此列——用户常有自己的官方登录，点启动只是跑 CLI、绝不替他切驱动；
- *  · 配失败不打断启动（调用方照常往下开终端），用户仍可在 AI 设置里手动切。
- */
+/** 仅保留 OpenClaw 和 DSH 的既有启动行为。对话工具在用户选择服务前不写配置。 */
 import { invoke } from "@tauri-apps/api/core";
 import type { DeviceKey, DriverStatus } from "./types";
 
 /** 启动前需要「按需配虾盘云」的工具 id（cline 已下架，不再列）。 */
-const AUTO_CONFIG_TOOLS = new Set(["openclaw", "hermes", "dsh"]);
+const AUTO_CONFIG_TOOLS = new Set(["openclaw", "dsh"]);
 
 export function needsAutoConfig(toolId: string): boolean {
   return AUTO_CONFIG_TOOLS.has(toolId);
@@ -34,12 +21,6 @@ export function targetConfigured(configTargets: string[], d: DriverStatus | null
   if (t === "codex") return !!d.codex_provider;
   if (t === "clawx") return !!d.clawx_model;
   if (t === "dsh") return !!d.dsh_model;
-  // Hermes 特例：**不能**用 `!!d.hermes_model` 兜底 —— Hermes 首次运行会**自造**一个默认
-  // 模型（alibaba/qwen3.7-max），config.yaml 里永远有 model.default，导致这里恒为 true →
-  // 启动时的自动配置被跳过 → Hermes 用它自己的 qwen 默认 + 空 Key → HTTP 401（客户实锤，
-  // 见截图 2026-07-08）。真正的「已配过」信号是 active["hermes"]（上面已处理，来自
-  // 显式记录或 base_url 反推的已知 provider）。无该记录 = 从没被我们/用户配过 → 该自动配虾盘云。
-  if (t === "hermes") return false;
   return false;
 }
 

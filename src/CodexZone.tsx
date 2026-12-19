@@ -731,7 +731,7 @@ export function CodexZone({
         onToast?.(t("Codex 自动安装未完成，已显示手动安装入口"));
         return;
       }
-      onToast?.(t("Codex 桌面版安装完成，并已自动接入虾盘云；余额不足时充值即可用"));
+      onToast?.(t("Codex 桌面版已安装。可使用已有账号，或选择接入虾盘云。"));
       loadStatus();
     } catch (e) {
       const msg = String(e);
@@ -1294,7 +1294,7 @@ export function CodexZone({
           <div>
             <h3 className="text-[14px] font-semibold text-ink-0">{t("安装 Codex 桌面版")}</h3>
             <p className="text-[11px] text-ink-3 mt-0.5">
-              {t("图形界面，内置 computer use。Windows 一键安装成功后会自动接虾盘云驱动；Mac 走官方 DMG，装好后点一键接入即可。")}
+              {t("图形界面，内置 computer use。Windows 可一键安装，Mac 请使用官方 DMG。安装不会切换现有账号。")}
             </p>
           </div>
           {/* 常驻兜底：不管自动装机成功/失败/误判，都能点开图文手动教程（含商店链接 + 重启识别） */}

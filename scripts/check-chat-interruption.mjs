@@ -1,0 +1,280 @@
+#!/usr/bin/env node
+// 用真实打包界面重放本地 Channel 事件。仅访问构建目录，不启动服务、运行工具或请求模型。
+import assert from "node:assert/strict";
+import { access } from "node:fs/promises";
+import { createRequire } from "node:module";
+import path from "node:path";
+
+const { chromium } = createRequire(import.meta.url)("playwright");
+const dist = path.resolve(process.env.UKING_TEST_DIST || "dist");
+await access(path.join(dist, "index.html"));
+const browser = await chromium.launch({ channel: process.env.UKING_TEST_CHANNEL });
+const errors = [];
+const editor = (page) => page.locator("textarea:visible").last();
+const recovery = (page) => page.getByTestId("turn-recovery");
+
+async function open(engine, options = {}) {
+  const page = await browser.newPage({ viewport: { width: 1080, height: 730 } });
+  page.setDefaultTimeout(10000);
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    const file = path.resolve(dist, "." + (url.pathname === "/" ? "/index.html" : decodeURIComponent(url.pathname)));
+    if (url.hostname !== "fixture.invalid" || !file.startsWith(dist + path.sep)) return route.abort();
+    return route.fulfill({ path: file });
+  });
+  await page.addInitScript(({ engine, missing, broken }) => {
+    const task = { id: "demo", name: "demo", dir: "D:/demo", tool: engine, order: 1,
+      status: "idle", kind: "tool", last_opened_at: Date.now(), created_at: Date.now() };
+    localStorage.setItem("uking.lang", "zh");
+    if (!localStorage.getItem("fixture.started")) {
+      localStorage.setItem("fixture.started", "1");
+      localStorage.setItem("uking.lastChatEngine.demo", engine);
+      if (broken) localStorage.setItem("uking.chatpanel.demo-claude", "{");
+    }
+    window.turns = [];
+    window.finished = 0;
+    window.stops = 0;
+    window.files = [];
+    window.installs = 0;
+    window.addEventListener("uking:reply-finished", () => window.finished++);
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
+      convertFileSrc: () => window.badImage ? "data:,broken"
+        : "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", transformCallback: () => 1, plugins: {},
+      invoke: async (cmd, args) => {
+        switch (cmd) {
+          case "produced_file_info":
+            window.files.push([cmd, args.path]);
+            return { exists: args.path === "D:/demo/图片/完成 稿.png" && !localStorage.getItem("fixture.moved"),
+              openable: true, size: 42 };
+          case "allow_fs_preview":
+            window.files.push([cmd, args.path, args.fileOnly]); return;
+          case "open_produced_file": case "generate_image": case "generate_image_edit":
+            window.files.push([cmd, args.path]); return;
+          case "chat_send": case "claude_send": case "codex_send":
+            return new Promise((resolve) => window.turns.push({
+              cmd, task: args.taskId, text: args.prompt ?? args.messages.at(-1).content,
+              push: (event) => args.onEvent.onmessage(event), release: resolve,
+            }));
+          case "chat_interrupt": case "claude_interrupt": case "codex_interrupt": window.stops++; return;
+          case "chat_archive_load": return JSON.parse(localStorage.getItem("fixture.archive") || "[]");
+          case "chat_archive_replace": localStorage.setItem("fixture.archive", JSON.stringify(args.items)); return;
+          case "list_tasks": return [task];
+          case "get_env": return { platform: "windows", home_dir: "D:/demo", installed: true };
+          case "list_tools": return [{ id: "claude", name: "Claude Code", installed: !missing, action: "cli" }];
+          case "get_driver_status": return { active: { codex: "official" }, codex_provider: "official" };
+          case "detect_stack": return { claude: { found: !missing }, codex: { found: true } };
+          case "get_device_key": return { key: "sk-demo", charged: true };
+          case "get_setup_state": return { step: "done" };
+          case "check_update": return { has_update: false };
+          case "action_run": return { ok: true, data: { handoffs: [] } };
+          case "install_tool": window.installs++; return;
+          case "action_parity_call":
+            if (JSON.stringify(args).includes("runtime.aitool.install")) window.installs++;
+            return { ok: true, result: { packs: [] } };
+          default:
+            if (cmd.startsWith("plugin:event|")) return 1;
+            if (cmd.startsWith("list_") || cmd === "chat_archived_list") return [];
+            return null;
+        }
+      },
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => Promise.resolve() };
+  }, { engine, ...options });
+  await page.goto("https://fixture.invalid/");
+  await page.getByTestId("resume-session").click();
+  await editor(page).waitFor();
+  return page;
+}
+
+async function send(page, text) {
+  await editor(page).fill(text);
+  await editor(page).press("Control+Enter");
+  await page.waitForFunction((text) => window.turns.at(-1)?.text === text, text);
+}
+
+async function finish(page, events, status) {
+  await page.evaluate(({ events, status }) => {
+    const { push, release } = window.turns.at(-1);
+    for (const event of events) push(event);
+    if (status) push({ kind: "done", status, stall_secs: 300 });
+    release();
+  }, { events, status });
+  await page.waitForFunction(() => window.finished === window.turns.length);
+}
+
+async function reload(page) {
+  await page.reload();
+  await page.getByTestId("resume-session").click();
+  await recovery(page).waitFor();
+  assert.equal(await page.evaluate(() => window.turns.length), 0);
+}
+
+try {
+  const panel = await open("claude");
+  await send(panel, "demo 写文件");
+  await finish(panel, [
+    { kind: "session" },
+    { kind: "tool_start", id: "demo", name: "Write" },
+    { kind: "tool_input", id: "demo", name: "Write", input: { file_path: "demo.txt", content: "demo" } },
+    { kind: "tool_end", id: "demo", name: "Write", output: "demo saved" },
+    { kind: "text", text: "demo 部分" }, { kind: "text", text: "结果" },
+  ], "timeout");
+  assert.match(await recovery(panel).innerText(), /上轮在输出途中超时.*300 秒/s);
+  await reload(panel);
+  await panel.getByText("demo 部分结果", { exact: true }).waitFor();
+  await panel.getByTestId("draft-progress-check").click();
+  assert.match(await editor(panel).inputValue(), /不要运行命令/);
+  assert.equal(await panel.evaluate(() => window.turns.length), 0);
+  await send(panel, "demo 核对");
+  assert.deepEqual(await panel.evaluate(() => window.turns.map((t) => [t.cmd, t.task])), [["claude_send", "demo-claude"]]);
+  await panel.getByTitle("停止这一轮").click();
+  await panel.evaluate(() => window.turns[0].push({ kind: "done", status: "interrupted" }));
+  assert.equal(await editor(panel).isDisabled(), true);
+  await finish(panel, [], null);
+  assert.match(await recovery(panel).innerText(), /已中断/);
+  assert.equal(await panel.evaluate(() => window.stops), 1);
+  await send(panel, "demo 继续");
+  await panel.evaluate(() => {
+    window.turns[0].push({ kind: "text", text: "demo stale" });
+    window.turns[0].push({ kind: "done", status: "error" });
+  });
+  await finish(panel, [{ kind: "text", text: "demo 正常" }, { kind: "text_done", text: "demo 正常" }], "ok");
+  await panel.getByText("demo 正常", { exact: true }).waitFor();
+  assert.equal(await recovery(panel).count(), 0);
+  assert.equal(await panel.getByText("demo stale").count(), 0);
+  assert.equal(await panel.evaluate(() => JSON.parse(localStorage.getItem("uking.chatpanel.demo-claude"))
+    .filter((it) => it.kind === "tool" && it.output === "demo saved").length), 1);
+  // 模拟应用在写了部分内容、尚未收到任何结束通知时被重新加载。
+  await send(panel, "demo 等待重载");
+  await panel.evaluate(() => {
+    const { push } = window.turns.at(-1);
+    push({ kind: "text", text: "demo 重载前" });
+    push({ kind: "tool_start", id: "demo", name: "Write" });
+  });
+  await panel.waitForFunction(() => localStorage.getItem("uking.chatpanel.demo-claude")?.includes('"done":false'));
+  await reload(panel);
+  assert.match(await recovery(panel).innerText(), /尚未收到上轮结束的确认/);
+  await panel.getByText("demo 重载前", { exact: true }).waitFor();
+  await panel.getByText("结果待核对", { exact: true }).waitFor();
+  await panel.close();
+  console.log("passed Claude timeout, mid-stream reload, draft, late events and stop lock");
+
+  const image = await open("claude");
+  await send(image, "demo 本地图片");
+  await finish(image, [
+    { kind: "tool_start", id: "img", name: "Write" },
+    { kind: "tool_input", id: "img", name: "Write", input: { file_path: "./图片/完成 稿.png" } },
+    { kind: "tool_end", id: "img", name: "Write", output: "demo" },
+  ], "timeout");
+  const thumb = image.getByRole("img", { name: "完成 稿.png" });
+  await thumb.waitFor();
+  await thumb.evaluate((el) => el.decode());
+  assert.deepEqual(await image.evaluate(() => window.files.filter(([cmd]) => cmd === "allow_fs_preview")),
+    [["allow_fs_preview", "D:/demo/图片/完成 稿.png", true]]);
+  await thumb.click();
+  assert.deepEqual(await image.evaluate(() => window.files.filter(([cmd]) => cmd === "open_produced_file")),
+    [["open_produced_file", "D:/demo/图片/完成 稿.png"]]);
+  await image.evaluate(() => localStorage.setItem("fixture.moved", "1"));
+  await reload(image);
+  await image.getByText(/未找到原图或文件为空/).waitFor();
+  assert.equal(await thumb.count(), 0);
+  assert.equal(await image.evaluate(() => window.files.some(([cmd]) => cmd === "allow_fs_preview")), false);
+  await image.evaluate(() => { localStorage.removeItem("fixture.moved"); window.badImage = true; });
+  const retryImage = image.getByRole("button", { name: "重新检查文件" });
+  await retryImage.click();
+  await image.getByText(/无法显示缩略图/).waitFor();
+  await image.evaluate(() => { window.badImage = false; });
+  await retryImage.click();
+  await thumb.waitFor();
+  await thumb.evaluate((el) => el.decode());
+  assert.equal(await image.evaluate(() => window.turns.length || window.files.some(([cmd]) =>
+    ["generate_image", "generate_image_edit", "open_produced_file"].includes(cmd))), false);
+  await image.close();
+  console.log("passed relative image path, reload after move, invalid thumbnail and local recheck");
+
+  const codex = await open("codex");
+  for (const [events, expected] of [
+    [[], "上轮在启动时超时"],
+    [[{ kind: "session" }], "上轮在等待回复时超时"],
+    [[{ kind: "tool_start", id: "demo", name: "Bash" }], "上轮在使用工具时超时"],
+  ]) {
+    await send(codex, expected);
+    await finish(codex, events, "timeout");
+    assert.ok((await recovery(codex).innerText()).includes(expected));
+  }
+  await codex.getByText("结果待核对", { exact: true }).waitFor();
+  await send(codex, "demo Channel");
+  await finish(codex, [{ kind: "text", text: "demo 无结束事件" }], null);
+  assert.match(await recovery(codex).innerText(), /尚未收到上轮结束的确认/);
+  await reload(codex);
+  await codex.getByText("demo 无结束事件", { exact: true }).waitFor();
+  // 命令先返回，Channel 异步补到 done。不可误判为中断。
+  await send(codex, "demo 事件乱序");
+  await codex.evaluate(() => {
+    const { push, release } = window.turns[0];
+    release();
+    setTimeout(() => {
+      push({ kind: "text_done", text: "demo 后到" });
+      push({ kind: "done", status: "ok" });
+    }, 20);
+  });
+  await codex.waitForFunction(() => window.finished === 1);
+  await codex.getByText("demo 后到", { exact: true }).waitFor();
+  await send(codex, "demo 续聊说明");
+  await finish(codex, [
+    { kind: "text", text: "demo 本地提示" },
+    { kind: "session" },
+    { kind: "text_done", text: "demo 正文" },
+  ], "ok");
+  await codex.getByText("demo 本地提示", { exact: true }).waitFor();
+  await codex.getByText("demo 正文", { exact: true }).waitFor();
+  await recovery(codex).waitFor({ state: "hidden" });
+  await codex.close();
+  console.log("passed Codex startup, wait, tool, missing done");
+
+  const lite = await open("uking");
+  await send(lite, "demo 轻助手");
+  await editor(lite).fill("demo 排队");
+  await editor(lite).press("Control+Enter");
+  await lite.getByText("demo 排队", { exact: true }).waitFor();
+  await finish(lite, [
+    { kind: "delta", text: "demo 写入前" },
+    { kind: "tool", name: "run_command", phase: "start", command: "demo" },
+    { kind: "tool", name: "run_command", phase: "output", chunk: "demo 半截" },
+  ], "cancelled");
+  await lite.getByText("排队消息已暂停，点击放入输入框").waitFor();
+  await lite.getByRole("button", { name: "demo 排队", exact: true }).click();
+  assert.equal(await editor(lite).inputValue(), "demo 排队");
+  assert.equal(await lite.evaluate(() => window.turns.length), 1);
+  await lite.waitForFunction(() => localStorage.getItem("fixture.archive")?.includes('"interrupted"'));
+  await reload(lite);
+  await lite.getByText("demo 半截", { exact: true }).waitFor();
+  assert.equal(await lite.getByTitle("停止这一轮").count(), 0);
+  await send(lite, "demo 第一轮");
+  await editor(lite).fill("demo 第二轮");
+  await editor(lite).press("Control+Enter");
+  await lite.getByText("demo 第二轮", { exact: true }).waitFor();
+  await lite.evaluate(() => {
+    window.turns[0].push({ kind: "delta", text: "demo 已完成" });
+    window.turns[0].push({ kind: "done", status: "ok" });
+    window.turns[0].release();
+  });
+  await lite.waitForFunction(() => window.turns.length === 2);
+  assert.equal(await lite.evaluate(() => window.turns[1].text), "demo 第二轮");
+  await finish(lite, [{ kind: "delta", text: "demo 已完成 2" }], "ok");
+  await lite.close();
+  console.log("passed lite paused and normal queues, partial tool output and reload");
+
+  const empty = await open("claude", { missing: true, broken: true });
+  await empty.getByText(/未能保存这次对话/).waitFor();
+  await empty.getByRole("button", { name: "先用内置轻助手直接聊" }).waitFor();
+  assert.equal(await empty.evaluate(() => localStorage.getItem("uking.chatpanel.demo-claude")), "{");
+  assert.equal(await empty.evaluate(() => window.installs + window.turns.length), 0);
+  await empty.close();
+  assert.deepEqual(errors, []);
+  console.log("passed malformed archive protection and explicit engine choice");
+} finally {
+  await browser.close();
+}

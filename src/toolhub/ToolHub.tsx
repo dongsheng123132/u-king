@@ -724,6 +724,8 @@ export function ToolHub({
       ? providersByTarget[target]?.find((p) => p.id === activeProviderId)?.name
       : undefined;
     const version = t.version ?? primaryDiscoveryVersion(t, driver);
+    const engine = t.id === "claude-code" ? "claude" : t.id === "codex" ? "codex" : null;
+    const lastReply = engine && driver?.last_reply_at?.[engine];
     const applying = applyingIds.has(t.id);
     const failure = applyFailures[t.id];
     // 真正的启动方式（`tools::LaunchMode`，见上面 `launchModes` 的注释）——只有它是
@@ -760,6 +762,13 @@ export function ToolHub({
             <div className="min-w-0">
               <div className="text-[15px] font-semibold text-ink-0 truncate">{t.name}</div>
               {version && <div className="text-[11px] text-ink-3 font-mono truncate">v{version}</div>}
+              {engine && driver && (
+                <p data-testid="tool-reply-status" className="mt-1 text-xs text-ink-2">
+                  {tr("已安装")} · {model || (activeProviderId ? tr("已选择服务") : tr("打开并检查配置"))} · {lastReply
+                    ? tr("工作台上次收到回复 {time}", { time: new Date(lastReply * 1000).toLocaleString() })
+                    : tr("当前默认配置尚无工作台回复记录")}
+                </p>
+              )}
               <p className="mt-1 text-[12px] text-ink-3 leading-relaxed max-w-[520px]">{t.summary}</p>
               {t.id === "claude-app" && <button className="mt-1 text-[12px] text-accent hover:underline"
                 onClick={() => void openUrl("https://code.claude.com/docs/en/llm-gateway-connect").catch((e) => onToast(String(e)))}>

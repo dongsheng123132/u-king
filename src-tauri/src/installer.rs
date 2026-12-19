@@ -3035,7 +3035,7 @@ pub fn hermes_browser_status() -> HermesBrowserStatus {
     let (message, suggestions) = if !hermes_installed {
         (
             "Hermes 还没有安装，先点装 AI 里的 Hermes 安装。".to_string(),
-            vec!["安装后 U-King 会自动写虾盘云模型配置，普通聊天就能直接用。".to_string()],
+            vec!["安装后可使用已有账号，或在「AI 设置」中为 Hermes 选择模型服务。".to_string()],
         )
     } else if agent_browser.found {
         (
@@ -4177,7 +4177,7 @@ fn windows_arch_supported(supported: &[String], arch: &str) -> bool {
     supported.is_empty() || supported.iter().any(|item| item == arch)
 }
 
-/// 装完某工具后的收尾动作：尽量把默认虾盘云驱动也写好，做到“安装成功 = 可直接试用”。
+/// 安装、修复和升级共用此入口。对话工具的账号和服务由用户在配置步骤中另选。
 fn post_install(tool_id: &str, on_log: &(dyn Fn(&str, &str) + Send + Sync)) {
     match tool_id {
         "openclaw" => match write_openclaw_xiapan() {
@@ -4195,27 +4195,7 @@ fn post_install(tool_id: &str, on_log: &(dyn Fn(&str, &str) + Send + Sync)) {
                 Ok(()) => on_log("out", "已检查 Hermes Python 兼容补丁"),
                 Err(e) => on_log("out", &format!("Hermes Python 兼容补丁写入失败（{e}）")),
             }
-            match write_hermes_xiapan() {
-                Ok(path) => on_log(
-                    "done",
-                    &format!("已为 Hermes 配好默认模型「虾盘云·DeepSeek V4」，启动网页版即可试用（{path}）"),
-                ),
-                Err(e) => on_log(
-                    "out",
-                    &format!("Hermes 已装好，但自动配虾盘云失败（{e}），可在管理台手动切驱动"),
-                ),
-            }
         }
-        "codex" | "codex-app" => match write_codex_xiapan() {
-            Ok(path) => on_log(
-                "done",
-                &format!("已为 Codex 接好虾盘云驱动，充值后即可使用（{path}）"),
-            ),
-            Err(e) => on_log(
-                "out",
-                &format!("Codex 已装好，但自动接虾盘云失败（{e}），可在 Codex 专区点「一键接虾盘云」"),
-            ),
-        },
         _ => {}
     }
 
@@ -4251,17 +4231,6 @@ const CLI_TOOL_COMMANDS: &[(&str, &str)] = &[
 #[cfg_attr(not(windows), allow(dead_code))]
 fn installs_guarded_cli(tool_id: &str) -> bool {
     CLI_TOOL_COMMANDS.iter().any(|(id, _)| *id == tool_id)
-}
-
-fn write_codex_xiapan() -> Result<String, String> {
-    let key = crate::device::device_key_offline()?;
-    let targets = vec!["codex".to_string()];
-    let r = crate::providers::apply_provider("xiapan", &key, None, &targets)?;
-    if r.codex.is_some() {
-        Ok("~/.codex/config.toml".into())
-    } else {
-        Err("Codex 配置未写入（请稍后在 Codex 专区重试）".into())
-    }
 }
 
 // ============================================================
@@ -4555,19 +4524,6 @@ fn write_openclaw_xiapan() -> Result<String, String> {
 pub(crate) fn write_openclaw_config(path: &Path, data: &[u8]) -> Result<(), String> {
     crate::providers::backup_once(path);
     crate::providers::atomic_write(path, data).map_err(|e| format!("写 openclaw.json 失败: {e}"))
-}
-
-/// 给 Hermes 写一份默认接虾盘云的配置。真正写法集中在 providers.rs，和“AI 设置”
-/// 页面同口径，避免安装器和驱动管理各写一套 schema。
-fn write_hermes_xiapan() -> Result<String, String> {
-    let key = crate::device::device_key_offline()?;
-    let targets = vec!["hermes".to_string()];
-    let r = crate::providers::apply_provider("xiapan", &key, None, &targets)?;
-    if r.hermes.is_some() {
-        Ok("Hermes config.yaml / .env".into())
-    } else {
-        Err("Hermes 配置未写入（请稍后在 AI 设置里重试）".into())
-    }
 }
 
 /// 修复流要不要「隐式先确保 Node」，以及用哪个 `min`。纯函数，好测。
@@ -9027,6 +8983,30 @@ mod tests {
     }
 
     #[test]
+    fn installing_chat_tools_never_selects_a_provider() {
+        crate::testsandbox::with_sandbox("demo-no-auto-route", &[".uking"], |root| {
+            let paths = [".codex/auth.json", ".codex/config.toml", ".hermes/config.yaml",
+                ".hermes/.env", ".claude/settings.json", ".uking/active-drivers.json"];
+            for existing in [false, true] {
+                if existing {
+                    for path in paths {
+                        let p = root.join(path);
+                        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                        std::fs::write(p, "{}").unwrap();
+                    }
+                }
+                for tool in ["claude-code", "codex", "codex-app", "pi", "hermes", "antigravity-cli"] {
+                    post_install(tool, &|_, _| {});
+                    for path in paths {
+                        let data = std::fs::read_to_string(root.join(path)).ok();
+                        assert_eq!(data.as_deref(), existing.then_some("{}"), "{tool} changed {path}");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
     fn broken_embedded_skill_stops_before_remote_lookup() {
         let mut empty: serde_json::Value = serde_json::from_str(EMBEDDED_SKILL).unwrap();
         empty["tools"] = serde_json::json!({});
@@ -9787,8 +9767,7 @@ mod tests {
     ///
     /// 怎么保证不碰真实状态：整条用例在 `with_sandbox` 里（`UKING_TEST_HOME` 非空 → 守卫入口即返回），
     /// 且 `USERPROFILE` / `APPDATA` 都先指到沙箱临时目录（沙箱 Drop 时还原）。用 `pi` / `dsh`
-    /// 是因为它们都命中 `post_install` 的 `_ => {}`，不会去写任何 xiapan / 模型配置（`codex-app` 会写
-    /// codex 配置，故不拿它跑，改在映射单测里断言它不触发守卫）。判据钉在真实用户 PATH 的内容和沙箱里
+    /// 分别覆盖 CLI 和非 CLI 收尾。判据钉在真实用户 PATH 的内容和沙箱里
     /// shims 目录是否被建出来上（同 `sandbox_never_touches_real_user_path` 的口径）。
     #[cfg(windows)]
     #[test]

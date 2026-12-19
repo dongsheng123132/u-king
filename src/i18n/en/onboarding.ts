@@ -1,5 +1,13 @@
 /** 英文覆盖字典 · 新手引导 + 装机向导（Guide.tsx / Wizard.tsx）。 */
 export const onboarding: Record<string, string> = {
+  "当前额度不足，请检查所选服务的余额或套餐。": "Check your balance or plan with the selected service. There isn’t enough credit for this request.",
+  "认证未通过，请核对登录状态或 Key。": "Authentication failed. Check your sign-in status or API key.",
+  "服务拒绝了请求，请检查账号和模型访问权限。": "The service denied this request. Check your account and model permissions.",
+  "找不到模型或接口，请检查模型名称和接口地址。": "Model or endpoint not found. Check the model name and endpoint URL.",
+  "连接或配置出了点问题": "Check your connection and configuration.",
+  "服务未返回回复正文": "The service returned an empty reply.",
+  "先回「我的 AI」": "Back to My AI",
+  "下一步，选择一个项目文件夹，打开新的 Claude Code 对话。你可以先问「这个文件夹里有什么？」。只有点发送后才会开始对话。": "Choose a project folder to start a new Claude Code chat. Try asking “What’s in this folder?” The chat starts when you send your message.",
   "检查 Claude Code、Windows Terminal、PowerShell 7 和 Git。只为 Claude Code 选择模型服务。": "Checking Claude Code, Windows Terminal, PowerShell 7 and Git. Only Claude Code will be configured.",
   "检查 Claude Code。保留已有账号和模型设置。": "Checking Claude Code. Existing accounts and model settings will be preserved.",
   "（设备钱包余额 {bal}）": " (Device wallet balance {bal})",

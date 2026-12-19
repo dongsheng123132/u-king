@@ -90,6 +90,7 @@ async function fixture(options = {}) {
           case "open_produced_file":
             window.opened.push(args.path);
             return null;
+          case "plugin:dialog|open": return window.projectFolder ?? null;
           case "list_tasks":
             if (failed) { failed = false; throw Error("demo"); }
             return tasks;
@@ -251,8 +252,14 @@ try {
   await fresh.getByTestId("toolhub-go-setup").waitFor();
   assert.equal(await fresh.getByTestId("resume-session").count(), 0);
   assert.equal(await fresh.evaluate(() => calls.includes("upsert_task")), false);
-  await fresh.getByText("一键开始对话", { exact: true }).click();
+  await fresh.getByTestId("toolhub-start").getByTestId("start-claude-chat").click();
+  await fresh.waitForFunction(() => calls.includes("plugin:dialog|open"));
+  assert.equal(await fresh.evaluate(() => calls.some((c) => c === "upsert_task" || c.endsWith("_send"))), false);
+  await fresh.evaluate(() => { window.projectFolder = "D:/demo/选中的目录"; });
+  await fresh.getByTestId("toolhub-start").getByTestId("start-claude-chat").click();
   const compose = fresh.locator("textarea:visible").first();
+  assert.equal(await fresh.evaluate(() => JSON.parse(localStorage.getItem("fixture.tasks"))[0].dir), "D:/demo/选中的目录");
+  assert.equal(await fresh.evaluate(() => calls.some((c) => c.endsWith("_send"))), false);
   await compose.fill("先起草一份通知");
   await compose.press("Control+Enter");
   await fresh.waitForFunction(() => calls.includes("claude_send"));

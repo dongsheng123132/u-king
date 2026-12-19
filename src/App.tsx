@@ -39,7 +39,7 @@ import { Wizard } from "./Wizard";
 // 维护助手（MaintenanceAssistant）已合并进工作台（装机/故障交接统一新开内置轻助手会话），不再保留双套聊天框。
 import { UWorkspace } from "./opencodex/UWorkspace";
 import { WorkbenchProvider } from "./opencodex/store";
-import { ResumeSession, SessionJump } from "./opencodex/SessionJump";
+import { ResumeSession, SessionJump, StartClaudeChat } from "./opencodex/SessionJump";
 import { Sidebar, type TabId } from "./components/Sidebar";
 import { ToolIcon } from "./components/ToolIcon";
 import { TUI_APPS, isTuiAppId } from "./opencodex/apps";
@@ -372,26 +372,47 @@ export function App() {
     invoke<typeof setupState>("get_setup_state").then(setSetupState).catch(() => {});
   }, [wizard?.runId, driver]);
 
+  // 工具探测可能耗时数秒，较早收到的结果不能盖过刚刚完成的对话或账户变更。
+  const driverRequest = useRef(0);
+  const readDriver = useCallback(async () => {
+    const id = ++driverRequest.current;
+    const result = await invoke<DriverStatus>("get_driver_status").catch(() => null);
+    if (driverRequest.current === id) setDriver(result);
+  }, []);
+  const lastTab = useRef(tab);
+  useEffect(() => {
+    const cameBack = lastTab.current !== tab;
+    lastTab.current = tab;
+    if (tab !== "toolhub") return;
+    const update = () => void readDriver();
+    if (cameBack) update();
+    window.addEventListener("uking:reply-finished", update);
+    window.addEventListener("focus", update);
+    return () => {
+      window.removeEventListener("uking:reply-finished", update);
+      window.removeEventListener("focus", update);
+    };
+  }, [tab, readDriver]);
+
   const refresh = useCallback(async () => {
     // 三个探测**并行**跑：彼此不依赖，串起来只是把等待时间相加。
     // `list_tools` 里每个工具的「装没装」是真起进程跑 `--version`（本机实测合计约 3.2s，
     // 光 hermes 就 2.3s），串行等于开机先白等三个探测之和 —— 首屏落点还卡在最后一个后面。
-    const [e, raw, d] = await Promise.all([
+    const [e, raw] = await Promise.all([
       invoke<AppEnv>("get_env").catch(() => null),
       // 原始列表（含 hidden）—— 展示用的 tools 再过滤掉 hidden。
       invoke<ToolInfo[]>("list_tools").catch(() => [] as ToolInfo[]),
-      invoke<DriverStatus>("get_driver_status").catch(() => null),
+      readDriver(),
     ]);
     setEnv(e);
     // 过滤掉后端标记 hidden 的工具（Codex CLI / OpenClaw CLI）—— 全应用统一只见可见工具
     const t = raw.filter((x) => !x.hidden);
     setTools(t);
-    setDriver(d);
     window.dispatchEvent(new Event("uking:stack-updated"));
     setDetectingTools(false);
     // 返回原始（含 hidden）列表，让点击处理器能据「确认后的状态」决策（避免读到旧 state）。
     return raw;
-  }, []);
+  }, [readDriver]);
 
   useEffect(() => {
     refresh();
@@ -1433,7 +1454,7 @@ export function App() {
                       setTab("workbench");
                     }}
                     onGoToolhub={() => setTab("toolhub")}
-                    onGoWorkbench={() => setTab("workbench")}
+                    startClaudeChat={<StartClaudeChat fromSetup onEnter={() => setTab("workbench")} />}
                     onRecharge={(url) => openRechargeAndWatch(url ?? deviceKey?.recharge_url)}
                   />
                 )}

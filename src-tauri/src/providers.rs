@@ -324,7 +324,7 @@ pub fn delegation_env(api_key: &str) -> Vec<(String, String)> {
     let model = xp.as_ref().map(|p| p.model.clone()).unwrap_or_else(|| "deepseek-flash".into());
     let small = xp.as_ref().map(|p| p.small_model.clone()).unwrap_or_else(|| "deepseek-flash".into());
     let mut v: Vec<(String, String)> = Vec::new();
-    if !claude_owns_config() {
+    if !claude_owns_config() && claude_accepts_wallet(|key| key == api_key) {
         v.push(("ANTHROPIC_BASE_URL".into(), anthropic));
         v.push(("ANTHROPIC_AUTH_TOKEN".into(), api_key.to_string()));
         // Claude Code 的进程环境优先级高于 settings.json。旧驱动留在 Windows
@@ -537,6 +537,9 @@ pub fn turn_billing_source(
             .any(|(k, v)| k == "ANTHROPIC_BASE_URL" && is_xiapan_endpoint(v))
         {
             return "xiapan";
+        }
+        if !claude_accepts_wallet(|key| Some(key) == device_key) {
+            return "other";
         }
         if claude_owns_config() {
             let cred = config_home().join(".claude").join(".credentials.json");
@@ -1209,38 +1212,8 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     atomic_write_with_mode(path, data, credential_config(path))
 }
 
-fn atomic_write_with_mode(path: &Path, data: &[u8], owner_only: bool) -> Result<(), String> {
-    let staged = StagedConfig::write(path, data, owner_only)?;
-    staged.commit(path)?;
-    verify_config_write(path, data)
-}
-
-fn verify_config_write(path: &Path, data: &[u8]) -> Result<(), String> {
-    // 写完回读校验（write-then-verify）。
-    //
-    // 教训来自 pc-*** / Issue #222 #223 #318 #319 #323：我们把 pip.ini 写坏了（UTF-8 vs cp936），
-    // 却因为「写完就当成功」而整整一周没人发现 —— 日志上一路印着「已装好并通过自检」，
-    // 那句「自检通过」说的是**写配置之前**的事实。**凡是我们写进客户机的东西，写完必须回读一次。**
-    // 这里是 providers.rs 全部配置写入（Claude settings.json / Codex config.toml + auth.json /
-    // ClawX providers / Hermes config.yaml + .env / 我们自己的 providers.json…）的唯一收口，
-    // 加在这一处即全覆盖。
-    //
-    // 它挡的是真实发生过的故障模式：杀软/同步盘在我们 rename 之后又改写或截断文件
-    // （便携 Python 那次「校验时 38116958 字节、解压时 16384 字节」就是这么来的）、
-    // 磁盘写满、别的程序把内存副本刷回来盖掉我们写的。配置文件都是 KB 级，回读成本可忽略。
-    match std::fs::read(path) {
-        Ok(back) if back == data => Ok(()),
-        Ok(back) => Err(format!(
-            "配置写完后回读对不上（写入 {} 字节、读回 {} 字节）：{}。\
-             多为杀毒软件/同步盘在我们写完后又动了它，或另一个程序把自己的内存副本刷了回来 —— \
-             请把该目录加入杀软信任区，并确认相关程序已退出后重试。",
-            data.len(),
-            back.len(),
-            path.display()
-        )),
-        Err(e) => Err(format!("配置写完后读不回来：{}：{e}", path.display())),
-    }
-}
+use crate::fs::atomic::{atomic_write_with_mode, verify_config_write, StagedConfig};
+pub(crate) use crate::fs::atomic::atomic_write_owner_only;
 
 /// 保留多少份历史备份（cc-switch 默认 10；U 盘版稍收敛到 5，够回滚又不占空间）。
 const BACKUP_RETAIN: usize = 5;
@@ -3692,58 +3665,6 @@ pub(crate) fn restrict_existing_driver_credentials() {
                 }
             }
         }
-    }
-}
-
-pub(crate) fn atomic_write_owner_only(path: &Path, data: &[u8]) -> Result<(), String> {
-    atomic_write_with_mode(path, data, true)
-}
-
-/// 可先准备多个配置，再逐项 rename。凭据临时文件创建时即为 0600。
-struct StagedConfig(PathBuf);
-
-impl StagedConfig {
-    fn write(path: &Path, data: &[u8], owner_only: bool) -> Result<Self, String> {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {e}"))?;
-        }
-        let fname = path.file_name().and_then(|f| f.to_str()).unwrap_or("cfg");
-        let tmp = path.with_file_name(format!(
-            ".{fname}.uking-tmp.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        if owner_only {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp).map_err(|e| format!("创建临时文件失败: {e}"))?;
-        let staged = Self(tmp);
-        #[cfg(unix)]
-        if owner_only {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("设置凭据临时文件权限失败: {e}"))?;
-        }
-        file.write_all(data).map_err(|e| format!("写临时文件失败: {e}"))?;
-        if owner_only {
-            file.sync_all().map_err(|e| format!("同步凭据临时文件失败: {e}"))?;
-        }
-        Ok(staged)
-    }
-
-    fn commit(&self, path: &Path) -> Result<(), String> {
-        std::fs::rename(&self.0, path).map_err(|e| format!("替换目标文件失败: {e}"))
-    }
-}
-
-impl Drop for StagedConfig {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -7850,6 +7771,25 @@ fn discover_tools_from(
     out
 }
 
+/// 同一端点也可以使用自填 Key。工作台和钱包同步都要尊重已有凭据，
+/// 不能只靠供应商名判定应该从哪个账户计费。
+pub(crate) fn claude_accepts_wallet(mut matches: impl FnMut(&str) -> bool) -> bool {
+    for path in [claude_settings_path(), claude_state_path()] {
+        let raw = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        let Ok(doc) = serde_json::from_slice::<Value>(&raw) else { return false };
+        for field in ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"] {
+            if let Some(token) = doc["env"][field].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !matches(token) { return false; }
+            }
+        }
+    }
+    true
+}
+
 /// 用户的 Claude 是否是「自己的」配置（非 U-King 虾盘云）。
 ///
 /// 判据（任一成立即为真；拿不准一律当「是自己的」—— 宁可不推虾盘云，也绝不抢用户 Key）：
@@ -7857,6 +7797,10 @@ fn discover_tools_from(
 ///  ② settings.json 的 env 有端点、AUTH_TOKEN 或 API_KEY，且端点不是虾盘云
 ///     → 用户自选路由（包括保留官方登录、只写端点的网关）
 fn claude_owns_config() -> bool {
+    // 显式「还原官方直连」后可能还在等登录，不能趁凭据为空重新注入设备钱包。
+    if load_active_drivers().get("claude").and_then(Value::as_str) == Some("official") {
+        return true;
+    }
     // ① 官方 OAuth 登录：Claude Code 的凭据文件（>8 字节才算真有内容，空 `{}` 不算）
     let cred = config_home().join(".claude").join(".credentials.json");
     if std::fs::metadata(&cred).map(|m| m.len() > 8).unwrap_or(false) {
@@ -8140,6 +8084,7 @@ pub fn test_provider(
     let ms = t0.elapsed().as_millis() as u64;
 
     match r {
+        Ok(reply) if reply.trim().is_empty() => test_err(api, ms, "服务未返回回复正文".into()),
         Ok(reply) => TestResult {
             ok: true,
             api: api.into(),
@@ -9824,11 +9769,12 @@ fn ensure_b64(mut r: ImageResult) -> ImageResult {
         // 错误响应体的 base64（不是图）。不验就会把它当 PNG 存进历史 —— 客户看到一块空白
         // （2026-11-21 反馈的形状；2026-11-21 sol 6.2 审查补：原来只兜了 URL 下载那条路）。
         if let Some(b64) = r.b64.clone() {
-            let ok = b64_decode(b64.trim())
-                .map(|bytes| is_image_bytes(&bytes))
-                .unwrap_or(false);
-            if ok {
-                return r;
+            if let Ok(bytes) = b64_decode(b64.trim()) {
+                if is_image_bytes(&bytes) {
+                    // 上游有时用 URL-safe 编码。历史落盘和海报预览共用标准 Base64。
+                    r.b64 = Some(b64_encode(&bytes));
+                    return r;
+                }
             }
             r.b64 = None; // 让下游的 require_image_b64 给出「图没传完整，请重试」的人话
         } else {
@@ -9836,8 +9782,11 @@ fn ensure_b64(mut r: ImageResult) -> ImageResult {
         }
     }
     if let Some(url) = r.url.clone() {
-        let tmp = std::env::temp_dir().join(format!("uking-img-{}.bin", std::process::id()));
-        let path = tmp.display().to_string();
+        // 海报与作图可同时下载，临时文件必须逐请求独占，离开作用域自动清理。
+        let Ok(tmp) = StagedConfig::write(&std::env::temp_dir().join("uking-img.bin"), &[], true) else {
+            return r;
+        };
+        let path = tmp.0.display().to_string();
         // 作图结果常落第三方 CDN（字节 TOS / 阿里 OSS）。这些域名在部分客户机（带代理 / 证书
         // 吊销服务器不可达）会触发 schannel CRYPT_E_REVOCATION_OFFLINE（curl 35）→下载失败。
         // 结果图是上游已授权产物，跳过吊销检查（--ssl-no-revoke）安全；-L 跟 CDN 跳转。
@@ -9846,7 +9795,7 @@ fn ensure_b64(mut r: ImageResult) -> ImageResult {
         // 服务端回源 + 落 COS 正常时秒回，但上游（现 Adobe Firefly S3）慢时 400KB 图拉 60s
         // 不够，客户端先掐断就会误报「境外CDN」。与出图等待 600s 对齐放宽到 180s。
         if curl(&["-sS", "-m", "180", "-L", "--ssl-no-revoke", "-o", &path, &url]).is_ok() {
-            if let Ok(bytes) = std::fs::read(&tmp) {
+            if let Ok(bytes) = std::fs::read(&tmp.0) {
                 // 只有**真的是图**才认：404/500 的错误页能以 exit 0 落进这个临时文件，
                 // 不校验的话它会被当成 PNG 存进历史，前端就是一块解不出来的空白（见 is_image_bytes）。
                 if !bytes.is_empty() && is_image_bytes(&bytes) {
@@ -9854,9 +9803,18 @@ fn ensure_b64(mut r: ImageResult) -> ImageResult {
                 }
             }
         }
-        let _ = std::fs::remove_file(&tmp);
     }
     r
+}
+
+#[test]
+fn image_result_normalizes_url_safe_data_before_storage() {
+    let mut image = ImageResult {
+        b64: Some("R0lGODlhAQABAIAAAAAAAP___ywAAAAAAQABAAACAUwAOw==".into()),
+        url: None, model: "demo".into(), revised_prompt: None, fallback_from: None,
+    };
+    image = ensure_b64(image);
+    assert_eq!(image.b64.as_deref(), Some("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="));
 }
 
 /// Azure Image Edit 输入契约：只接受 PNG/JPG。GUI 会先经 canvas 统一成 RGBA PNG；
@@ -10296,6 +10254,177 @@ pub fn query_usage_breakdown(api_key: &str, days: i64) -> Result<UsageBreakdown,
 // UKING_TEST_HOME 的测试模块一律锁这一把」—— 但后来的模块复制 `with_sandbox` 时
 // 连注释一起抄走、各自新起了一把本地锁，等于没锁。现已下沉到 `crate::testsandbox`，
 // 那里是全进程唯一的一把。**别在本文件里再起第二把。**
+
+#[cfg(test)]
+mod driver_isolation_tests {
+    use super::*;
+    use crate::actions;
+    use std::{collections::BTreeMap, fs};
+
+    fn sandbox(tag: &str) -> crate::testsandbox::Sandbox {
+        let name = format!("{tag}-{}", std::process::id());
+        let sb = crate::testsandbox::enter(&name, &[".local/bin", ".uking"]);
+        let root = sb.root();
+        // search_paths 在不同系统上分别读 HOME / USERPROFILE。由 Sandbox 统一还原。
+        for name in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+            std::env::set_var(name, root);
+        }
+        // 安装状态探测只需可执行文件，不启动真实 CLI 或测试模型。
+        for bin in ["pi", "qwen", "crush", "opencode", "dsh"] {
+            let file = root.join(".local/bin").join(bin);
+            fs::write(&file, b"").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        for (file, data) in [
+            (".claude/settings.json", r#"{"theme":"dark"}"#),
+            (".claude.json", r#"{"projects":{}}"#),
+            (".codex/auth.json", r#"{"tokens":{"access_token":"demo"}}"#),
+            (".codex/config.toml", "model = \"demo\"\r\n"),
+            (".hermes/config.yaml", "model:\n  default: demo\n"),
+            (".hermes/.env", "DEMO=1\r\n"),
+            (".pi/agent/models.json", r#"{"providers":{}}"#),
+            (".pi/agent/settings.json", r#"{"defaultModel":"demo"}"#),
+            (".dsh/settings.yaml", "demo: true\n"),
+            (".openclaw/openclaw.json", "{}\n"),
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, data).unwrap();
+        }
+        record_active_driver("dsh", "official");
+        sb
+    }
+
+    // 保留相对路径和完整字节，连意外新增的备份也能检出。共享驱动表另按条目断言。
+    fn other_files(root: &Path, target: &str) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn collect(path: &Path, root: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            if path.is_dir() {
+                for entry in fs::read_dir(path).unwrap() {
+                    collect(&entry.unwrap().path(), root, out);
+                }
+            } else {
+                out.insert(path.strip_prefix(root).unwrap().into(), fs::read(path).unwrap());
+            }
+        }
+        let mut files = BTreeMap::new();
+        for entry in fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if name == ".uking"
+                || name == format!(".{target}")
+                || (target == "claude" && name.starts_with(".claude.json"))
+            {
+                continue;
+            }
+            collect(&path, root, &mut files);
+        }
+        files
+    }
+
+    fn inspect() -> Value {
+        actions::run(actions::DRIVER_INSPECT, json!({})).unwrap()
+    }
+
+    #[test]
+    fn single_tool_apply_and_restore_leave_other_configs_byte_identical() {
+        for (id, target, config) in [
+            ("claude-code", "claude", ".claude/settings.json"),
+            ("codex", "codex", ".codex/config.toml"),
+            ("hermes", "hermes", ".hermes/config.yaml"),
+            ("pi", "pi", ".pi/agent/settings.json"),
+            ("antigravity-cli", "agy", ""),
+        ] {
+            let sb = sandbox(&format!("single-driver-{target}"));
+            let root = sb.root();
+            let spec = crate::tools::TOOL_SPECS.iter().find(|s| s.id == id).unwrap();
+            if target != "claude" {
+                fs::write(root.join(".claude/.credentials.json"), r#"{"accessToken":"demo"}"#).unwrap();
+            }
+            let before = other_files(root, spec.config_target.unwrap_or_default());
+            let mut drivers = load_active_drivers();
+            if id == "antigravity-cli" {
+                // agy 只走官方登录。即使误传命令名给写动作，也必须在改文件前拒绝。
+                assert_eq!(spec.config_target, None);
+                let invalid = json!({
+                    "provider_id":"xiapan", "api_key":"demo", "targets":[target], "confirm":true,
+                });
+                let err = actions::run(actions::DRIVER_APPLY, invalid).unwrap_err();
+                assert!(err.starts_with("invalid_input:"));
+                assert_eq!(load_active_drivers(), drivers);
+                assert_eq!(other_files(root, ""), before);
+                continue;
+            }
+            assert_eq!(spec.config_target, Some(target));
+            let mut version = inspect()["state_version"].as_str().unwrap().to_owned();
+            for provider in ["xiapan", "official"] {
+                let path = root.join(config);
+                let original = fs::read(&path).unwrap();
+                let input = json!({
+                    "provider_id":provider, "api_key":"demo-key", "targets":[target],
+                    "confirm":true, "expected_state_version":version,
+                });
+                let result = actions::run(actions::DRIVER_APPLY, input).unwrap();
+                version = result["state_version"].as_str().unwrap().to_owned();
+                assert!(result["applied"][target].is_string(), "{id} {provider} 未实际配置");
+                assert_ne!(fs::read(&path).unwrap(), original, "{id} {provider} 配置未变化");
+                drivers.insert(target.into(), json!(provider));
+                assert_eq!(load_active_drivers(), drivers);
+                assert_eq!(other_files(root, target), before, "{id} {provider} 改了其他工具");
+            }
+        }
+    }
+
+    #[test]
+    fn unconfirmed_or_stale_recommendation_keeps_login_and_rotated_key() {
+        let sb = sandbox("recommended-driver-conflict");
+        let root = sb.root();
+        let initial = inspect();
+        assert_eq!(initial["claude_own_key"], false);
+        let mut input = json!({
+            "provider_id":"xiapan", "api_key":"demo-key", "targets":["claude"],
+            "expected_state_version":initial["state_version"],
+        });
+        let before = other_files(root, "");
+        let drivers = load_active_drivers();
+        let err = actions::run(actions::DRIVER_APPLY, input.clone()).unwrap_err();
+        assert!(err.starts_with("confirmation_required:"));
+        assert_eq!(other_files(root, ""), before);
+        assert_eq!(load_active_drivers(), drivers);
+        input["confirm"] = json!(true);
+        let credentials = root.join(".claude/.credentials.json");
+        fs::write(&credentials, r#"{"accessToken":"demo"}"#).unwrap();
+        let check_stale = |input: Value| {
+            let before = other_files(root, "");
+            let err = actions::run(actions::DRIVER_APPLY, input).unwrap_err();
+            assert!(err.starts_with("conflict:"));
+            assert_eq!(other_files(root, ""), before);
+            assert_eq!(load_active_drivers(), drivers);
+        };
+        check_stale(input.clone());
+        fs::remove_file(credentials).unwrap();
+        let change_key = |key: &str| {
+            let settings = json!({
+                "env":{"ANTHROPIC_BASE_URL":"https://example.com", "ANTHROPIC_API_KEY":key}
+            });
+            fs::write(claude_settings_path(), settings.to_string()).unwrap();
+        };
+        change_key("demo-A");
+        let old = inspect();
+        assert_eq!(old["claude_own_key"], true);
+        input["expected_state_version"] = old["state_version"].clone();
+        change_key("demo-B");
+        let new = inspect();
+        assert_eq!(old["claude_base"], new["claude_base"]);
+        assert_eq!(old["claude_own_key"], new["claude_own_key"]);
+        assert_ne!(old["state_version"], new["state_version"]);
+        assert!(!new.to_string().contains("demo-B"));
+        check_stale(input);
+    }
+}
 
 #[cfg(test)]
 mod provider_list_ownership_tests {

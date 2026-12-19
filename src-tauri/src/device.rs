@@ -213,7 +213,7 @@ pub fn adopt_device_key(key: &str) -> Result<String, String> {
         .map_err(|e| format!("这把密钥用不了，没有保存：{e}"))?;
 
     let mut st = load_state();
-    st.key = key.to_string();
+    st.replace_key(key);
     st.kind = KIND_RANDOM.into();
     st.wallet_id = String::new(); // 别人的钱包 id 我们不知道，也不需要知道
     st.pending_key = None;
@@ -347,6 +347,7 @@ pub fn get_device_key_cached_prefix() -> String {
 #[derive(Debug, Default, Clone)]
 struct DeviceState {
     key: String,
+    previous_key_digest: String,
     /// `random`（服务端签发）/ `fingerprint`（老的硬件派生）。缺省当 fingerprint 看。
     kind: String,
     wallet_id: String,
@@ -358,6 +359,25 @@ struct DeviceState {
     legacy_unrecoverable: bool,
     /// 用户明确移除过本机钱包：下一次联网直接 bind 新钱包，不再认领旧指纹钱包。
     local_reset: bool,
+}
+
+impl DeviceState {
+    fn replace_key(&mut self, next: &str) {
+        // 钱包先转正，再写回工具。保留上把 Key 的摘要，重启补写时也能区别于用户自填 Key。
+        if self.key != next && !self.key.is_empty() {
+            self.previous_key_digest = sha256_hex_bytes(self.key.as_bytes());
+        }
+        self.key = next.to_owned();
+    }
+}
+
+pub(crate) fn claude_wallet_matches() -> bool {
+    let st = load_state();
+    let mut found = false;
+    providers::claude_accepts_wallet(|key| {
+        found = true;
+        key == st.key || sha256_hex_bytes(key.as_bytes()) == st.previous_key_digest
+    }) && found
 }
 
 fn load_state() -> DeviceState {
@@ -388,6 +408,7 @@ fn load_state() -> DeviceState {
     let pending = s("pendingKey");
     DeviceState {
         key: s("key"),
+        previous_key_digest: s("previousKeyDigest"),
         kind: {
             let k = s("keyKind");
             if k.is_empty() {
@@ -420,6 +441,7 @@ fn save_state_checked(st: &DeviceState) -> Result<(), String> {
     std::fs::create_dir_all(uking_home()).map_err(|e| format!("创建设备钱包目录失败: {e}"))?;
     let body = serde_json::json!({
         "key": st.key,
+        "previousKeyDigest": st.previous_key_digest,
         "keyKind": st.kind,
         "walletId": st.wallet_id,
         "pendingKey": st.pending_key.clone().unwrap_or_default(),
@@ -535,7 +557,7 @@ fn apply_wallet_with(
 /// **换 Key 不是记账，是改机器状态。** 记完账不落地，等于没换。
 fn promote_key(new_key: &str) -> Result<(), String> {
     let mut st = load_state();
-    st.key = new_key.to_string();
+    st.replace_key(new_key);
     st.kind = KIND_RANDOM.into();
     st.pending_key = None;
     st.pending_kind = String::new();
@@ -721,7 +743,7 @@ fn bind_fresh_wallet(hw_hint: &str, legacy_lost: bool, allow_legacy_fallback: bo
     match providers::device_bind(hw_hint, platform_tag(), channel_tag()) {
         Ok(issue) => {
             let mut st = load_state();
-            st.key = issue.api_key;
+            st.replace_key(&issue.api_key);
             st.kind = KIND_RANDOM.into();
             st.wallet_id = issue.wallet_id;
             st.pending_key = None;
@@ -749,7 +771,7 @@ fn bind_fresh_wallet(hw_hint: &str, legacy_lost: bool, allow_legacy_fallback: bo
 fn legacy_activate_fallback(fp: &str) {
     if providers::activate_key(fp).is_ok() {
         let mut st = load_state();
-        st.key = fp.to_string();
+        st.replace_key(fp);
         st.kind = KIND_FINGERPRINT.into();
         st.local_reset = false;
         save_state(&st);

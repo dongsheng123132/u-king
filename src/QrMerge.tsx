@@ -371,6 +371,8 @@ export function QrMerge({
       onToast(t("生成失败：") + String(e));
     } finally {
       setBgBusy(false);
+      // 海报与作图共用历史，两页可能同时挂载。
+      window.dispatchEvent(new Event("uking:draw-history-changed"));
     }
   }
 

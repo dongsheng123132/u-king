@@ -152,7 +152,7 @@ type Ctx = {
   addTask: (dir: string, source?: TaskSource, reuse?: boolean) => Promise<string>;
   /** 在某项目（dir）下新开一个绑工具的会话（claude/codex/openclaw…；「新建对话」也走这里）。
    *  dir 非空会落盘、重启后还在；是否落盘的判据只有 `isDurableSession`（session.ts）。 */
-  addSession: (dir: string, tool: string, name: string, startupCmd: string) => void;
+  addSession: (dir: string, tool: string, name: string, startupCmd: string) => string;
   /** 启动一个工具型会话（无项目文件夹，从「我的 AI」运行面板点启动）。dir 为空 = 临时实例，不落盘。 */
   addToolSession: (tool: string, name: string, startupCmd: string, dir?: string) => void;
   removeTask: (id: string) => Promise<void>;
@@ -332,7 +332,7 @@ export function WorkbenchProvider({ children, onSaveError }: {
   // 顺手落盘的路才留下来，纯属运气）。没文件夹的（「我的 AI」运行面板起的 gateway 之类）
   // 仍是跑完即弃，`upsert_task` 对空 dir 本来就拒收。
   //
-  // 内存里保持 `status: "running"`（既有语义：终端开着），落盘副本经 `diskTask` 落成 idle ——
+  // 有启动命令的终端保持 running。仅创建空白对话时还没有任何任务在执行。
   // 运行状态只活在内存。落盘失败不回滚内存，同 addTask 的兜底：本轮先能用，下次重启才会丢。
   const addSession = useCallback((dir: string, tool: string, name: string, startupCmd: string) => {
     const now = Date.now();
@@ -340,7 +340,7 @@ export function WorkbenchProvider({ children, onSaveError }: {
       id: newSessionId(`sess-tool-${tool}`),
       name,
       dir,
-      status: "running",
+      status: startupCmd ? "running" : "idle",
       source: "manual",
       assignee: null,
       external_ref: null,
@@ -355,6 +355,7 @@ export function WorkbenchProvider({ children, onSaveError }: {
     if (isDurableSession(task)) {
       void invoke("upsert_task", { task: diskTask(task) }).catch(onSaveError);
     }
+    return task.id;
   }, [onSaveError]);
 
   // 无项目文件夹的工具会话（运行面板点启动）

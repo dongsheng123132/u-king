@@ -41,7 +41,7 @@ const APP_BLURB: Record<string, string> = {
   claude: "全球最强的编程 AI 助手，能写代码、改 bug、跑命令。点下面的按钮就开始对话。",
   codex: "OpenAI 的编程助手，会读你的代码、自动改文件。点下面的按钮就开始。",
   openclaw: "开源 AI 智能体（龙虾）。一键启动后会打开网页版控制台，能聊天、自动办事。",
-  hermes: "Hermes 适合聊天、写方案和轻量工具任务。点启动会弹出独立终端窗口进入对话（默认已接好虾盘云），显示区域更大；浏览器接管需要单独体检。",
+  hermes: "Hermes 适合聊天、写方案和轻量工具任务。可在「AI 设置」选择服务，再从独立终端开始对话。浏览器接管需要单独体检。",
 };
 
 type HermesBrowserStatus = {
@@ -160,13 +160,13 @@ export function ToolAppView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, isHermes]);
 
-  // 需免配置启动的工具（openclaw / hermes / dsh）在用户**点「启动」时**按需配好虾盘云 —— 是主动点的那一下，
+  // 需免配置启动的工具（openclaw / dsh）在用户**点「启动」时**按需配好虾盘云 —— 是主动点的那一下，
   // 不是打开页面就偷偷写（对齐用户定的「无主动不切换、全部纯手动」）。且只在「还没被任何驱动
   // 接管」时配，用户已手动切过的（含官方直连 / 自有 Key）一律尊重、绝不覆盖。
   // claude / codex 不在此列：用户常有自己的官方登录（Claude Pro/Max、Codex ChatGPT），点「启动」
   // 只是跑 CLI、绝不替他切驱动；要接虾盘云请用右侧 ProviderSwitch 显式切（可一键还原）。
   const ensureWebToolConfigured = async () => {
-    // 逻辑（含「只对 openclaw/hermes/dsh 生效」「已被驱动接管就不碰」）抽到了 `lib/ensureDriver.ts`，
+    // 逻辑（含「只对 openclaw/dsh 生效」「已被驱动接管就不碰」）抽到了 `lib/ensureDriver.ts`，
     // 「我的 AI」直接启动 Hermes 的链路（App.tsx::runLaunchAction）调的是同一份。
     await ensureDefaultDriver({
       toolId: app.id,
@@ -182,7 +182,7 @@ export function ToolAppView({
   const handleStart = async () => {
     setStarting(true);
     try {
-      // external 应用（Hermes）：不依赖内嵌终端 —— 先按需配好虾盘云（规避裸跑 hermes → 401 老坑），
+      // external 应用（Hermes）：使用用户已有的配置，
       // 再弹一个独立系统终端窗口跑，显示区域更大、不挤在 U-King 界面里。
       // 🔴 setLaunched(true) 只能在确认命令真的跑起来之后才调用，不能像以前那样先揭遮罩再跑命令。
       if (isExternal) {
@@ -212,7 +212,7 @@ export function ToolAppView({
         invoke("launch_app", { app: "clawx" }).catch(() => {});
         return;
       }
-      await ensureWebToolConfigured(); // 仅 openclaw/hermes/dsh 且未配过时；claude/codex 不碰配置
+      await ensureWebToolConfigured(); // 仅 openclaw/dsh 且未配过时；claude/codex 不碰配置
       if (isOpenClaw) {
         if (await launchOpenClawWebUI()) setLaunched(true);
       } else if (isDsh) {

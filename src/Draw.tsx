@@ -51,6 +51,7 @@ type DrawItem = {
   model: string;
   size: string;
   src?: string | null;
+  temporary?: boolean;
   revised?: string | null;
   error?: string | null;
   ts: number;
@@ -63,6 +64,7 @@ const MAX_REFS = 4;
 
 const drawState: {
   busy: boolean;
+  revision: number;
   pendingPrompt: string;
   pendingRefs: string[];
   prompt: string;
@@ -78,6 +80,7 @@ const drawState: {
   customRoute: boolean;
 } = {
   busy: false,
+  revision: 0,
   pendingPrompt: "",
   pendingRefs: [],
   prompt: "",
@@ -236,11 +239,9 @@ function failureHint(error: string, model: string, t: TFn): string {
   const e = error || "";
   // 超时：后端已给出完整可操作话术（精简描述 / 换方图 / 过会儿重试），别再叠加。
   if (/\(28\)|timed out|超时/i.test(e)) return "";
-  // 「出图成功但下载不回来」。2026-10-19 事实更新：URL 已一律被网关改写成自家 /media/x/
-  // 签名地址，客户不存在"连不上境外图床"——失败几乎总是图刚生成、服务端中转回源慢。
-  // 换模型没有用（所有模型都走同一中转），正确动作是稍等重试。
+  if (/重新生成可能再次计费|本地图片缺失或损坏/.test(e)) return "";
   if (/境外\s*CDN|下载失败|传回来时网络中断/i.test(e)) {
-    return t("图已经生成好了，只是传回来时被网络中断。稍等一两分钟再点一次「重试」就能拿到——换模型没有用，不用换。");
+    return t("请先检查服务商的历史记录，重新生成可能再次计费。");
   }
   // 上游限流 / 服务端繁忙：**不是客户点太快**，等也没用，得换供应商。
   if (/太频繁|限流|rate.?limit|繁忙|忙不过来|\b429\b|overloaded/i.test(e)) {
@@ -252,8 +253,8 @@ function failureHint(error: string, model: string, t: TFn): string {
   return t("可以点上面的模型下拉换一个模型再试（不同模型的上游是独立的，一个挂了另一个通常还在）。");
 }
 
-/** 跑一次作图：有参考图走图生图（edits），否则文生图（generations）。完成后回调让组件 reload 历史。 */
-async function runGenerate(onToast: (s: string) => void, onDone: () => void, t: TFn) {
+/** 跑一次作图：有参考图走图生图（edits），否则文生图（generations）。完成后通知当前作图页刷新历史。 */
+async function runGenerate(onToast: (s: string) => void, t: TFn) {
   if (drawState.busy) return;
   const prompt = drawState.prompt.trim();
   const refs = drawState.refs.slice();
@@ -316,8 +317,8 @@ async function runGenerate(onToast: (s: string) => void, onDone: () => void, t: 
     drawState.busy = false;
     drawState.pendingPrompt = "";
     drawState.pendingRefs = [];
+    drawState.revision++;
     notify();
-    onDone(); // 让组件重新从磁盘拉历史（拿到刚落盘的这条）
   }
 }
 
@@ -377,15 +378,34 @@ export function Draw({
   const [route, setRoute] = useState<DrawRoute | null>(null);
   const customRoute = route && !route.builtin ? route : null;
 
-  const reloadHistory = () =>
-    invoke<DrawItem[]>("list_draw_history")
-      .then((list) => setItems(list))
-      .catch(() => {});
+  const [refreshing, setRefreshing] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [historyFailed, setHistoryFailed] = useState(false);
+  const loadId = useRef(0);
+  const reloadHistory = async () => {
+    const id = ++loadId.current;
+    setRefreshing(true);
+    try {
+      const next = await invoke<DrawItem[]>("list_draw_history");
+      if (id !== loadId.current) return;
+      setItems(next);
+      setHistoryFailed(false);
+    } catch {
+      if (id === loadId.current) setHistoryFailed(true);
+    } finally {
+      if (id === loadId.current) setRefreshing(false);
+    }
+  };
+
+  // 在生成尚未结束时切走再切回，结果要通知当前挂载的页面。
+  const revision = drawState.revision;
+  useEffect(() => { void reloadHistory(); }, [revision]);
 
   useEffect(() => {
     const f = reRef.current;
     listeners.add(f);
-    void reloadHistory();
+    const onSharedHistory = () => void reloadHistory();
+    window.addEventListener("uking:draw-history-changed", onSharedHistory);
     // 每次进这一页都重读：路由是在**另一个页面**（AI 设置）改的，只在挂载时读一次
     // 就会出现「改完切回来还显示走虾盘云」——那正是客户会当成 bug 报上来的形状。
     invoke<DrawRoute>("get_draw_route")
@@ -395,6 +415,7 @@ export function Draw({
       })
       .catch(() => {});
     return () => {
+      window.removeEventListener("uking:draw-history-changed", onSharedHistory);
       listeners.delete(f);
     };
   }, []);
@@ -438,7 +459,7 @@ export function Draw({
 
   const onSubmit = () => {
     setActivePreset(null); // 提交即收起引导条
-    void runGenerate(onToast, reloadHistory, t);
+    void runGenerate(onToast, t);
   };
   const openImage = (src: string, name: string, id?: number) => setLb({ src, name, id });
 
@@ -526,10 +547,19 @@ export function Draw({
           {deviceKey?.key && <CopyKey apiKey={deviceKey.key} onToast={onToast} />}
           {items.length > 0 && (
             <button
+              disabled={busy || clearing || refreshing || historyFailed || exportingId !== null}
               onClick={async () => {
-                await invoke("clear_draw_history").catch(() => {});
-                await reloadHistory();
-                onToast(t("已清空作图记录"));
+                setClearing(true);
+                try {
+                  await invoke("clear_draw_history", { expectedIds: items.map((it) => it.id) });
+                  await reloadHistory();
+                  onToast(t("已清空作图记录"));
+                } catch {
+                  onToast(t("无法清空作图记录，请检查本地文件。"));
+                  await reloadHistory();
+                } finally {
+                  setClearing(false);
+                }
               }}
               className="inline-flex items-center gap-1 px-2.5 h-8 rounded-lg border border-white/[0.10] text-ink-4 text-[11px] hover:text-ink-1 hover:bg-white/[0.04]"
             >
@@ -562,9 +592,15 @@ export function Draw({
         </div>
       )}
 
+      {historyFailed && (
+        <div role="alert" className="mt-2 text-[12px] text-warning-700 dark:text-warning-400">
+          {t("读取作图记录失败，请检查本地文件。")}
+          <button className="ml-2 text-accent hover:underline" onClick={() => void reloadHistory()}>{t("重新读取")}</button>
+        </div>
+      )}
       {/* 对话流（老在上、新在下；出图中显示占位气泡） */}
       <div ref={scrollRef} className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden py-4 space-y-4">
-        {ordered.length === 0 && !busy && (
+        {ordered.length === 0 && !busy && !historyFailed && (
           <div className="h-full grid place-items-center text-center">
             <div>
               <ImageIcon size={30} className="text-accent mx-auto mb-3 opacity-70" />
@@ -594,13 +630,17 @@ export function Draw({
             <div className="flex justify-start min-w-0">
               {it.src ? (
                 <div className="max-w-[78%] min-w-0 rounded-2xl rounded-bl-sm bg-bg-2 border border-white/[0.06] p-2 space-y-2">
+                  {it.temporary && (
+                    <div role="alert" className="text-[12px] text-warning-700 dark:text-warning-400">
+                      {t("图片未能写入作图历史，仅临时保留最近 30 张。请在关闭应用或清空记录前点击「下载」另存。")}
+                    </div>
+                  )}
                   <div className="rounded-lg overflow-hidden bg-bg-1 flex items-center justify-center min-w-0">
                     {broken[it.id] ? (
-                      // 解不出来的图别留白：说清是「本机这张存坏了」，并指到重画入口。
                       <div className="flex items-start gap-2 px-3.5 py-3 text-[11.5px] text-warning-400 max-w-full">
                         <AlertCircle size={14} className="shrink-0 mt-0.5" />
                         <div className="leading-snug">
-                          {t("这张图在本机存坏了，显示不出来（多半是上次出图回来时没传完整）。点下面的「再画一版」重画一次；反复这样就把作图模型换一个再试。")}
+                          {t("无法显示这张图，请先检查已另存的副本。重新生成可能再次计费。")}
                         </div>
                       </div>
                     ) : (
@@ -672,12 +712,14 @@ export function Draw({
                     <div>
                       {/* `error` 为空 = 历史里这条既没有图、也没留下失败原因（老版本写坏过）。
                           别渲染成「出图失败：」后面一片空白 —— 那就是客户报的「看不到」。 */}
-                      {it.error ? t("出图失败：") + it.error : t("这条记录既没有图片、也没有错误说明（可能是历史文件丢了）。点「再画一版」重画一次即可。")}
+                      {it.error ? t(/传回来时网络中断/.test(it.error)
+                        ? "服务已返回结果，但图片未能完整下载。请先检查服务商的历史记录，重新生成可能再次计费。"
+                        : it.error) : t("这条记录没有图片，请先检查已另存的副本。")}
                     </div>
                     {/* 建议按「哪种失败 + 用的哪个模型」给（failureHint），别再一律钦定 GPT Image 2 ——
                         它自己挂的时候，那句话正好把客户劝进死胡同。 */}
                     {(() => {
-                      const hint = failureHint(it.error || "", it.model || "", t);
+                      const hint = it.error && !/传回来时网络中断/.test(it.error) && failureHint(it.error, it.model || "", t);
                       return hint ? <div className="text-ink-4">{hint}</div> : null;
                     })()}
                     <div className="pt-0.5">

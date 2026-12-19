@@ -96,13 +96,22 @@ type Balance = { tokens: number; cny?: number; text: string };
 
 /** 把原始错误串按关键词归因成一句人话（返回值是中文，经调用方 t() 翻译，跟其它文案同口径）。
  *  原始 err 不丢 —— 调用方仍要把完整 err 拼在归因句之后，这里只是加一句「大概是啥」。 */
-function humanizeErr(err: string): string {
+function humanizeErr(err: string, service = false): string {
+  // 服务端的权限错误与本地文件权限无关。只在有明确额度错误时才引导充值。
+  if (service) {
+    if (isQuotaErr(err)) return "当前额度不足，请检查所选服务的余额或套餐。";
+    if (/\b401\b|invalid_api_key|unauthorized|authentication_error/i.test(err))
+      return "认证未通过，请核对登录状态或 Key。";
+    if (/\b403\b|forbidden|permission_error|access denied|无权|权限不足/i.test(err))
+      return "服务拒绝了请求，请检查账号和模型访问权限。";
+    if (/\b404\b|model_not_found|model not found|模型不存在|模型已下架/i.test(err))
+      return "找不到模型或接口，请检查模型名称和接口地址。";
+  }
   const s = err.toLowerCase();
-  if (isQuotaErr(err)) return "当前余额不足以发起测试请求，充值后即可正常对话";
   if (/etimedout|econnrefused|econnreset|network|fetch failed/.test(s)) return "网络不通或被防火墙拦了";
-  if (/eacces|eperm|access denied|权限/.test(s)) return "权限不够，试试用管理员身份重开 U-King";
-  if (/ebusy|locked|being used/.test(s)) return "文件被占用，关掉相关程序再试";
-  if (/enospc/.test(s)) return "磁盘满了";
+  if (!service && /eacces|eperm|access denied|权限/.test(s)) return "权限不够，试试用管理员身份重开 U-King";
+  if (!service && /ebusy|locked|being used/.test(s)) return "文件被占用，关掉相关程序再试";
+  if (!service && /enospc/.test(s)) return "磁盘满了";
   return "连接或配置出了点问题";
 }
 
@@ -114,7 +123,10 @@ function isQuotaErr(err?: string | null): boolean {
     s.includes("need quota") ||
     s.includes("insufficient_quota") ||
     s.includes("insufficient balance") ||
-    s.includes("credit balance") ||
+    s.includes("insufficient quota") ||
+    s.includes("insufficient funds") ||
+    s.includes("credit balance is too low") ||
+    s.includes("额度不足") ||
     s.includes("quota exceeded") ||
     s.includes("余额不足")
   );
@@ -202,7 +214,7 @@ export function Wizard({
   onFinished,
   onHandoffToAssistant,
   onGoToolhub,
-  onGoWorkbench,
+  startClaudeChat,
   onRecharge,
 }: {
   /** 从工具市场点进来时预选的工具 id */
@@ -215,9 +227,8 @@ export function Wizard({
   onHandoffToAssistant?: (prompt: string) => void;
   /** 装完落点：去「我的 AI」启动工具（不再指向已撤的 U-Workspace）。 */
   onGoToolhub?: () => void;
-  /** 2026-10-22 用户口径：一键全安装装完**直接落到「工作台」**并给一句起手提示，
-   *  不让小白自己在图标墙里猜「然后呢」。没传时退回老的「去我的 AI」。 */
-  onGoWorkbench?: () => void;
+  /** 仅用户主动选择目录后创建空白会话。 */
+  startClaudeChat: React.ReactNode;
   /** 实测因余额不足失败时直达充值并轮询到账 */
   onRecharge?: (url?: string) => void;
 }) {
@@ -225,6 +236,7 @@ export function Wizard({
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [choices, setChoices] = useState<Choice[] | null>(null);
   const [busy, setBusy] = useState(false);
+  const [offerChat, setOfferChat] = useState(false);
   /** 「让 AI 来安装」：勾选后不跑自动安装，直接把脱敏安装任务交给维护助手（2026-10-21 用户口径）。 */
   const [aiInstall, setAiInstall] = useState(false);
   const [keyInput, setKeyInput] = useState("");
@@ -999,16 +1011,10 @@ export function Wizard({
     await runReadinessCheck();
     push({
       role: "uking",
-      text: t(
-        "装好了，我把你送到「工作台」。先跟它说一句试试：「你好，用中文简单介绍一下你能帮我做什么」——以后想回来点左边「我的 AI」就行。",
-      ),
+      text: t("下一步，选择一个项目文件夹，打开新的 Claude Code 对话。你可以先问「这个文件夹里有什么？」。只有点发送后才会开始对话。"),
     });
     onFinished?.();
-    if (onGoWorkbench) {
-      window.setTimeout(() => onGoWorkbench(), 1800);
-      return;
-    }
-    return finish();
+    setOfferChat(true);
   }
 
   /** 跑一次「现在能不能用」并把结论说成人话。失败不阻断收尾 —— 自检本身挂了
@@ -1322,6 +1328,7 @@ export function Wizard({
     }
     const test = (api: string) =>
       invoke<TestResult>("test_provider", { providerId: p.id, apiKey: key, model: null, api })
+        .then((r) => r.ok && !r.reply?.trim() ? { ...r, ok: false, error: t("服务未返回回复正文") } : r)
         .catch((e): TestResult => ({ ok: false, api, latency_ms: 0, reply: null, error: String(e) }));
     const tests: { label: string; r: TestResult }[] = [];
     let testedClaude = false;
@@ -1524,8 +1531,16 @@ export function Wizard({
       </div>
 
       {/* 行动栏吸底固定：1024×768 小屏下消息再长也不会把底部操作按钮裁掉一半 */}
-      {(choices || showKeyInput) && (
+      {(choices || showKeyInput || offerChat) && (
         <div className="shrink-0 border-t border-white/[0.08] bg-bg-1/95 px-5 py-3.5 space-y-2.5">
+          {offerChat && (
+            <div className="flex flex-wrap items-center gap-3">
+              {startClaudeChat}
+              <button className="text-xs text-ink-2 hover:text-accent" onClick={onGoToolhub}>
+                {t("先回「我的 AI」")}
+              </button>
+            </div>
+          )}
           {choices && (
             <div className="flex flex-wrap gap-2.5 animate-fade-in">
               {choices.map((c) => (
@@ -1741,7 +1756,7 @@ function TestCard({ tests, balance }: { tests: { label: string; r: TestResult }[
               t("模型回话：「{reply}」", { reply: tc.r.reply ?? "" })
             ) : (
               <div className="space-y-1.5">
-                <div>{t(humanizeErr(tc.r.error ?? ""))}</div>
+                <div>{t(humanizeErr(tc.r.error ?? "", true))}</div>
                 {tc.r.error && (
                   <details className="text-[11px] text-ink-3">
                     <summary className="cursor-pointer select-none hover:text-ink-1">

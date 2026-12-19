@@ -1,5 +1,26 @@
 /** 英文覆盖字典 · OpenCodex / U-Workspace 工作台（opencodex/*）。 */
 export const workbench: Record<string, string> = {
+  "未找到原图或文件为空，请检查原路径。": "The original image is missing or empty. Check its path.",
+  "无法显示缩略图，可检查原文件。": "The thumbnail could not be shown. Check the original file.",
+  "重新检查文件": "Check file again",
+  "选文件夹，开始 Claude 对话": "Choose a folder to chat with Claude",
+  "选择文件夹开始对话": "Choose a folder to start chatting",
+  "无法打开文件夹选择器，请重试。": "Could not open the folder picker. Try again.",
+  "上轮在启动时超时": "The last turn timed out during startup",
+  "上轮在等待回复时超时": "The last turn timed out waiting for a reply",
+  "上轮在输出途中超时": "The last turn timed out during the reply",
+  "上轮在使用工具时超时": "The last turn timed out while using a tool",
+  "上轮已中断": "The last turn was interrupted",
+  "上轮未完成": "The last turn did not finish",
+  "尚未收到上轮结束的确认": "The last turn has no confirmed outcome",
+  "已等待 {seconds} 秒，没有新进展。": "No progress for {seconds} seconds.",
+  "请先核对上面的回复和文件，避免重复操作。": "Check the reply and files above before repeating any actions.",
+  "起草进度核对": "Draft a progress check",
+  "请只根据已有信息说明上次的进展和待确认事项。不要运行命令、修改文件或重复操作。如果缺少上下文，请先问我。": "Using only the information you have, summarize the previous progress and what still needs confirmation. Do not run commands, change files or repeat actions. Ask me first if context is missing.",
+  "结果待核对": "Check result",
+  "排队消息已暂停，点击放入输入框": "Queued messages paused. Click to move one to the composer.",
+  "未能保存这次对话，请在关闭前复制需要的内容。": "Chat could not be saved. Copy anything you need before closing.",
+  "未检测到 {agent}，可先检查安装情况。": "{agent} was not detected. Check the installation.",
   // ---- 工作台面板精简（2026-10-21）：产出文件改走系统默认程序 ----
   "打开失败：{e}": "Failed to open: {e}",
   "用系统播放器打开": "Open with the system player",
@@ -145,8 +166,8 @@ export const workbench: Record<string, string> = {
     "OpenAI's coding assistant — reads your code and edits files automatically. Click the button below to start.",
   "开源 AI 智能体（龙虾）。一键启动后会打开网页版控制台，能聊天、自动办事。":
     "Open-source AI agent (Lobster). One click launches the web console where you can chat and get things done automatically.",
-  "Hermes 适合聊天、写方案和轻量工具任务。点启动会弹出独立终端窗口进入对话（默认已接好虾盘云），显示区域更大；浏览器接管需要单独体检。":
-    "Hermes is great for chatting, drafting plans, and light tool tasks. Clicking start opens a separate terminal window for the conversation (Xiapan Cloud is preconfigured) with more display space; browser takeover needs a separate check.",
+  "Hermes 适合聊天、写方案和轻量工具任务。可在「AI 设置」选择服务，再从独立终端开始对话。浏览器接管需要单独体检。":
+    "Hermes is great for chatting, drafting plans, and light tool tasks. Choose a service in AI Settings, then chat in a separate terminal. Browser control requires a separate check.",
   "开源编程 Agent，擅长自动化：定时任务、多项目并行、批量改代码。点启动自动配好虾盘云，直接对话或让它跑任务。":
     "Open-source coding agent built for automation: scheduled tasks, parallel projects, and batch code changes. Clicking start preconfigures Xiapan Cloud — chat directly or hand it tasks.",
   "点下面的按钮开始使用。": "Click the button below to get started.",

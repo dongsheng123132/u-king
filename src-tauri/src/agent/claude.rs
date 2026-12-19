@@ -94,11 +94,6 @@ fn inject_path(c: &mut std::process::Command, delegated: bool) {
     }
 }
 
-/// 这一轮是不是虾盘云委托：按**这个工具自己**的凭据状态判定（见 providers::claude_delegated）。
-fn delegated_turn() -> bool {
-    crate::providers::claude_delegated()
-}
-
 /// 给一个任务发一条消息，跑一轮 claude，结构化事件经 `on_event` Channel 流回前端。
 ///
 /// - `task_id`：工作台任务 id（同一任务多轮会 --resume）
@@ -339,6 +334,7 @@ fn run_turn(
     // 这一轮**真的会注入**给子进程的 env（只算一次，下面 spawn 前直接套用）。
     // 拿不到设备 Key 时这里是空的 —— 那就等于「模型不由我们决定」，口径必须是未知，
     // 不能拿预置值去猜（否则会把不是这个模型的 sid 记成这个模型）。
+    let mut reply = super::replies::Reply::start(AGENT, explicit_model.as_deref());
     let device_key = crate::device::device_key_offline().ok();
     let delegation_env: Vec<(String, String)> = match device_key.as_deref() {
         Some(key) => crate::providers::delegation_env(key),
@@ -390,7 +386,7 @@ fn run_turn(
     let (resume, model_note) = decide_resume(resume, stored_model, cur_model.clone(), xiapan);
     let thread_note = thread_note.or(model_note.map(str::to_string));
     if let Some(n) = &thread_note {
-        let _ = on_event.send(serde_json::json!({ "kind": "text", "text": n }));
+        let _ = on_event.send(serde_json::json!({ "kind": "text_done", "text": n }));
     }
 
     let mut tlog = TurnLog::start("chat", "claude", &task_id, explicit_model.as_deref(), resume.is_some());
@@ -440,7 +436,7 @@ fn run_turn(
     if let Some(d) = cwd.as_deref().filter(|p| std::path::Path::new(p).is_dir()) {
         c.current_dir(d);
     }
-    inject_path(&mut c, delegated_turn());
+    inject_path(&mut c, xiapan);
     // 给 claude 自己的 Bash 工具设硬上限：**让它自己超时**，把「命令超时了」当成工具错误回给模型，
     // 模型会换个方式接着干，对话不断。这比等我们从外面把整个 claude 杀掉温和得多 ——
     // 外部 kill 是兜底（见 STALL_SECS），这里才是第一道闸。
@@ -513,6 +509,7 @@ fn run_turn(
                 continue; // 非 JSON 行（极少）忽略
             };
             for ev in state.map_event(&v) {
+                reply.observe(&ev);
                 tlog.on_event(
                     ev.get("kind").and_then(|k| k.as_str()).unwrap_or(""),
                     ev.get("name").and_then(|n| n.as_str()),
@@ -564,7 +561,7 @@ fn run_turn(
     // `should_remember_session`：失败轮把 sid 记进去，会顶掉上一次那条能续上的会话。
     // 客户在这一轮跑的中途点过「清空对话」→ 这一笔不记（否则刚清的会话又被接上）。
     // 快照交给 `threads`，**在它那把锁里比对再写**——分两次上锁仍会漏同一个交错。
-    if should_remember_session(code, wd.stalled(), interrupted, saw_output) {
+    if (state.completed() || interrupted) && !state.failed && should_remember_session(code, wd.stalled(), interrupted, saw_output) {
         if let Some(sid) = pending_sid.as_deref() {
             super::threads::remember_with_model_at_epoch(
                 AGENT,
@@ -601,7 +598,10 @@ fn run_turn(
     } else {
         None
     };
-    let mut done = settle_event(wd.stalled(), interrupted, code, err_text, ctx_hint);
+    // 部分 CLI 在 result 报错后仍以 0 退出，不能据此把失败显示成成功。
+    let effective_code = if !state.completed() && code == Some(0) { None } else { code };
+    let mut done = settle_event(wd.stalled(), interrupted, effective_code, err_text, ctx_hint);
+    reply.finish(&done, state.completed());
     if let Some(obj) = done.as_object_mut() {
         obj.insert("billing".into(), serde_json::json!(billing));
     }
@@ -981,6 +981,7 @@ mod protocol_tests {
             assert_eq!(evs.len(), 1);
             assert_eq!(evs[0]["kind"], "usage");
             assert_eq!(state.result_error(), expected);
+            assert_eq!(state.completed(), result["subtype"] == "success");
         }
     }
 

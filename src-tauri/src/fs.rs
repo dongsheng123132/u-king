@@ -4,6 +4,7 @@
 //! 过滤常见噪声目录（.git/node_modules/target），限条数防超大目录卡 UI。
 //! `read_text_file` 给只读预览用，限大小防读进大二进制。
 
+pub(crate) mod atomic;
 pub(crate) mod confined;
 
 use serde::Serialize;

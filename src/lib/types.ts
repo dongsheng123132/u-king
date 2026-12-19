@@ -40,6 +40,8 @@ export type DrawRoute = {
 };
 
 export type DriverStatus = {
+  /** 当前配置在工作台收到真实回复的时间（Unix 秒）。不包括连通测试。 */
+  last_reply_at?: Partial<Record<"claude" | "codex", number>>;
   claude_base: string | null;
   claude_model: string | null;
   codex_provider: string | null;

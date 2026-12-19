@@ -49,8 +49,8 @@ const SHIM = () => {
       if (cmd?.startsWith("plugin:event|")) return Promise.resolve(1);
       return Promise.resolve(null);
     },
-    // 图片卡片要它把本地路径变成能加载的地址；浏览器里没有 Tauri，给个形状对的假的就够
-    convertFileSrc: (p) => "https://asset.localhost/" + encodeURIComponent(p),
+    // 用可在本地解码的像素测试缩略图，避免访问外部地址。
+    convertFileSrc: () => "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==",
     transformCallback: (cb) => {
       const id = Math.floor(Math.random() * 1e9);
       window[`_${id}`] = cb;

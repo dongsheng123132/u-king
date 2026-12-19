@@ -34,6 +34,7 @@ pub struct DrawItemOut {
     pub model: String,
     pub size: String,
     pub src: Option<String>,
+    pub temporary: bool,
     pub revised: Option<String>,
     pub error: Option<String>,
     pub ts: i64,
@@ -47,15 +48,11 @@ struct HistoryFile {
 
 const MAX_ITEMS: usize = 30;
 
-fn uking_home() -> PathBuf {
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".uking")
-}
+// 串行修改历史。持久化失败的图片只留在本次进程中，仍可通过原有下载入口另存。
+static TEMPORARY: std::sync::Mutex<Vec<(DrawRecord, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
 
 fn draw_dir() -> PathBuf {
-    uking_home().join("draw")
+    crate::installer::uking_home().join("draw")
 }
 
 fn history_path() -> PathBuf {
@@ -69,20 +66,47 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn read_file() -> HistoryFile {
-    std::fs::read_to_string(history_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<HistoryFile>(&s).ok())
-        .unwrap_or(HistoryFile {
-            version: 1,
-            items: Vec::new(),
-        })
+fn read_file() -> Result<HistoryFile, String> {
+    match std::fs::read(history_path()) {
+        Ok(data) => serde_json::from_slice::<HistoryFile>(&data)
+            .map_err(|_| "作图历史格式异常，已保留原文件".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HistoryFile::default()),
+        Err(e) => Err(format!("读取作图历史失败: {e}")),
+    }
 }
 
-fn write_file(f: &HistoryFile) -> Result<(), String> {
-    let _ = std::fs::create_dir_all(draw_dir());
-    let s = serde_json::to_string_pretty(f).map_err(|e| format!("序列化作图历史失败: {e}"))?;
-    std::fs::write(history_path(), s).map_err(|e| format!("写入作图历史失败: {e}"))
+fn image_path(record: &DrawRecord) -> Option<PathBuf> {
+    let name = record.file.as_ref()?;
+    (name == &format!("{}.png", record.id)).then(|| draw_dir().join(name))
+}
+
+fn persist(
+    history: &mut HistoryFile,
+    record: &DrawRecord,
+    bytes: Option<&[u8]>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(draw_dir()).map_err(|e| e.to_string())?;
+    if let (Some(data), Some(path)) = (bytes, image_path(record)) {
+        crate::fs::atomic::atomic_write_owner_only(&path, data)?;
+    }
+    history.items.insert(0, record.clone());
+    let expired = history.items.split_off(history.items.len().min(MAX_ITEMS));
+    history.version = 1;
+    let index = serde_json::to_vec_pretty(history).map_err(|e| e.to_string())?;
+    if let Err(error) = crate::fs::atomic::atomic_write_owner_only(&history_path(), &index) {
+        // 索引未接纳新图时清理本轮新文件。若写入成功但回读失败则保守保留。
+        if let (Some(path), Ok(current)) = (image_path(record), read_file()) {
+            if !current.items.iter().any(|r| r.id == record.id) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        return Err(error);
+    }
+    // 旧图片只能在索引成功提交之后淘汰。
+    for path in expired.iter().filter_map(image_path) {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
 }
 
 /// 把一条 base64 PNG（或失败记录）存进历史。成功时把 b64 落成 <id>.png。
@@ -95,44 +119,39 @@ pub fn save_record(
     revised: Option<&str>,
     error: Option<&str>,
 ) -> Result<i64, String> {
-    let _ = std::fs::create_dir_all(draw_dir());
-    let id = now_ms();
-
-    let file = match b64 {
-        Some(data) if !data.is_empty() => {
-            let bytes = b64_decode(data)?;
-            let name = format!("{id}.png");
-            std::fs::write(draw_dir().join(&name), bytes)
-                .map_err(|e| format!("写图片文件失败: {e}"))?;
-            Some(name)
-        }
-        _ => None,
-    };
-
-    let mut f = read_file();
-    f.items.insert(
-        0,
-        DrawRecord {
-            id,
-            prompt: prompt.to_string(),
-            model: model.to_string(),
-            size: size.to_string(),
-            file,
-            revised: revised.map(String::from),
-            error: error.map(String::from),
-            ts: id,
-        },
-    );
-    // 超出上限的尾部记录连同其图片文件一起删（防止 draw/ 无限膨胀）
-    while f.items.len() > MAX_ITEMS {
-        if let Some(old) = f.items.pop() {
-            if let Some(name) = old.file {
-                let _ = std::fs::remove_file(draw_dir().join(name));
-            }
-        }
+    let bytes = b64.filter(|s| !s.is_empty()).map(b64_decode).transpose()?;
+    let mut temporary = TEMPORARY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut disk = read_file();
+    let mut id = now_ms();
+    while temporary.iter().any(|(r, _)| r.id == id)
+        || disk
+            .as_ref()
+            .is_ok_and(|f| f.items.iter().any(|r| r.id == id))
+        || draw_dir().join(format!("{id}.png")).exists()
+    {
+        id += 1;
     }
-    f.version = 1;
-    write_file(&f)?;
+    let record = DrawRecord {
+        id,
+        prompt: prompt.to_string(),
+        model: model.to_string(),
+        size: size.to_string(),
+        file: bytes.as_ref().map(|_| format!("{id}.png")),
+        revised: revised.map(String::from),
+        error: error.map(String::from),
+        ts: id,
+    };
+    let saved = match &mut disk {
+        Ok(f) => persist(f, &record, bytes.as_deref()),
+        Err(e) => Err(e.clone()),
+    };
+    if let Err(reason) = saved {
+        let Some(data) = bytes else {
+            return Err(reason);
+        };
+        temporary.insert(0, (record, data));
+        temporary.truncate(MAX_ITEMS);
+    }
     Ok(id)
 }
 
@@ -155,67 +174,94 @@ pub fn detect_image_format(b: &[u8]) -> Option<(&'static str, &'static str)> {
 /// 读全部历史（最近在前），图片读回带真实 MIME 的 data URL 给前端 <img>。
 /// 历史文件若已损坏（不是有效图片），不返回坏 data URL，直接转成清晰错误提示避免前端空白与无效下载。
 #[tauri::command]
-pub fn list_draw_history() -> Vec<DrawItemOut> {
-    read_file()
-        .items
-        .into_iter()
-        .map(|r| {
-            let mut src = None;
-            let mut error = r.error;
-            if let Some(name) = r.file.as_ref() {
-                match std::fs::read(draw_dir().join(name)) {
-                    Ok(bytes) => {
-                        if let Some((mime, _)) = detect_image_format(&bytes) {
-                            src = Some(format!("data:{mime};base64,{}", b64_encode(&bytes)));
-                        } else if error.is_none() {
-                            error = Some(
-                                "这张图在本机存坏了（文件内容不是有效图片，多半是上次下载未完整）。请点「再画一版」重新生成。"
-                                    .into(),
-                            );
-                        }
-                    }
-                    Err(_) => {
-                        if error.is_none() {
-                            error = Some("本地图片文件已不存在，请点「再画一版」重新生成。".into());
-                        }
-                    }
-                }
-            }
-            DrawItemOut {
-                id: r.id,
-                prompt: r.prompt,
-                model: r.model,
-                size: r.size,
-                src,
-                revised: r.revised,
-                error,
-                ts: r.ts,
-            }
-        })
-        .collect()
+pub fn list_draw_history() -> Result<Vec<DrawItemOut>, String> {
+    let temporary = TEMPORARY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut records = match read_file() {
+        Ok(f) => f.items,
+        Err(e) if temporary.is_empty() => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    records.retain(|r| !temporary.iter().any(|(t, _)| t.id == r.id));
+    let mut items = Vec::new();
+    for (record, bytes) in temporary.iter() {
+        items.push(history_item(record.clone(), Some(bytes), true));
+    }
+    drop(temporary);
+    for record in records {
+        let bytes = image_path(&record).and_then(|p| std::fs::read(p).ok());
+        items.push(history_item(record, bytes.as_deref(), false));
+    }
+    items.sort_by_key(|r| std::cmp::Reverse(r.ts));
+    Ok(items)
 }
 
-/// 某条作图记录的磁盘 PNG 路径（导出/另存为用）。不存在返回 None。
-pub fn draw_file_path(id: i64) -> Option<PathBuf> {
-    read_file()
+fn history_item(r: DrawRecord, data: Option<&[u8]>, temporary: bool) -> DrawItemOut {
+    let src = data.and_then(|bytes| {
+        let (mime, _) = detect_image_format(bytes)?;
+        Some(format!("data:{mime};base64,{}", b64_encode(bytes)))
+    });
+    let error = r.error.or_else(|| {
+        (src.is_none() && r.file.is_some())
+            .then(|| "本地图片缺失或损坏，请先检查已另存的副本。".to_string())
+    });
+    DrawItemOut {
+        id: r.id,
+        prompt: r.prompt,
+        model: r.model,
+        size: r.size,
+        src,
+        temporary,
+        revised: r.revised,
+        error,
+        ts: r.ts,
+    }
+}
+
+pub fn export_bytes(id: i64) -> Result<Vec<u8>, String> {
+    let temporary = TEMPORARY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, bytes)) = temporary.iter().find(|(r, _)| r.id == id) {
+        return Ok(bytes.clone());
+    }
+    let path = read_file()?
         .items
-        .into_iter()
+        .iter()
         .find(|r| r.id == id)
-        .and_then(|r| r.file)
-        .map(|name| draw_dir().join(name))
-        .filter(|p| p.exists())
+        .and_then(image_path)
+        .ok_or("找不到该图片（可能已被清空）")?;
+    std::fs::read(path).map_err(|e| format!("读取本地图片失败: {e}"))
 }
 
-/// 清空作图历史（删 history.json + draw/ 下所有 png）。
 #[tauri::command]
-pub fn clear_draw_history() -> Result<(), String> {
-    let f = read_file();
-    for r in f.items {
-        if let Some(name) = r.file {
-            let _ = std::fs::remove_file(draw_dir().join(name));
+pub fn clear_draw_history(mut expected_ids: Vec<i64>) -> Result<(), String> {
+    let mut temporary = TEMPORARY.lock().unwrap_or_else(|e| e.into_inner());
+    let history = read_file()?;
+    // 前端读历史后可能又有图片完成。只允许清空当前页面已经看过的那批记录。
+    let mut current: Vec<_> = history
+        .items
+        .iter()
+        .map(|r| r.id)
+        .chain(temporary.iter().map(|(r, _)| r.id))
+        .collect();
+    current.sort_unstable();
+    current.dedup();
+    expected_ids.sort_unstable();
+    if current != expected_ids {
+        return Err("作图记录已变化，请刷新后重新确认".into());
+    }
+    // 某张图被占用时保留索引，下一次仍可找到并清理剩余文件。
+    for path in history
+        .items
+        .iter()
+        .filter_map(image_path)
+        .chain(std::iter::once(history_path()))
+    {
+        if let Err(e) = std::fs::remove_file(path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("清空作图历史失败: {e}"));
+            }
         }
     }
-    let _ = std::fs::remove_file(history_path());
+    temporary.clear();
     Ok(())
 }
 
@@ -276,7 +322,52 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::detect_image_format;
+    use super::*;
+
+    #[test]
+    fn damaged_index_preserves_the_original_and_still_allows_export() {
+        let _sb = crate::testsandbox::enter("demo-draw-recovery", &[".uking/draw"]);
+        let data = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+        let save = || save_record("demo", "demo", "1x1", Some(data), None, None).unwrap();
+        let first = save();
+        let index = std::fs::read(history_path()).unwrap();
+        let original = export_bytes(first).unwrap();
+        assert!(!list_draw_history().unwrap()[0].temporary);
+        let first_path = draw_dir().join(format!("{first}.png"));
+        std::fs::rename(&first_path, draw_dir().join("中文 备份.gif")).unwrap();
+        assert!(list_draw_history().unwrap()[0].src.is_none());
+        assert!(export_bytes(first).is_err());
+        std::fs::rename(draw_dir().join("中文 备份.gif"), first_path).unwrap();
+        std::fs::write(history_path(), b"{").unwrap();
+        assert!(list_draw_history().is_err());
+        let second = save();
+        let items = list_draw_history().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].temporary);
+        assert_eq!(
+            items[0].src.as_deref(),
+            Some(format!("data:image/gif;base64,{data}").as_str())
+        );
+        assert_eq!(export_bytes(second).unwrap(), original);
+        assert!(clear_draw_history(vec![second]).is_err());
+        assert_eq!(std::fs::read(history_path()).unwrap(), b"{");
+        std::fs::write(history_path(), index).unwrap();
+        assert_eq!(list_draw_history().unwrap().len(), 2);
+        assert_eq!(export_bytes(first).unwrap(), original);
+        assert!(clear_draw_history(vec![first]).is_err());
+        assert_eq!(export_bytes(second).unwrap(), original);
+        let occupied = draw_dir().join(format!("{first}.png"));
+        std::fs::rename(&occupied, draw_dir().join("demo.gif")).unwrap();
+        std::fs::create_dir(&occupied).unwrap();
+        assert!(clear_draw_history(vec![second, first]).is_err());
+        assert!(history_path().is_file());
+        assert_eq!(export_bytes(second).unwrap(), original);
+        std::fs::remove_dir(&occupied).unwrap();
+        std::fs::rename(draw_dir().join("demo.gif"), &occupied).unwrap();
+        clear_draw_history(vec![second, first]).unwrap();
+        assert!(list_draw_history().unwrap().is_empty());
+        assert!(export_bytes(second).is_err());
+    }
 
     #[test]
     fn detect_image_format_recognizes_real_headers_and_rejects_error_pages() {

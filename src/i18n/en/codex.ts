@@ -74,8 +74,8 @@ export const codex: Record<string, string> = {
   "自动安装没有完成，请按手动教程安装": "Automatic installation didn't finish — please follow the manual guide",
   "Codex 自动安装未完成，已显示手动安装入口":
     "Codex auto-install didn't finish — the manual install option is now shown",
-  "Codex 桌面版安装完成，并已自动接入虾盘云；余额不足时充值即可用":
-    "Codex Desktop is installed and auto-connected to Xiapan Cloud; if the balance is low, just top up to use it",
+  "Codex 桌面版已安装。可使用已有账号，或选择接入虾盘云。":
+    "Codex Desktop is installed. Use your existing account or choose Xiapan Cloud.",
   "Codex 自动安装失败，已显示手动安装入口":
     "Codex auto-install failed — the manual install option is now shown",
 
@@ -188,8 +188,8 @@ export const codex: Record<string, string> = {
   全部复制: "Copy all",
   用它生成: "Use this to generate",
   "安装 Codex 桌面版": "Install Codex Desktop",
-  "图形界面，内置 computer use。Windows 一键安装成功后会自动接虾盘云驱动；Mac 走官方 DMG，装好后点一键接入即可。":
-    "A graphical app with built-in computer use. On Windows, a successful one-click install auto-connects the Xiapan Cloud driver; on Mac, use the official DMG and click one-click connect after installing.",
+  "图形界面，内置 computer use。Windows 可一键安装，Mac 请使用官方 DMG。安装不会切换现有账号。":
+    "Desktop app with computer use. Install in one click on Windows or use the official DMG on Mac. Installation keeps your current account.",
   "装不上？手动安装教程": "Can't install? Manual install guide",
   可一键安装: "One-click installable",
   手动安装: "Manual install",

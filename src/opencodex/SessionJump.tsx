@@ -1,9 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { createPortal } from "react-dom";
 import { ArrowRight, CornerDownLeft, History, MessageSquare, Search, X } from "lucide-react";
 import { ToolIcon } from "../components/ToolIcon";
 import { useI18n } from "../i18n";
 import { isMac } from "../lib/platform";
+import { setFollowDriver } from "./sessionSaveBus";
 import { useWorkbench } from "./store";
 import { dirBasename, type Task } from "./types";
 import { recentSessions, relativeTimeLabel, sessionTime } from "./sessionRecency";
@@ -23,6 +25,45 @@ function hasHistory(tasks: readonly Task[]) {
   return t.kind === "tool" || !!(t.name && t.name !== dirBasename(t.dir));
 }
 
+/** 只创建空白 Claude 会话。取消选择时不改当前会话，也不走自动发送的交接通道。 */
+export function StartClaudeChat({ onEnter, fromSetup = false }: { onEnter?: () => void; fromSetup?: boolean }) {
+  const { t: tr } = useI18n();
+  const { state, addSession, retryLoad } = useWorkbench();
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const active = useRef(false);
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  async function start() {
+    if (pending || !state.loaded || state.loadFailed) return;
+    setPending(true);
+    setFailed(false);
+    try {
+      const dir = await openDialog({ directory: true, multiple: false, title: tr("选择项目文件夹") });
+      if (!active.current || typeof dir !== "string" || !dir.trim()) return;
+      const id = addSession(dir, "claude", `claude · ${dirBasename(dir)}`, "");
+      if (fromSetup) setFollowDriver(id, true);
+      onEnter?.();
+    } catch {
+      setFailed(true);
+    } finally {
+      setPending(false);
+    }
+  }
+  if (state.loadFailed) return <button onClick={retryLoad}>{tr("重新读取")}</button>;
+  return (
+    <div className="flex items-center gap-2">
+      <button data-testid="start-claude-chat" disabled={pending || !state.loaded} onClick={() => void start()}
+        className="inline-flex items-center gap-1.5 min-h-8 px-3.5 rounded-lg bg-accent text-white text-[12px] font-semibold hover:bg-accent-600 disabled:opacity-50">
+        <MessageSquare size={13} />{fromSetup ? tr("选文件夹，开始 Claude 对话") : tr("选择文件夹开始对话")}
+      </button>
+      {failed && <span role="alert" className="text-xs text-ink-2">{tr("无法打开文件夹选择器，请重试。")}</span>}
+    </div>
+  );
+}
+
 export function ResumeSession({ onEnter }: { onEnter: () => void }) {
   const { t: tr } = useI18n();
   const { state, activate, retryLoad } = useWorkbench();
@@ -35,6 +76,7 @@ export function ResumeSession({ onEnter }: { onEnter: () => void }) {
     );
   }
   if (!state.loaded) return <div className="h-9" />;
+  if (!state.tasks.length) return <StartClaudeChat onEnter={onEnter} />;
   const active = state.tasks.find((t) => t.id === state.activeId);
   if (!active || !hasHistory(state.tasks)) {
     return (

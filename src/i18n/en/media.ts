@@ -63,17 +63,17 @@ export const media: Record<string, string> = {
     "e.g. an orange cat in a spacesuit standing on the moon, cyberpunk style, neon glow",
   "想改一张已有的图？把它拖进来当参考图": "Want to edit an existing image? Drag it in as a reference",
   "AI 出图": "AI-generated image",
-  "这张图在本机存坏了，显示不出来（多半是上次出图回来时没传完整）。点下面的「再画一版」重画一次；反复这样就把作图模型换一个再试。":
-    "This image is corrupted on this computer, so it can't be shown (the download most likely came back incomplete). Hit “Regenerate” below to draw it again; if it keeps happening, switch to another image model.",
-  "这条记录既没有图片、也没有错误说明（可能是历史文件丢了）。点「再画一版」重画一次即可。":
-    "This record has neither an image nor an error message (the history file may have gone missing). Just hit “Regenerate” to draw it again.",
+  "无法显示这张图，请先检查已另存的副本。重新生成可能再次计费。": "This image cannot be displayed. Check any copies you saved. Generating it again may cost extra.",
+  "这条记录没有图片，请先检查已另存的副本。": "There’s no image in this entry. Check any copies you saved.",
+  "本地图片缺失或损坏，请先检查已另存的副本。": "The local image is missing or damaged. Check any copies you saved.",
+  "图片未能写入作图历史，仅临时保留最近 30 张。请在关闭应用或清空记录前点击「下载」另存。": "Couldn’t save this image to history. Only the 30 most recent unsaved images are kept temporarily. Download a copy before closing the app or clearing history.",
+  "读取作图记录失败，请检查本地文件。": "Couldn’t read image history. Check the local files.",
+  "无法清空作图记录，请检查本地文件。": "Couldn’t clear image history. Check the local files.",
   "点击放大": "Click to enlarge",
   "改写：": "Rewritten: ",
   // 出图失败后的建议（Draw.tsx::failureHint，按「哪种失败 + 哪个模型」分支给）
-  "图已经生成好了，只是传回来时被网络中断。稍等一两分钟再点一次「重试」就能拿到——换模型没有用，不用换。":
-    "The image was generated, but the transfer was interrupted. Wait a minute or two and hit “Retry” — switching models won't help.",
-  "图已经生成好了，但传回来时网络中断（图片刚生成时服务器中转最忙，慢是暂时的）。请稍等一两分钟点「重试」，一般第二次就能拿到。":
-    "The image was generated, but the transfer was interrupted (the relay is busiest right after generation; it's temporary). Wait a minute or two and retry — it usually works the second time.",
+  "请先检查服务商的历史记录，重新生成可能再次计费。": "Check your provider’s history first. Generating another image may cost extra.",
+  "服务已返回结果，但图片未能完整下载。请先检查服务商的历史记录，重新生成可能再次计费。": "The download was incomplete. Check your provider’s history first. Generating another image may cost extra.",
   "这是「GPT Image 2」的海外上游被限速了，不是你点太快，等多久都一样。点上面的模型下拉换成「Seedream 4.0」或「通义千问图片」（国产直连）就能出图。":
     "“GPT Image 2”'s overseas upstream is being rate-limited — this is not you clicking too fast, and waiting won't help. Use the model dropdown above to switch to “Seedream 4.0” or “Qwen Image” (direct domestic providers).",
   "这个模型的上游这会儿被限速了。点上面的模型下拉换一个模型再试。":
