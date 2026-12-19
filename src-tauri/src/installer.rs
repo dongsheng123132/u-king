@@ -4821,11 +4821,12 @@ fn npm_install_command(
     allow_scripts: &[String],
 ) -> Result<String, String> {
     let allow = npm_allow_scripts_names(package, allow_scripts)?;
-    // --proxy="" --https-proxy="" 强制本次安装不走代理。
+    // --proxy=null --https-proxy=null 强制本次安装不走代理。
     // 客户机的代理可能写死在全局 npmrc（%APPDATA%\npm\etc\npmrc），
     // env 层清空盖不住它，只有命令行 flag 能覆盖 npmrc 配置。
+    // 传空字符串会被 npm 11 报成 invalid config，null 保留覆盖语义且不产生警告。
     let mut cmd = format!(
-        "npm install -g {package} --registry={registry} --proxy=\"\" --https-proxy=\"\" --no-fund --no-audit"
+        "npm install -g {package} --registry={registry} --proxy=null --https-proxy=null --no-fund --no-audit"
     );
     if with_optional {
         // 强制拉可选依赖（平台二进制子包）。默认 npm 会拉，但 --no-optional
@@ -9992,7 +9993,9 @@ mod tests {
         assert!(fallback.contains("--registry=https://registry.npmjs.org"));
         for cmd in [&primary, &fallback] {
             assert!(cmd.contains("npm install -g openclaw"));
-            assert!(cmd.contains("--proxy=\"\" --https-proxy=\"\""));
+            assert!(cmd.contains("--proxy=null --https-proxy=null"));
+            assert!(!cmd.contains("--proxy=\"\""));
+            assert!(!cmd.contains("--https-proxy=\"\""));
             assert!(cmd.contains("--no-fund --no-audit"));
             assert!(cmd.contains("--include=optional"));
             assert!(cmd.contains("--force"));
