@@ -49,6 +49,10 @@ tar = "0.4"
 # 小而纯 Rust，不必在客户机上起外部进程算摘要。
 sha2 = { version = "0.10", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+# 已有传递依赖。只引入管理对话子进程所需的系统接口。
+windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
 [profile.release]
 # 体积优先：U 盘版要小。LTO + strip + opt-z 把 exe 压到最小。
 opt-level = "z"

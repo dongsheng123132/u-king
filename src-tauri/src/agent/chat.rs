@@ -95,7 +95,7 @@ struct ActiveRun {
     turn_id: Option<String>,
     cancelled: bool,
     curl: Option<Child>,
-    shell_pid: Option<u32>,
+    shell_stop: Option<super::process::Stop>,
 }
 
 #[derive(Default)]
@@ -341,26 +341,6 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
-    }
-}
-
-pub(crate) fn kill_tree_by_pid(pid: u32) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut command = std::process::Command::new(crate::installer::system_tool("taskkill"));
-        command.args(["/F", "/T", "/PID", &pid.to_string()]).creation_flags(0x0800_0000);
-        let _ = crate::installer::output_with_timeout(command, 3);
-    }
-    #[cfg(not(windows))]
-    {
-        unsafe extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
-        if let Ok(pid) = i32::try_from(pid) {
-            const SIGKILL: i32 = 9;
-            if pid > 0 && unsafe { kill(-pid, SIGKILL) } != 0 {
-                unsafe { kill(pid, SIGKILL) };
-            }
-        }
     }
 }
 
@@ -1051,7 +1031,7 @@ fn trailing_dbcs_lead(bytes: &[u8]) -> usize {
     0
 }
 
-fn run_shell(command: &str, cwd: &str, task_id: &str, api_key: &str, emit: &dyn Fn(Value)) -> String {
+fn run_shell(command: &str, cwd: &str, task_id: &str, api_key: &str, emit: &dyn Fn(Value)) -> (String, Option<String>) {
     #[cfg(windows)]
     let mut c = {
         use std::os::windows::process::CommandExt;
@@ -1071,9 +1051,8 @@ fn run_shell(command: &str, cwd: &str, task_id: &str, api_key: &str, emit: &dyn 
     };
     #[cfg(not(windows))]
     let mut c = {
-        use std::os::unix::process::CommandExt;
         let mut c = std::process::Command::new("sh");
-        c.args(["-c", command]).process_group(0);
+        c.args(["-c", command]);
         c
     };
     c.current_dir(cwd).env("PATH", path_env()).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
@@ -1087,24 +1066,27 @@ fn run_shell(command: &str, cwd: &str, task_id: &str, api_key: &str, emit: &dyn 
         for (k, v) in crate::providers::delegation_env(api_key) { c.env(k, v); }
     }
     let timeout_secs = if is_delegation(command) { 600 } else { CMD_TIMEOUT_SECS };
-    let mut child = match c.spawn() { Ok(c) => c, Err(e) => return format!("启动命令失败：{e}") };
-    let pid = child.id();
-    // 登记 PID：chat_interrupt 能停正在跑的命令（含 claude -p 派生的整棵进程树）
+    if is_cancelled(task_id) { return (String::new(), Some("命令已取消".into())); }
+    let (mut child, stop) = match super::process::spawn(&mut c) {
+        Ok(c) => c,
+        Err(e) => return (String::new(), Some(format!("启动命令失败：{e}"))),
+    };
+    // 登记中断句柄：chat_interrupt 能停正在跑的命令（含 claude -p 派生的整棵进程树）
     let cancelled = {
         let mut reg = runs().lock().unwrap_or_else(|e| e.into_inner());
         match reg.active.get_mut(task_id) {
             Some(run) if !run.cancelled => {
-                run.shell_pid = Some(pid);
+                run.shell_stop = Some(stop.clone());
                 false
             }
             _ => true,
         }
     };
     if cancelled {
-        kill_tree_by_pid(pid);
+        stop.cancel();
         let _ = child.kill();
         std::thread::spawn(move || { let _ = child.wait(); });
-        return "命令已取消".into();
+        return (String::new(), Some("命令已取消".into()));
     }
     let buf = Arc::new(Mutex::new(String::new()));
     let mut hs = Vec::new();
@@ -1160,13 +1142,14 @@ fn run_shell(command: &str, cwd: &str, task_id: &str, api_key: &str, emit: &dyn 
                 emit(json!({ "kind": "tool", "name": "run_command", "phase": "output", "command": command, "chunk": chunk }));
             }
         }
-        if start.elapsed() > Duration::from_secs(timeout_secs) { kill_tree_by_pid(pid); let _ = child.kill(); timed_out = true; break; }
+        if start.elapsed() > Duration::from_secs(timeout_secs) { stop.cancel(); let _ = child.kill(); timed_out = true; break; }
         std::thread::sleep(Duration::from_millis(150));
     }
-    let _ = child.wait();
+    let status = child.wait();
+    let stopped = stop.finish(status.as_ref().is_ok_and(|s| s.success()));
     drain_readers(hs, Duration::from_millis(CMD_DRAIN_GRACE_MS));
     if let Some(run) = runs().lock().unwrap_or_else(|e| e.into_inner()).active.get_mut(task_id) {
-        run.shell_pid = None;
+        run.shell_stop = None;
     }
     // 收尾：进程退出后 reader 线程可能又写了最后一段，补推
     if let Ok(g) = buf.lock() {
@@ -1176,9 +1159,19 @@ fn run_shell(command: &str, cwd: &str, task_id: &str, api_key: &str, emit: &dyn 
     }
     // 首+尾截断：只留头会把结尾报错吞掉，模型看不到错在哪
     let mut out = head_tail(&buf.lock().map(|g| g.clone()).unwrap_or_default(), MAX_CMD_OUTPUT);
-    if timed_out { out.push_str(&format!("\n（超时 {timeout_secs}s，已终止）")); }
-    if out.trim().is_empty() { out = "（命令已执行，无输出）".into(); }
-    out
+    let error = if timed_out {
+        Some(format!("超时 {timeout_secs}s，已终止"))
+    } else if stopped || is_cancelled(task_id) {
+        Some("命令已取消".into())
+    } else {
+        match status {
+            Ok(s) if s.success() => None,
+            Ok(s) => Some(format!("命令执行失败（{s}）")),
+            Err(e) => Some(format!("等待命令失败：{e}")),
+        }
+    };
+    if out.trim().is_empty() && error.is_none() { out = "（命令已执行，无输出）".into(); }
+    (out, error)
 }
 
 fn exec_tool(name: &str, args_json: &str, task_id: &str, workspace: Option<&str>, mode: &str, api_key: &str, headless: bool, emit: &dyn Fn(Value)) ->String {
@@ -1322,7 +1315,13 @@ fn exec_tool(name: &str, args_json: &str, task_id: &str, workspace: Option<&str>
                         return "用户拒绝了这条命令。".into();
                     }
                     emit(json!({ "kind": "tool", "name": "run_command", "phase": "start", "command": command }));
-                    let out = run_shell(&command, ws, task_id, api_key, emit);
+                    let (out, error) = run_shell(&command, ws, task_id, api_key, emit);
+                    // 手动停止保留未确认的卡片，统一由本轮结束事件标注「结果待核对」。
+                    if is_cancelled(task_id) { return "命令已取消".into(); }
+                    if let Some(message) = error {
+                        emit(json!({ "kind": "tool", "name": "run_command", "phase": "error", "command": command, "message": message }));
+                        return format!("{message}\n{out}");
+                    }
                     // 输出已在 run_shell 里边跑边流（phase:"output"），result 只收尾标记完成，不再重复整段
                     emit(json!({ "kind": "tool", "name": "run_command", "phase": "result", "command": command }));
                     format!("命令输出：\n{out}")
@@ -1488,7 +1487,7 @@ pub fn chat_approve(approval_id: String, approved: bool) -> Result<(), String> {
 
 #[tauri::command]
 pub fn chat_interrupt(task_id: String, turn_id: Option<String>) -> Result<(), String> {
-    let (curl, shell_pid) = {
+    let (curl, shell_stop) = {
         // Keep cancellation and pending approvals tied to the targeted turn; if the stop
         // arrives before chat_send registers this turn_id, record a bounded pre-cancellation.
         let mut reg = runs().lock().unwrap_or_else(|e| e.into_inner());
@@ -1498,7 +1497,7 @@ pub fn chat_interrupt(task_id: String, turn_id: Option<String>) -> Result<(), St
             if matches_turn {
                 run.cancelled = true;
                 should_cancel_approvals = true;
-                (run.curl.take(), run.shell_pid.take())
+                (run.curl.take(), run.shell_stop.take())
             } else {
                 (None, None)
             }
@@ -1529,8 +1528,8 @@ pub fn chat_interrupt(task_id: String, turn_id: Option<String>) -> Result<(), St
         let _ = child.kill();
         std::thread::spawn(move || { let _ = child.wait(); });
     }
-    if let Some(pid) = shell_pid {
-        kill_tree_by_pid(pid);
+    if let Some(stop) = shell_stop {
+        stop.cancel();
     }
     Ok(())
 }
@@ -1731,6 +1730,22 @@ mod tests {
             let expected = if r1.is_ok() { "winner-one" } else { "winner-two" };
             assert_eq!(final_content, expected);
         });
+    }
+
+    #[test]
+    fn failed_and_cancelled_commands_never_report_success() {
+        let sb = crate::testsandbox::enter("demo-shell-status", &[]);
+        let task = "demo-shell-status";
+        let _run = ChatRun::begin(task, None).unwrap();
+        let events = std::cell::RefCell::new(Vec::new());
+        let execute = |cmd: &str| exec_tool("run_command", &json!({"command":cmd}).to_string(),
+            task, sb.root().to_str(), "full", "", false, &|ev| events.borrow_mut().push(ev));
+        execute("exit 7");
+        assert!(events.borrow().iter().any(|ev| ev["phase"] == "error"));
+        chat_interrupt(task.into(), None).unwrap();
+        execute("echo demo > demo.txt");
+        assert!(!sb.root().join("demo.txt").exists());
+        assert!(!events.borrow().iter().any(|ev| ev["phase"] == "result"));
     }
 
     #[test]
@@ -2099,7 +2114,8 @@ mod tests {
     #[cfg(windows)]
     fn run_shell_chinese_output_not_mojibake() {
         let _run = ChatRun::begin("utf8-test", None).unwrap();
-        let out = run_shell("echo 中文测试OK", ".", "utf8-test", "", &|_| {});
+        let (out, error) = run_shell("echo 中文测试OK", ".", "utf8-test", "", &|_| {});
+        assert_eq!(error, None);
         assert!(out.contains("中文测试OK"), "输出被解成了乱码：{out}");
         assert!(!out.contains('\u{FFFD}'), "输出含 �：{out}");
     }

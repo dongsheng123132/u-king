@@ -83,6 +83,8 @@ export const ACTION = {
   RUNTIME_CONTEXT_MENU_SET: "runtime.context_menu.set",
   /** Read U-King's local crash log, panic and UI-crash records, and whether previous runs exited cleanly. Reads only; does not depend on Windows Event Log. */
   RUNTIME_CRASH_INSPECT: "runtime.crash.inspect",
+  /** Retrieve a generated image in the same running app using its history id and short-lived retry token. Never submits a generation request. Requires the original account and provider. */
+  RUNTIME_CREATOR_IMAGE_RETRY_DOWNLOAD: "runtime.creator.image.retry_download",
   /** Submit a text-to-video or image-to-video job, poll the original task until it finishes, and download its MP4 into U-King history. The ActionParity execution_id is used as the upstream idempotency key, so retrying the same request never creates a second paid task. */
   RUNTIME_CREATOR_VIDEO_SUBMIT: "runtime.creator.video.submit",
   /** Create a desktop shortcut pointing at the currently running executable. */
@@ -227,6 +229,7 @@ export type ActionInputMap = {
   "runtime.command_guard.inspect": Record<string, never>;
   "runtime.context_menu.set": { enabled: boolean; expected_state_version?: string; };
   "runtime.crash.inspect": Record<string, never>;
+  "runtime.creator.image.retry_download": { expected_state_version?: string; id: number; retry_token: string; };
   "runtime.creator.video.submit": { expected_state_version?: string; image?: string; model?: string; prompt: string; };
   "runtime.desktop.pin": { expected_state_version?: string; };
   "runtime.device.key_adopt": { expected_state_version?: string; key: string; };
@@ -319,6 +322,7 @@ export type ActionOutputMap = {
   "runtime.command_guard.inspect": Record<string, unknown>;
   "runtime.context_menu.set": Record<string, unknown>;
   "runtime.crash.inspect": Record<string, unknown>;
+  "runtime.creator.image.retry_download": Record<string, unknown>;
   "runtime.creator.video.submit": Record<string, unknown>;
   "runtime.desktop.pin": Record<string, unknown>;
   "runtime.device.key_adopt": Record<string, unknown>;

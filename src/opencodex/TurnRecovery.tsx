@@ -25,7 +25,7 @@ export function turnGap(event: { status?: string; stall_secs?: number }, stage: 
 
 type Row = { role?: string; gap?: TurnGap } | { kind: string } | { type: string };
 
-function lastUser(items: Row[]) {
+export function lastUser(items: Row[]) {
   for (let i = items.length - 1; i >= 0; i--) {
     const row = items[i];
     if (row && typeof row === "object" && "role" in row && row.role === "user") return i;
@@ -40,7 +40,7 @@ export function latestGap(items: Row[]) {
   // 只有错误气泡时按原错误指引处理。没有进度可核对，避免再建议一次询问。
   if (row.gap?.status === "incomplete" && items.length === i + 2) {
     const last = items[i + 1];
-    if ("detail" in last || "isError" in last) return undefined;
+    if ("role" in last && last.role === "assistant" && ("detail" in last || "isError" in last)) return undefined;
   }
   return row.gap;
 }

@@ -383,6 +383,8 @@ pub const LOCALLLM_INSPECT: &str = "runtime.localllm.inspect";
 /// 货架线上热下发（改货架不发 exe），**但量化清单和体积一律现问模型站** ——
 /// 写死在我们这儿的体积隔天就是错的，而错的方向是客户的盘被下爆。
 pub const LOCALLLM_CATALOG: &str = "runtime.localllm.catalog";
+/// 从当前进程保存的短时引用恢复原图，不接受外部 URL 或生成参数。
+pub const CREATOR_IMAGE_RETRY_DOWNLOAD: &str = "runtime.creator.image.retry_download";
 /// 单段视频生成的唯一提交入口。ActionParity execution id 会落为上游扣费幂等键；
 /// GUI、CLI、MCP 与 AI 工具重放同一请求时必须取回原任务，而不是再次收费。
 pub const CREATOR_VIDEO_SUBMIT: &str = "runtime.creator.video.submit";

@@ -14,10 +14,9 @@
 //! 纯 std Command + 线程读管道 + serde_json。PATH 复用 installer::search_paths（让 claude 可解析）。
 //! release 是 panic=abort：reader 线程热路径零 unwrap。
 
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::process::{Child, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -33,11 +32,7 @@ use super::{TurnLog, Watchdog, GUARD_PROMPT, STALL_SECS};
 /// 这个大脑在 `threads` 那份落盘表里的名字。
 const AGENT: &str = "claude";
 
-/// 正在运行的 claude 子进程（用于中断）。task_id -> Child。
-fn running() -> &'static Mutex<HashMap<String, Child>> {
-    static R: OnceLock<Mutex<HashMap<String, Child>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
-}
+
 
 /// 起一条命令。**解析交给 `launcher`**：Windows 上 npm 装的 `claude` 是 `.cmd` 批处理壳，
 /// 直接 spawn 它会让所有含换行的参数（多行提问 / 专家 persona）被 std 拒掉
@@ -103,6 +98,7 @@ fn inject_path(c: &mut std::process::Command, delegated: bool) {
 #[tauri::command]
 pub async fn claude_send(
     task_id: String,
+    turn_id: Option<String>,
     prompt: String,
     cwd: Option<String>,
     model: Option<String>,
@@ -110,7 +106,8 @@ pub async fn claude_send(
     on_event: Channel<Value>,
 ) -> Result<(), String> {
     // 在阻塞线程里跑，避免卡 async runtime
-    tauri::async_runtime::spawn_blocking(move || run_turn(task_id, prompt, cwd, model, system, on_event))
+    let slot = super::try_begin_turn(AGENT, &task_id, turn_id)?;
+    tauri::async_runtime::spawn_blocking(move || run_turn(slot, task_id, prompt, cwd, model, system, on_event))
         .await
         .map_err(|e| format!("claude 任务调度失败: {e}"))?
 }
@@ -300,22 +297,19 @@ fn settle_event(
 }
 
 struct TurnSession {
-    _slot: super::TurnSlotGuard,
     epoch: u64,
     stored: Option<(String, Option<String>)>,
 }
 
-fn turn_session(task_id: &str) -> Result<TurnSession, String> {
-    let slot = super::try_begin_turn(AGENT, task_id)
-        .map_err(|_| "这个任务的上一轮还在跑 —— 等它说完（或点「停止」）再发下一条。".to_string())?;
-    Ok(TurnSession {
-        _slot: slot,
+fn turn_session(task_id: &str, _slot: &super::TurnSlotGuard) -> TurnSession {
+    TurnSession {
         epoch: super::threads::reset_epoch(task_id),
         stored: super::threads::recall_with_model(AGENT, task_id),
-    })
+    }
 }
 
 fn run_turn(
+    slot: super::TurnSlotGuard,
     task_id: String,
     prompt: String,
     cwd: Option<String>,
@@ -325,7 +319,7 @@ fn run_turn(
 ) -> Result<(), String> {
     // 持槽后再读会话账本。上一轮持槽直到写完 sid，因此本轮只能看到已经提交的快照。
     crate::installer::check_claude_runtime("claude")?;
-    let session = turn_session(&task_id)?;
+    let session = turn_session(&task_id, &slot);
     let resume = session.stored.as_ref().map(|(sid, _)| sid.clone());
     let stored_model = session.stored.as_ref().and_then(|(_, model)| model.clone());
     // 本轮顶栏"换模型"的值 —— **归一化一次，argv、账本、比对三处同源**
@@ -450,26 +444,23 @@ fn run_turn(
     c.env("BASH_MAX_TIMEOUT_MS", "600000"); // 模型主动加长可以到 10 分钟（官方默认）
     c.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
 
-    let mut child = c.spawn().map_err(|e| {
+    let Some((mut child, stop)) = slot.spawn(&mut c).map_err(|e| {
         // 起不来也要落一行：否则日志里只有一条孤零零的 "turn start"，
         // 排障的人会以为是卡在模型上，其实是这台机器压根没装 claude。
         tlog.finish("spawn_failed", None);
         format!("启动 claude 失败（是否已安装？）: {e}")
-    })?;
+    })? else {
+        tlog.finish("interrupted", None);
+        let _ = on_event.send(serde_json::json!({"kind":"done","status":"interrupted"}));
+        return Ok(());
+    };
     let pid = child.id();
     tlog.spawned(pid);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    // 把 child 存进 running，供中断
-    if let Ok(mut m) = running().lock() {
-        // 同任务旧进程先清掉句柄（理论上不会有，保险）
-        m.insert(task_id.clone(), child);
-    }
-
-    // 看门狗：静默超过 STALL_SECS 就把整棵进程树收掉（实现和理由见 `agent/mod.rs::Watchdog`）
-    let wd = Watchdog::spawn(pid, Duration::from_secs(STALL_SECS));
+    let wd = Watchdog::spawn(stop.clone(), Duration::from_secs(STALL_SECS));
 
     // stderr 收集（claude 的报错 / 非 JSON 噪声）
     let err_buf = std::sync::Arc::new(Mutex::new(String::new()));
@@ -534,28 +525,16 @@ fn run_turn(
     if let Some(h) = err_h {
         let _ = h.join();
     }
-    wd.finish(); // 管道读完 = 这一轮已收尾，看门狗下班
-
-    // 取回 child wait + 从 running 移除
-    let child_opt = running().lock().ok().and_then(|mut m| m.remove(&task_id));
-    let interrupted;
-    let code;
-    match child_opt {
-        Some(mut ch) => {
-            // 若已被 interrupt kill，wait 会立刻返回
-            let status = ch.wait().map_err(|e| {
-                tlog.finish("wait_failed", None);
-                format!("等待 claude 失败: {e}")
-            })?;
-            code = status.code();
-            interrupted = !status.success() && code.is_none();
-        }
-        None => {
-            // 被中断移走了
-            interrupted = true;
-            code = None;
-        }
-    }
+    // CLI 可能先关掉 stdout/stderr，稍后才真正退出。等待期间停止和超时仍须有效。
+    let status = child.wait();
+    wd.finish();
+    let cancelled = stop.finish(status.as_ref().is_ok_and(|s| s.success()));
+    let status = status.map_err(|e| {
+        tlog.finish("wait_failed", None);
+        format!("等待 claude 失败: {e}")
+    })?;
+    let code = status.code();
+    let interrupted = cancelled || (!status.success() && code.is_none());
 
     // 账本只在**这一轮真跑成**（或人按停止但已经出过内容）时才前移 —— 理由见
     // `should_remember_session`：失败轮把 sid 记进去，会顶掉上一次那条能续上的会话。
@@ -654,21 +633,10 @@ fn failure_text(stderr: &str, result_error: Option<&str>) -> String {
     }
 }
 
-/// 中断某任务正在跑的 claude。
-///
-/// **杀整棵树，不是杀那一个进程**：claude 干活时会派生 shell、node、python…… 只 kill 它自己，
-/// 那些孩子会变成孤儿继续跑（继续占端口、继续吃 CPU、继续写文件）。客户点了「停止」，
-/// 界面上确实停了，机器上却没停 —— 那是在骗人。`run_oneshot` 早就用的 `kill_tree_by_pid`，
-/// 交互这条路一直漏着（pc-*** 实锤：停下后 `serve --port 8790` 还活着）。
+/// 停止本轮托管的命令及其子进程。
 #[tauri::command]
-pub fn claude_interrupt(task_id: String) -> Result<(), String> {
-    if let Ok(mut m) = running().lock() {
-        if let Some(mut ch) = m.remove(&task_id) {
-            super::chat::kill_tree_by_pid(ch.id());
-            let _ = ch.kill();
-        }
-    }
-    Ok(())
+pub fn claude_interrupt(task_id: String, turn_id: Option<String>) -> Result<(), String> {
+    super::interrupt_turn(AGENT, &task_id, turn_id)
 }
 
 /// 清掉某任务的多轮上下文（下次从新会话开始，不 --resume）。
@@ -1044,13 +1012,15 @@ mod thread_identity_tests {
     fn next_turn_reads_session_after_previous_turn_commits() {
         crate::testsandbox::with_sandbox("claude-turn-snapshot", &[], |_| {
             let task = "demo-claude-task";
-            let old = turn_session(task).unwrap();
-            assert!(turn_session(task).is_err());
+            let acquire = || super::super::try_begin_turn(AGENT, task, None);
+            let slot = acquire().unwrap();
+            let old = turn_session(task, &slot);
+            assert!(acquire().is_err());
             super::super::threads::remember_with_model_at_epoch(
                 AGENT, task, "sid-demo-new", Some("deepseek-flash"), Some(old.epoch),
             );
-            drop(old);
-            assert_eq!(turn_session(task).unwrap().stored.unwrap().0, "sid-demo-new");
+            drop(slot);
+            assert_eq!(turn_session(task, &acquire().unwrap()).stored.unwrap().0, "sid-demo-new");
         });
     }
 

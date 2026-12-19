@@ -9055,12 +9055,15 @@ mod provider_connection_regression_tests {
 // AI 作图（虾盘云 /v1/images/generations）
 // ============================================================
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct ImageResult {
     /// base64 PNG（response_format=b64_json 时）；前端拼 data:image/png;base64,
     pub b64: Option<String>,
-    /// 图片 URL（上游不支持 b64 时回退）
+    /// 签名链接和请求身份仅用于本进程下载，不序列化到前端、历史或诊断。
+    #[serde(skip)]
     pub url: Option<String>,
+    #[serde(skip)]
+    pub download_owner: Option<String>,
     pub model: String,
     /// 上游改写后的实际 prompt（DALL·E 系会返回）
     pub revised_prompt: Option<String>,
@@ -9578,7 +9581,7 @@ pub fn generate_image(
         cn
     })?;
     crate::ulog::write("draw", "出图成功");
-    Ok(ensure_b64(img))
+    Ok(prepare_image(img, &route, api_key))
 }
 
 /// 图生图 / 图片编辑：调虾盘云 edits 端点（multipart）。
@@ -9679,10 +9682,11 @@ pub fn generate_image_edit(
     let _ = std::fs::remove_file(&prompt_file);
 
     // 统一在最后把原始报错翻成中文（安全拒绝 / 余额不足 / 尺寸不支持等）。
-    result.map_err(|e| friendlier_image_error(e, &route))
+    result.map(|image| prepare_image(image, &route, api_key))
+        .map_err(|e| friendlier_image_error(e, &route))
 }
 
-/// 跑一次图生图（build multipart args + curl + parse + ensure_b64）。返回**未翻译**的原始报错，
+/// 跑一次图生图（build multipart args + curl + parse）。返回**未翻译**的原始报错，
 /// 便于上层 `is_safety_rejection` 判断要不要换模型兜底；翻中文由调用方在最后统一做。
 fn edit_once(
     edit_url: &str,
@@ -9718,7 +9722,7 @@ fn edit_once(
     let out = curl(&args)?;
     let v: Value = serde_json::from_str(&out)
         .map_err(|_| format!("图生图响应不是 JSON：{}", snippet(&out, 300)))?;
-    Ok(ensure_b64(parse_image_response(&v, model)?))
+    parse_image_response(&v, model)
 }
 
 /// 解析作图/图生图响应（generations 与 edits 同结构）：取 data[0] 的 b64_json / url / revised_prompt。
@@ -9737,6 +9741,7 @@ fn parse_image_response(v: &Value, model: &str) -> Result<ImageResult, String> {
         return Err(format!("作图响应既无 b64 也无 url：{}", snippet(&v.to_string(), 200)));
     }
     Ok(ImageResult {
+        download_owner: None,
         b64,
         url,
         model: model.to_string(),
@@ -9760,56 +9765,252 @@ fn is_image_bytes(b: &[u8]) -> bool {
         || (b.len() > 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP")
 }
 
-/// 上游若只回 url（不回 b64），把图下载下来转 b64 —— 保证历史能落盘、离线也能看。
-/// best-effort：下载失败保留 url（前端在线时仍能直接渲染）。
-/// 走 curl `-o` 写文件再读字节：`curl` 助手对 stdout 按 utf8 lossy 解会毁二进制，故必须落盘。
+// 绑定发送这次请求时实际使用的供应商、接口和凭据。仅保存摘要，不保留明文 Key。
+fn image_owner(route: &DrawEndpoint, key: &str) -> String {
+    let identity = json!([route.provider_id, route.gen_url, route.edit_url, key]);
+    crate::installer::sha256_hex_bytes(identity.to_string().as_bytes())
+}
+
+pub(crate) fn current_image_owner(device_key: &str) -> Result<String, String> {
+    let route = draw_endpoint();
+    Ok(image_owner(&route, &route.effective_key(device_key)?))
+}
+
+fn prepare_image(image: ImageResult, route: &DrawEndpoint, key: &str) -> ImageResult {
+    let mut image = ensure_b64(image);
+    if image.b64.is_none()
+        && image
+            .url
+            .as_deref()
+            .and_then(image_url)
+            .is_some_and(|u| u.scheme() == "https")
+    {
+        image.download_owner = Some(image_owner(route, key));
+    }
+    image
+}
+
+// URL 只来自生成响应。拒绝本地文件、携带用户密码的链接和配置行注入。
+// 本地部署的服务仍可经 HTTP 首次取图，重试只允许 HTTPS。
+fn image_url(raw: &str) -> Option<tauri::Url> {
+    if raw.len() > 16 * 1024 || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let url = tauri::Url::parse(raw).ok()?;
+    if !url.username().is_empty() || url.password().is_some() || url.host_str().is_none() {
+        return None;
+    }
+    match url.scheme() {
+        "https" | "http" => Some(url),
+        _ => None,
+    }
+}
+
+// 除错误页外也要拦住只有文件头的残图。这里只检查容器边界，不解码像素。
+fn complete_image(b: &[u8]) -> bool {
+    if !is_image_bytes(b) {
+        return false;
+    }
+    match b[0] {
+        0x89 => b.len() >= 45 && b.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82"),
+        0xff => b.len() > 5 && b.ends_with(&[0xff, 0xd9]),
+        b'G' => b.len() > 13 && b.last() == Some(&0x3b),
+        b'R' => {
+            b.len() >= 20
+                && u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as u64 + 8 == b.len() as u64
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn retry_image_download(raw: &str) -> Result<Vec<u8>, u16> {
+    let url = image_url(raw)
+        .filter(|u| u.scheme() == "https")
+        .ok_or(410u16)?;
+    download_image(&url)
+}
+
+fn download_image(url: &tauri::Url) -> Result<Vec<u8>, u16> {
+    let (status, bytes) = image_response(url).ok_or(0u16)?;
+    if status == 200 && complete_image(&bytes) {
+        Ok(bytes)
+    } else {
+        Err(status)
+    }
+}
+
+// 从标准输入传给系统 curl，避免签名 URL 进入命令行、错误日志和临时文件。
+// 不复用生成请求的认证头。禁用 curlrc 与 URL 通配展开，单次响应设上限。
+fn image_response(url: &tauri::Url) -> Option<(u16, Vec<u8>)> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    let config = format!("url = {}\n", serde_json::to_string(url.as_str()).ok()?);
+    let mut cmd = crate::installer::base_command("curl");
+    cmd.arg("-q");
+    if matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+        cmd.args(["--noproxy", "localhost,127.0.0.1,::1"]);
+    }
+    let mut child = cmd
+        .args([
+            "-gsSL",
+            "--proto",
+            if url.scheme() == "http" {
+                "=http,https"
+            } else {
+                "=https"
+            },
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "4",
+            "--max-time",
+            "180",
+            "--connect-timeout",
+            "15",
+            "--max-filesize",
+            &LIMIT.to_string(),
+            "--write-out",
+            "%{http_code}",
+            "--config",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut data = Vec::new();
+    let sent = child
+        .stdin
+        .take()
+        .is_some_and(|mut pipe| pipe.write_all(config.as_bytes()).is_ok());
+    let received = sent
+        && child.stdout.take().is_some_and(|pipe| {
+            pipe.take(LIMIT + 4).read_to_end(&mut data).is_ok() && data.len() as u64 <= LIMIT + 3
+        });
+    if !received {
+        let _ = child.kill();
+    }
+    if !child.wait().ok()?.success() || !received || data.len() < 3 {
+        return None;
+    }
+    let status = std::str::from_utf8(&data[data.len() - 3..])
+        .ok()?
+        .parse()
+        .ok()?;
+    data.truncate(data.len() - 3);
+    Some((status, data))
+}
+
 fn ensure_b64(mut r: ImageResult) -> ImageResult {
-    if r.b64.is_some() {
-        // 上游直接回 b64 时也要验一遍：网关把它当 JSON 字符串透传，里面**照样可能**是
-        // 错误响应体的 base64（不是图）。不验就会把它当 PNG 存进历史 —— 客户看到一块空白
-        // （2026-11-21 反馈的形状；2026-11-21 sol 6.2 审查补：原来只兜了 URL 下载那条路）。
-        if let Some(b64) = r.b64.clone() {
-            if let Ok(bytes) = b64_decode(b64.trim()) {
-                if is_image_bytes(&bytes) {
-                    // 上游有时用 URL-safe 编码。历史落盘和海报预览共用标准 Base64。
-                    r.b64 = Some(b64_encode(&bytes));
-                    return r;
-                }
-            }
-            r.b64 = None; // 让下游的 require_image_b64 给出「图没传完整，请重试」的人话
-        } else {
-            return r;
-        }
-    }
-    if let Some(url) = r.url.clone() {
-        // 海报与作图可同时下载，临时文件必须逐请求独占，离开作用域自动清理。
-        let Ok(tmp) = StagedConfig::write(&std::env::temp_dir().join("uking-img.bin"), &[], true) else {
-            return r;
-        };
-        let path = tmp.0.display().to_string();
-        // 作图结果常落第三方 CDN（字节 TOS / 阿里 OSS）。这些域名在部分客户机（带代理 / 证书
-        // 吊销服务器不可达）会触发 schannel CRYPT_E_REVOCATION_OFFLINE（curl 35）→下载失败。
-        // 结果图是上游已授权产物，跳过吊销检查（--ssl-no-revoke）安全；-L 跟 CDN 跳转。
-        // 实测：开发机裸 curl 下 volces.com 必 35，加 --ssl-no-revoke 后 200 拿到 290KB JPG。
-        // 2026-10-19 超时 60→180s：出图 URL 已被网关改写成 /media/x/ 签名地址（media_url.go），
-        // 服务端回源 + 落 COS 正常时秒回，但上游（现 Adobe Firefly S3）慢时 400KB 图拉 60s
-        // 不够，客户端先掐断就会误报「境外CDN」。与出图等待 600s 对齐放宽到 180s。
-        if curl(&["-sS", "-m", "180", "-L", "--ssl-no-revoke", "-o", &path, &url]).is_ok() {
-            if let Ok(bytes) = std::fs::read(&tmp.0) {
-                // 只有**真的是图**才认：404/500 的错误页能以 exit 0 落进这个临时文件，
-                // 不校验的话它会被当成 PNG 存进历史，前端就是一块解不出来的空白（见 is_image_bytes）。
-                if !bytes.is_empty() && is_image_bytes(&bytes) {
-                    r.b64 = Some(b64_encode(&bytes));
-                }
-            }
-        }
-    }
+    let direct = r
+        .b64
+        .take()
+        .and_then(|b64| b64_decode(b64.trim()).ok())
+        .filter(|bytes| complete_image(bytes));
+    let data = direct.or_else(|| download_image(&image_url(r.url.as_deref()?)?).ok());
+    r.b64 = data.map(|bytes| b64_encode(&bytes));
     r
+}
+
+#[test]
+fn image_transfer_checks_source_and_never_serializes_the_link() {
+    for raw in [
+        "file:///demo",
+        "https://user:demo@example.com/a",
+        "https://example.com/a\noutput = demo",
+        "http://example.com",
+    ] {
+        assert_eq!(retry_image_download(raw), Err(410));
+    }
+    let route = DrawEndpoint::builtin();
+    let mut image = parse_image_response(
+        &json!({"data":[{"url":"https://example.com/demo?sig=demo"}]}),
+        "demo",
+    )
+    .unwrap();
+    let owner = image_owner(&route, "user1");
+    assert_ne!(owner, image_owner(&route, "user2"));
+    let mut changed = route.clone();
+    changed.provider_id = "demo".into();
+    assert_ne!(owner, image_owner(&changed, "user1"));
+    image.download_owner = Some(owner.clone());
+    let serialized = serde_json::to_string(&image).unwrap();
+    assert!(!serialized.contains("example.com") && !serialized.contains(&owner));
+    assert!(!complete_image(b"GIF89a......"));
+    assert!(!complete_image(b"\x89PNG\r\n\x1a\n"));
+    assert!(!complete_image(b"\xff\xd8\xff..."));
+    assert!(!complete_image(b"RIFF\x24\0\0\0WEBPVP8 ..."));
+}
+
+#[test]
+fn image_transfer_fetches_once_and_rejects_http_errors_and_short_bodies() {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    let gif = b64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==").unwrap();
+    for (status, short) in [(200, false), (403, false), (200, true)] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = image_url(&format!(
+            "http://{}/demo?sig=sample%20value",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let mut body = gif.clone();
+        if short {
+            body.truncate(14);
+        }
+        let server = std::thread::spawn(move || {
+            let start = Instant::now();
+            let mut socket = loop {
+                if let Ok((stream, _)) = listener.accept() {
+                    break stream;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") && req.len() < 8192 {
+                let mut b = [0u8; 1];
+                socket.read_exact(&mut b).unwrap();
+                req.push(b[0]);
+            }
+            assert!(req.starts_with(b"GET /demo?sig=sample%20value HTTP/"));
+            assert!(!String::from_utf8_lossy(&req)
+                .to_lowercase()
+                .contains("authorization:"));
+            write!(
+                socket,
+                "HTTP/1.1 {status} demo\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket.write_all(&body).unwrap();
+        });
+        let fetched = download_image(&url);
+        server.join().unwrap();
+        assert_eq!(
+            fetched,
+            if status == 200 && !short {
+                Ok(gif.clone())
+            } else {
+                Err(status)
+            }
+        );
+    }
 }
 
 #[test]
 fn image_result_normalizes_url_safe_data_before_storage() {
     let mut image = ImageResult {
+        download_owner: None,
         b64: Some("R0lGODlhAQABAIAAAAAAAP___ywAAAAAAQABAAACAUwAOw==".into()),
         url: None, model: "demo".into(), revised_prompt: None, fallback_from: None,
     };

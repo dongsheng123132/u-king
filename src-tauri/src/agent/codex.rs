@@ -12,10 +12,9 @@
 //! ## 零依赖 + 免配置
 //! 纯 std Command + serde_json。注入虾盘云 env（delegation_env）让 Codex 大脑免客户单独配置直连同一套计费。
 
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::process::{Child, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -29,11 +28,7 @@ use super::{TurnLog, Watchdog, STALL_SECS};
 
 /// 这个大脑在 `threads` 那份落盘表里的名字。
 const AGENT: &str = "codex";
-/// 正在运行的 codex 子进程（用于中断）。task_id -> Child。
-fn running() -> &'static Mutex<HashMap<String, Child>> {
-    static R: OnceLock<Mutex<HashMap<String, Child>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
-}
+
 
 /// 起一条命令。解析交给 `launcher`（和 claude.rs 同一份）：Windows 上 npm 装的 `codex` 是
 /// `.cmd` 批处理壳，直接 spawn 它会让所有含换行的参数被 std 拒掉。codex 这条路更要命 ——
@@ -210,25 +205,20 @@ fn map_codex_event(v: &Value, _threads_key: &str) -> Vec<Value> {
 #[tauri::command]
 pub async fn codex_send(
     task_id: String,
+    turn_id: Option<String>,
     prompt: String,
     cwd: Option<String>,
     model: Option<String>,
     system: Option<String>,
     on_event: Channel<Value>,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || run_turn(task_id, prompt, cwd, model, system, on_event))
+    let slot = super::try_begin_turn(AGENT, &task_id, turn_id)?;
+    tauri::async_runtime::spawn_blocking(move || run_turn(slot, task_id, prompt, cwd, model, system, on_event))
         .await
         .map_err(|e| format!("codex 任务调度失败: {e}"))?
 }
 
-fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<String>, system: Option<String>, on_event: Channel<Value>) -> Result<(), String> {
-    // 并发闸：同一任务已有一轮在跑时，这条消息响亮地失败（根因与取舍见 mod.rs::TurnSlot）。
-    let _slot = match super::try_begin_turn(AGENT, &task_id) {
-        Ok(s) => s,
-        Err(_) => {
-            return Err("这个任务的上一轮还在跑 —— 等它说完（或点「停止」）再发下一条。".to_string());
-        }
-    };
+fn run_turn(slot: super::TurnSlotGuard, task_id: String, prompt: String, cwd: Option<String>, model: Option<String>, system: Option<String>, on_event: Channel<Value>) -> Result<(), String> {
     // 取上一轮 thread_id（有则 resume 续接）。**从盘上取** —— 关掉 U-King 再打开、
     // 甚至重启电脑，这个会话依旧接着上文说。以前记在进程内存里，界面上会话和聊天记录
     // 都还在、只有模型不知道「刚才」是什么，看起来像 AI 变笨了。见 `threads.rs`。
@@ -325,20 +315,19 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
     inject_path(&mut c, crate::providers::codex_delegated());
     c.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
 
-    let mut child = c.spawn().map_err(|e| {
+    let Some((mut child, stop)) = slot.spawn(&mut c).map_err(|e| {
         tlog.finish("spawn_failed", None);
         format!("启动 codex 失败（是否已安装？）: {e}")
-    })?;
+    })? else {
+        tlog.finish("interrupted", None);
+        let _ = on_event.send(serde_json::json!({"kind":"done","status":"interrupted"}));
+        return Ok(());
+    };
     let pid = child.id();
     tlog.spawned(pid);
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    if let Ok(mut m) = running().lock() {
-        m.insert(task_id.clone(), child);
-    }
-
-    // 看门狗：静默超过 STALL_SECS 就把整棵进程树收掉（实现和理由见 `agent/mod.rs::Watchdog`）
-    let wd = Watchdog::spawn(pid, Duration::from_secs(STALL_SECS));
+    let wd = Watchdog::spawn(stop.clone(), Duration::from_secs(STALL_SECS));
 
     let err_buf = Arc::new(Mutex::new(String::new()));
     let err_store = err_buf.clone();
@@ -378,19 +367,17 @@ fn run_turn(task_id: String, prompt: String, cwd: Option<String>, model: Option<
     if let Some(h) = err_h {
         let _ = h.join();
     }
-    wd.finish(); // 管道读完 = 这一轮已收尾，看门狗下班
+    // CLI 可能先关掉 stdout/stderr，稍后才真正退出。等待期间停止和超时仍须有效。
+    let status = child.wait();
+    wd.finish();
+    let cancelled = stop.finish(status.as_ref().is_ok_and(|s| s.success()));
+    let status = status.map_err(|e| {
+        tlog.finish("wait_failed", None);
+        format!("等待 codex 失败: {e}")
+    })?;
+    let code = status.code();
+    let interrupted = cancelled || (!status.success() && code.is_none());
 
-    let child_opt = running().lock().ok().and_then(|mut m| m.remove(&task_id));
-    let (interrupted, code) = match child_opt {
-        Some(mut ch) => {
-            let status = ch.wait().map_err(|e| {
-                tlog.finish("wait_failed", None);
-                format!("等待 codex 失败: {e}")
-            })?;
-            (!status.success() && status.code().is_none(), status.code())
-        }
-        None => (true, None),
-    };
     let err_text = err_buf.lock().map(|g| g.trim().to_string()).unwrap_or_default();
     // 卡死判定排在 interrupted 前面：看门狗靠杀进程收场，进程状态跟「人按了停止」一模一样，
     // 顺序摆错就会把「它挂了」报成「你停了它」（同 claude.rs）。
@@ -451,14 +438,8 @@ impl CodexTurn {
 /// 中断某任务正在跑的 codex。**杀整棵树**（理由见 `claude.rs::claude_interrupt`：
 /// 只 kill 自己会把它派生的 shell/node 留成孤儿，界面停了机器没停 = 骗人）。
 #[tauri::command]
-pub fn codex_interrupt(task_id: String) -> Result<(), String> {
-    if let Ok(mut m) = running().lock() {
-        if let Some(mut ch) = m.remove(&task_id) {
-            super::chat::kill_tree_by_pid(ch.id());
-            let _ = ch.kill();
-        }
-    }
-    Ok(())
+pub fn codex_interrupt(task_id: String, turn_id: Option<String>) -> Result<(), String> {
+    super::interrupt_turn(AGENT, &task_id, turn_id)
 }
 
 /// 重置某任务的 codex 多轮上下文（忘掉 thread_id，下轮从头开始）。
@@ -505,17 +486,17 @@ mod resume_guard_tests {
     /// 所以释放路径必须有测试盯着。
     #[test]
     fn turn_slot_blocks_then_releases() {
-        let g1 = try_begin_turn("codex", "slot-task-a").expect("首轮应拿到槽位");
+        let g1 = try_begin_turn("codex", "slot-task-a", None).expect("首轮应拿到槽位");
         assert!(
-            try_begin_turn("codex", "slot-task-a").is_err(),
+            try_begin_turn("codex", "slot-task-a", None).is_err(),
             "同任务第二重入必须被拒"
         );
         // 另一个大脑、另一个任务：不受牵连
-        assert!(try_begin_turn("claude", "slot-task-a").is_ok());
-        assert!(try_begin_turn("codex", "slot-task-b").is_ok());
+        assert!(try_begin_turn("claude", "slot-task-a", None).is_ok());
+        assert!(try_begin_turn("codex", "slot-task-b", None).is_ok());
         drop(g1);
         assert!(
-            try_begin_turn("codex", "slot-task-a").is_ok(),
+            try_begin_turn("codex", "slot-task-a", None).is_ok(),
             "持有人掉落后必须释放"
         );
     }

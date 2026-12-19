@@ -64,8 +64,13 @@ function closeUnconfirmedTools(items: Item[]): Item[] {
 function loadChatItems(key: string): Item[] | null {
   try {
     const raw = localStorage.getItem(panelChatKey(key));
-    const arr = raw ? JSON.parse(raw) : [];
-    return Array.isArray(arr) ? closeUnconfirmedTools(arr) : null;
+    const arr = raw === null ? [] : JSON.parse(raw);
+    if (!Array.isArray(arr) || !arr.every((it) => {
+      if (it?.kind === "text") return (it.role === "user" || it.role === "assistant") && typeof it.text === "string";
+      if (it?.kind === "tool") return typeof it.name === "string" && (it.output == null || typeof it.output === "string");
+      return it?.kind === "usage" && typeof it.inTok === "number" && typeof it.outTok === "number";
+    })) return null;
+    return closeUnconfirmedTools(arr);
   } catch {
     return null;
   }
@@ -465,9 +470,12 @@ export function ChatPanel({
     unreadable.current = stored === null;
     return stored ?? [];
   });
+  const savedItemsRef = useRef(items);
   const [saveFailed, setSaveFailed] = useState(unreadable.current);
   useEffect(() => {
-    if (!unreadable.current) setSaveFailed(!saveChatItems(taskId, items));
+    if (unreadable.current || items === savedItemsRef.current) return;
+    savedItemsRef.current = items;
+    setSaveFailed(!saveChatItems(taskId, items));
   }, [taskId, items]);
   // 单条移除（报错/无用消息可单独关，不必清空整段——治「报错只能靠刷新/清空消除」）
   const removeItem = useCallback((i: number) => setItems((prev) => prev.filter((_, j) => j !== i)), []);
@@ -588,6 +596,7 @@ export function ChatPanel({
   }, []);
   const [missing, setMissing] = useState(false);
   const stopping = useRef(false);
+  const activeTurn = useRef<string | null>(null);
   // 「看命令」：只留最近一轮（不落 localStorage —— 重启后那条命令的 --resume 会话早失效，
   // 摆一条跑不通的命令比不摆更坏）。首轮发送前不显示，因为确实还没有命令可摆。
   const [cmd, setCmd] = useState<CmdInfo | null>(null);
@@ -749,6 +758,7 @@ export function ChatPanel({
         streaming.current = false;
         inFlightRef.current = false;
         stopping.current = false;
+        activeTurn.current = null;
         setBusy(false);
         setNotice(null);
         onStatus?.(gap && gap.status !== "interrupted" ? "error" : "idle");
@@ -794,6 +804,8 @@ export function ChatPanel({
   const runTurn = useCallback(async (text: string) => {
     if (!text || inFlightRef.current || describingCountRef.current > 0 || isClosingRef.current?.()) return;
     inFlightRef.current = true;
+    const turnId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+    activeTurn.current = turnId;
     turnBillingRef.current = "unknown";
     onBusyChangeRef.current?.(true);
     setItems((prev) => [...prev, { kind: "text", role: "user", text, gap: { status: "pending" } }]);
@@ -808,7 +820,7 @@ export function ChatPanel({
     setCmd(null);
     scrollToEnd();
     const sendModel = modelPicker ? modelPicker.value : model;
-    await invokeTurn(`${agent}_send`, { taskId, prompt: text, cwd, model: sendModel || null, system: system ?? null }, applyEvent);
+    await invokeTurn(`${agent}_send`, { taskId, turnId, prompt: text, cwd, model: sendModel || null, system: system ?? null }, applyEvent);
   }, [taskId, cwd, applyEvent, scrollToEnd, agent, system, model, modelPicker, onStatus]);
 
   const send = useCallback(async () => {
@@ -874,8 +886,9 @@ export function ChatPanel({
     if (!inFlightRef.current || stopping.current) return;
     stopping.current = true;
     setNotice(t("仍在等待上一轮收尾，请稍候…"));
-    void invoke(`${agent}_interrupt`, { taskId }).catch(() => {
-      if (stopping.current) {
+    const turnId = activeTurn.current;
+    void invoke(`${agent}_interrupt`, { taskId, turnId }).catch(() => {
+      if (stopping.current && activeTurn.current === turnId) {
         stopping.current = false;
         setNotice(null);
       }

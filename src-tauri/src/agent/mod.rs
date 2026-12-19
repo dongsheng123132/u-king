@@ -2,7 +2,7 @@
 //!
 //! 终端面板（term.rs）渲染裸 TUI；这里走结构化事件流，给 claude/codex 加卡片面板。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ pub mod claude;
 mod cmdline;
 pub mod codex;
 mod launcher;
+mod process;
 mod protocol;
 pub(crate) mod replies;
 pub mod threads;
@@ -62,33 +63,108 @@ pub(crate) const STALL_SECS: u64 = 300;
 // 拦到了就该响亮地失败。
 // ---------------------------------------------------------------------------
 
-fn turn_slots() -> &'static Mutex<HashSet<String>> {
-    static SLOTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    SLOTS.get_or_init(|| Mutex::new(HashSet::new()))
+struct ActiveTurn {
+    turn_id: Option<String>,
+    cancelled: bool,
+    stop: Option<process::Stop>,
 }
 
-/// 占住一个任务的轮次槽。`Ok(guard)` = 拿到了，这一轮归你；`Err(())` = 同任务
-/// 已有一轮在跑。guard 掉落（无论正常/panic/早退）自动释放，无锁泄漏面。
-pub(crate) struct TurnSlotGuard {
+fn turn_slots() -> &'static Mutex<HashMap<String, ActiveTurn>> {
+    static SLOTS: OnceLock<Mutex<HashMap<String, ActiveTurn>>> = OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 在阻塞线程排队前占槽。准备账号、模型和续聊上下文期间也能响应停止。
+struct TurnSlotGuard {
     key: String,
 }
 
 impl Drop for TurnSlotGuard {
     fn drop(&mut self) {
-        if let Ok(mut s) = turn_slots().lock() {
-            s.remove(&self.key);
-        }
+        turn_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
     }
 }
 
-pub(crate) fn try_begin_turn(agent: &str, task_id: &str) -> Result<TurnSlotGuard, ()> {
-    let key = format!("{agent}:{task_id}");
-    let mut slots = turn_slots().lock().map_err(|_| ())?;
-    if slots.contains(&key) {
-        return Err(());
+impl TurnSlotGuard {
+    fn spawn(
+        &self,
+        cmd: &mut std::process::Command,
+    ) -> std::io::Result<Option<(std::process::Child, process::Stop)>> {
+        if turn_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.key)
+            .is_none_or(|turn| turn.cancelled)
+        {
+            return Ok(None);
+        }
+        // 系统启动不可持有全局锁。中间收到停止时，刚拿到句柄就结束整组。
+        let (child, stop) = process::spawn(cmd)?;
+        let mut slots = turn_slots().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(turn) = slots.get_mut(&self.key).filter(|turn| !turn.cancelled) {
+            turn.stop = Some(stop.clone());
+        } else {
+            drop(slots);
+            stop.cancel();
+        }
+        Ok(Some((child, stop)))
     }
-    slots.insert(key.clone());
+}
+
+fn try_begin_turn(
+    agent: &str,
+    task_id: &str,
+    turn_id: Option<String>,
+) -> Result<TurnSlotGuard, String> {
+    let key = format!("{agent}:{task_id}");
+    let mut slots = turn_slots().lock().unwrap_or_else(|e| e.into_inner());
+    if slots.contains_key(&key) {
+        return Err("这个任务的上一轮还在跑 —— 等它说完（或点「停止」）再发下一条。".into());
+    }
+    slots.insert(
+        key.clone(),
+        ActiveTurn {
+            turn_id,
+            cancelled: false,
+            stop: None,
+        },
+    );
     Ok(TurnSlotGuard { key })
+}
+
+fn interrupt_turn(agent: &str, task_id: &str, turn_id: Option<String>) -> Result<(), String> {
+    let stop = {
+        let mut slots = turn_slots().lock().unwrap_or_else(|e| e.into_inner());
+        let turn = slots
+            .get_mut(&format!("{agent}:{task_id}"))
+            .filter(|turn| turn.turn_id == turn_id)
+            .ok_or("当前轮次已变化，请重试")?;
+        turn.cancelled = true;
+        turn.stop.take()
+    };
+    if let Some(stop) = stop {
+        stop.cancel();
+    }
+    Ok(())
+}
+
+#[test]
+fn stop_before_spawn_and_stale_stop_never_launch_or_cancel_another_turn() {
+    for agent in ["claude", "codex"] {
+        let id = "demo-starting";
+        let slot = try_begin_turn(agent, id, Some("first".into())).unwrap();
+        interrupt_turn(agent, id, Some("first".into())).unwrap();
+        let mut cmd = std::process::Command::new("demo-do-not-run");
+        assert!(slot.spawn(&mut cmd).unwrap().is_none());
+        drop(slot);
+        let next = try_begin_turn(agent, id, Some("second".into())).unwrap();
+        assert!(interrupt_turn(agent, id, Some("first".into())).is_err());
+        assert!(interrupt_turn(agent, id, None).is_err());
+        assert!(!turn_slots().lock().unwrap()[&next.key].cancelled);
+    }
 }
 
 /// 静默看门狗 —— 「多久没动静就把整棵进程树收掉」。
@@ -105,12 +181,12 @@ pub(crate) struct Watchdog {
 }
 
 impl Watchdog {
-    /// 盯住 `pid`：静默超过 `stall` 就 kill 整棵树。
+    /// 盯住本轮托管进程：静默超过 `stall` 就 kill 整棵树。
     ///
     /// **杀树不杀单进程**：挂死的典型形态正是它在等一个自己派生出去的常驻子进程，只 kill 父的话
     /// 那个子进程会留成孤儿，继续占端口、吃 CPU、写文件。树一倒，stdout 管道随之关闭，
     /// 调用方那个 `lines()` 循环自然收尾 —— 不需要额外的跨线程唤醒。
-    pub fn spawn(pid: u32, stall: Duration) -> Self {
+    fn spawn(stop: process::Stop, stall: Duration) -> Self {
         let wd = Self {
             beat: Arc::new(Mutex::new(Instant::now())),
             finished: Arc::new(AtomicBool::new(false)),
@@ -121,9 +197,9 @@ impl Watchdog {
             while !finished.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
                 let idle = beat.lock().map(|b| b.elapsed()).unwrap_or_default();
-                if idle > stall {
+                if idle > stall && !finished.swap(true, Ordering::AcqRel) {
                     stalled.store(true, Ordering::Relaxed);
-                    chat::kill_tree_by_pid(pid);
+                    stop.cancel();
                     return;
                 }
             }
@@ -558,7 +634,7 @@ mod turnlog_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod watchdog_tests {
     use super::*;
 
@@ -572,18 +648,15 @@ mod watchdog_tests {
     fn watchdog_kills_a_silent_process() {
         use std::os::windows::process::CommandExt;
         // ping -n 30 = 挂住约 30 秒且不往我们的管道写东西，正好模拟「卡住的子进程」
-        let mut child = std::process::Command::new(crate::installer::system_tool("ping"))
+        let (mut child, stop) = super::process::spawn(std::process::Command::new(crate::installer::system_tool("ping"))
             .args(["-n", "30", "127.0.0.1"])
             .creation_flags(0x0800_0000)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
+            .stdout(std::process::Stdio::piped()))
             .expect("起不来 ping，这台机器有问题");
-        let pid = child.id();
-
-        let wd = Watchdog::spawn(pid, Duration::from_secs(1));
+        let wd = Watchdog::spawn(stop, Duration::from_secs(1));
         assert!(!wd.stalled(), "刚起来就判卡死了");
 
-        // 等看门狗动手（1s 死线 + 200ms 轮询 + taskkill 自身耗时，给到 8s 足够宽）
+        // 等看门狗动手（1s 死线 + 200ms 轮询 + 系统回收耗时，给到 8s 足够宽）
         let killed = (0..80).any(|_| {
             std::thread::sleep(Duration::from_millis(100));
             matches!(child.try_wait(), Ok(Some(_)))
@@ -598,13 +671,12 @@ mod watchdog_tests {
     #[test]
     fn watchdog_spares_a_busy_process() {
         use std::os::windows::process::CommandExt;
-        let mut child = std::process::Command::new(crate::installer::system_tool("ping"))
+        let (mut child, stop) = super::process::spawn(std::process::Command::new(crate::installer::system_tool("ping"))
             .args(["-n", "10", "127.0.0.1"])
             .creation_flags(0x0800_0000)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
+            .stdout(std::process::Stdio::piped()))
             .expect("起不来 ping");
-        let wd = Watchdog::spawn(child.id(), Duration::from_secs(1));
+        let wd = Watchdog::spawn(stop, Duration::from_secs(1));
         // 持续打卡 3 秒（模拟一路在吐事件的长任务），期间死线绝不该触发
         for _ in 0..15 {
             std::thread::sleep(Duration::from_millis(200));

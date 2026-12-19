@@ -39,7 +39,7 @@ import { useComposerMenu } from "./ComposerMenu";
 import { AttachButton, Composer } from "./Composer";
 import { buildSystemPrompt } from "./experts";
 import { deliver, takeHandoff, type Handoff } from "./handoff";
-import { TurnRecovery, finishTurn, invokeTurn, latestGap, turnGap, type Stage, type TurnGap } from "./TurnRecovery";
+import { TurnRecovery, finishTurn, invokeTurn, lastUser, latestGap, turnGap, type Stage, type TurnGap } from "./TurnRecovery";
 import { releaseYield, reportTermWidth } from "../lib/yieldChain";
 import type { ProviderPreset } from "../Wizard";
 import type { DeviceKey } from "../lib/types";
@@ -70,7 +70,7 @@ export const ENGINES: { id: Engine; label: string }[] = [
 // ENGINES / Engine 类型 / 各面板代码都不动（还要拿 ENGINES 查 label），只是顶栏「大脑」下拉不再提供入口。
 export const PICKABLE_ENGINES: Engine[] = ["claude"];
 
-type TextItem = { type: "text"; gap?: TurnGap; role: "user" | "assistant"; content: string; detail?: string; needRecharge?: boolean; isError?: boolean };
+type TextItem = { type: "text"; gap?: TurnGap; queued?: string[]; role: "user" | "assistant"; content: string; detail?: string; needRecharge?: boolean; isError?: boolean };
 type ToolItem = { type: "tool"; name: string; phase: "running" | "done" | "error" | "unconfirmed"; prompt?: string; path?: string; command?: string; output?: string; b64?: string; url?: string; message?: string; oldStr?: string; newStr?: string; isNew?: boolean };
 type ApprovalItem = { type: "approval"; id: string; tool: string; action?: string; inputKeys?: string[]; path?: string; bytes?: number; command?: string; decided?: "pending" | "approved" | "rejected" | "expired"; oldStr?: string; newStr?: string };
 type Item = TextItem | ToolItem | ApprovalItem;
@@ -152,7 +152,29 @@ function closePending(items: Item[]): Item[] {
   return items.map((it) => {
     if (it.type === "tool" && it.phase === "running") return { ...it, phase: "unconfirmed" };
     if (it.type === "approval" && !it.decided) return { ...it, decided: "expired" };
+    if (it.type === "text" && it.queued) return { ...it, queued: undefined };
     return it;
+  });
+}
+
+// 待发文字只附在存档的最后一条用户消息上。与本轮进度一起提交，绝不当成已发送的上下文。
+function withQueue(items: Item[], queue: string[]): Item[] {
+  if (!queue.length) return items;
+  const i = lastUser(items);
+  const row = items[i];
+  if (row?.type !== "text") return items;
+  const snapshot = [...items];
+  snapshot[i] = { ...row, queued: queue };
+  return snapshot;
+}
+
+function isChatArchive(rows: unknown): rows is Item[] {
+  return Array.isArray(rows) && rows.every((it) => {
+    if (it?.type === "text") return (it.role === "user" || it.role === "assistant") && typeof it.content === "string"
+      && (it.queued === undefined || (it.role === "user" && Array.isArray(it.queued) && it.queued.every((q: unknown) => typeof q === "string")));
+    if (it?.type === "tool") return typeof it.name === "string" && typeof it.phase === "string"
+      && (it.output == null || typeof it.output === "string");
+    return it?.type === "approval" && typeof it.id === "string" && typeof it.tool === "string";
   });
 }
 
@@ -171,7 +193,7 @@ function readLegacyArchive(sessionId: string): Item[] | null {
     const raw = localStorage.getItem(legacyChatKey(sessionId));
     if (!raw) return null;
     const arr = JSON.parse(raw);
-    return Array.isArray(arr) && arr.length > 0 ? (arr as Item[]) : null;
+    return isChatArchive(arr) && arr.length > 0 ? arr : null;
   } catch {
     return null;
   }
@@ -191,7 +213,8 @@ async function fetchChatItems(sessionId: string): Promise<{ ok: true; items: Ite
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const r = await invoke<unknown[]>("chat_archive_load", { sessionId });
-      return { ok: true, items: Array.isArray(r) ? (r as unknown as Item[]) : [] };
+      if (!isChatArchive(r)) throw new Error("Invalid chat archive");
+      return { ok: true, items: r };
     } catch {
       if (attempt === 0) {
         await new Promise((resolve) => window.setTimeout(resolve, 200));
@@ -223,6 +246,15 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     patchSessionUiState(sessionId, { engine });
   }, [sessionId, engine]);
   const [items, setItems] = useState<Item[]>(() => loadChatItemsSync(sessionId));
+  const [busy, setBusy] = useState(false);
+  const [preparing, setPreparing] = useState(false);
+  const preparingRef = useRef(false);
+  const [queue, setQueue] = useState<string[]>([]);
+  const latestQueueRef = useRef(queue);
+  latestQueueRef.current = queue;
+  const [queuePaused, setQueuePaused] = useState(false);
+  const savedQueueRef = useRef(queue);
+  const latestSaveRef = useRef<Promise<boolean>>(Promise.resolve(true));
   // 后端水合 + 串行落盘策略：
   // - 水合只在确有 legacy 迁移或本地已有新消息时回写，且等写入成功后才删 legacy key；
   // - 流式期间 500ms 防抖并定期保留进度，收尾立即经 sessionSaveBus 串行提交快照；
@@ -239,7 +271,8 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   const [hydrateNonce, setHydrateNonce] = useState(0);
   const hydratedRef = useRef(false);
   const hydrateFailedRef = useRef(false);
-  const lastHydratedRef = useRef<Item[] | null>(null);
+  // 从磁盘读回或在派发前已提交的快照，同一份内容不再经流式保存重复写入。
+  const storedItemsRef = useRef<Item[] | null>(null);
   const saveTimer = useRef<number | null>(null);
   const lastSaveAt = useRef(0);
   const [saveFailed, setSaveFailed] = useState(false);
@@ -258,7 +291,9 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     }
     lastSaveAt.current = Date.now();
     inFlightSaveRef.current += 1;
-    return saveChatItems(sid, snapshot).then((ok) => {
+    const saved = saveChatItems(sid, snapshot);
+    latestSaveRef.current = saved;
+    return saved.then((ok) => {
       inFlightSaveRef.current = Math.max(0, inFlightSaveRef.current - 1);
       if (mountedRef.current && saveEpochRef.current === epoch) setSaveFailed(!ok);
       if (
@@ -284,7 +319,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     hydratedRef.current = false;
     hydrateFailedRef.current = false;
     setHydrated(false);
-    lastHydratedRef.current = null;
+    storedItemsRef.current = null;
     let alive = true;
     const hadLegacy = readLegacyArchive(sessionId) !== null;
     fetchChatItems(sessionId).then((res) => {
@@ -307,9 +342,15 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         next = prev; // 后端空：保留本地（可能是 legacy 初值或全新会话）
       }
       const needsWrite = next.length > 0 && (hadLegacy || next !== arr);
-      if (latestGap(next)) setQueuePaused(true);
+      const last = next[lastUser(next)];
+      const restored = last?.type === "text" ? last.queued : undefined;
+      if (latestGap(next) || restored?.length) setQueuePaused(true);
+      if (restored?.length) {
+        savedQueueRef.current = restored;
+        setQueue((waiting) => waiting.length ? [...restored, ...waiting] : restored);
+      }
       next = closePending(next);
-      lastHydratedRef.current = next;
+      storedItemsRef.current = next;
       latestItemsRef.current = next;
       loadedRef.current = true;
       hydratedRef.current = true;
@@ -318,7 +359,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       if (needsWrite) {
         const epoch = ++saveEpochRef.current;
         setSavePending(true);
-        void commitSave(sessionId, next, epoch).then((ok) => {
+        void commitSave(sessionId, withQueue(next, savedQueueRef.current), epoch).then((ok) => {
           if (ok && hadLegacy) dropLegacyArchive(sessionId);
         });
       } else if (hadLegacy) {
@@ -336,7 +377,10 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   }, [isActive]);
 
   useEffect(() => {
-    if (!loadedRef.current || items === lastHydratedRef.current) return;
+    if (!loadedRef.current || !hydrated || preparingRef.current) return;
+    const queueChanged = savedQueueRef.current !== queue;
+    if (items === storedItemsRef.current && !queueChanged) return;
+    savedQueueRef.current = queue;
     if (saveTimer.current !== null) {
       window.clearTimeout(saveTimer.current);
       saveTimer.current = null;
@@ -347,17 +391,18 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       return; // 空列表不触发任何写
     }
     const epoch = ++saveEpochRef.current;
-    pendingSaveInfoRef.current = { sid: sessionId, items, epoch };
+    const snapshot = withQueue(items, queue);
+    pendingSaveInfoRef.current = { sid: sessionId, items: snapshot, epoch };
     setSavePending(true);
     // 持续输出不能无限推迟落盘。第一条和收尾立即存，流式期间每两秒至少留一次快照。
-    const delay = inFlightRef.current ? Math.min(500, lastSaveAt.current + 2000 - Date.now()) : 0;
+    const delay = busy && !queueChanged ? Math.min(500, lastSaveAt.current + 2000 - Date.now()) : 0;
     if (delay <= 0) {
-      void commitSave(sessionId, items, epoch);
+      void commitSave(sessionId, snapshot, epoch);
       return;
     }
     saveTimer.current = window.setTimeout(() => {
       saveTimer.current = null;
-      void commitSave(sessionId, items, epoch);
+      void commitSave(sessionId, snapshot, epoch);
     }, delay);
     return () => {
       if (saveTimer.current !== null) {
@@ -365,7 +410,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         saveTimer.current = null;
       }
     };
-  }, [sessionId, items, commitSave]);
+  }, [sessionId, hydrated, items, queue, busy, commitSave]);
 
   // 归档前主动冲刷：立即取消去抖、送入串行保存队列并等待落盘结果。
   useEffect(() => {
@@ -380,7 +425,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       }
       if (savePendingRef.current && loadedRef.current && latestItemsRef.current.length > 0 && inFlightSaveRef.current === 0) {
         const epoch = ++saveEpochRef.current;
-        return commitSave(sessionId, latestItemsRef.current, epoch);
+        return commitSave(sessionId, withQueue(latestItemsRef.current, savedQueueRef.current), epoch);
       }
       return Promise.resolve(true);
     });
@@ -402,7 +447,6 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   useEffect(() => {
     patchSessionUiState(sessionId, { draft: input });
   }, [sessionId, input]);
-  const [busy, setBusy] = useState(false);
   const [describing, setDescribing] = useState(false);
   const [panelBusy, setPanelBusy] = useState(false);
   const describingCountRef = useRef(0);
@@ -573,8 +617,6 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       try { localStorage.setItem("uking.lite.approval", next); } catch { /* 本次仍然生效 */ }
     }
   };
-  const [queue, setQueue] = useState<string[]>([]);
-  const [queuePaused, setQueuePaused] = useState(false);
   const interruptions = useRef(0);
   useEffect(() => {
     if (!queue.length && !describing && !busy) setQueuePaused(false);
@@ -588,13 +630,13 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   // 只要会话开过终端（含原味 TUI）、正在跑对话/停止收尾、或存在待落盘消息，通知宿主免于 LRU 淘汰。
   const keepAliveRef = useRef(onKeepAliveChange);
   keepAliveRef.current = onKeepAliveChange;
-  const shouldPin = opened.has("terminal") || engine === "claude-cli" || engine === "hermes" || busy || stopping || describing || panelBusy || queue.length > 0 || savePending;
+  const shouldPin = opened.has("terminal") || engine === "claude-cli" || engine === "hermes" || preparing || busy || stopping || describing || panelBusy || queue.length > 0 || savePending;
   useEffect(() => {
     keepAliveRef.current?.(shouldPin);
   }, [shouldPin]);
   useEffect(() => {
-    setSessionBusy(sessionId, busy || stopping || describing || panelBusy || queue.length > 0);
-  }, [sessionId, busy, stopping, describing, panelBusy, queue.length]);
+    setSessionBusy(sessionId, preparing || busy || stopping || describing || panelBusy || queue.length > 0);
+  }, [sessionId, preparing, busy, stopping, describing, panelBusy, queue.length]);
   useEffect(() => () => {
     keepAliveRef.current?.(false);
     setSessionBusy(sessionId, false);
@@ -703,7 +745,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
    * Claude Code 会报「会话不存在」，而且新目录只存在本地 state，LRU 淘汰重挂后会静默退回原目录。
    * 所以这里跟注释对齐：一旦有了历史/在跑的轮次，目录只读。
    */
-  const wsLocked = !hydrated || busy || (!!workspace && items.length > 0) || queue.length > 0;
+  const wsLocked = !hydrated || preparing || busy || (!!workspace && items.length > 0) || queue.length > 0;
   const pickWorkspace = useCallback(async () => {
     if (wsLocked) {
       onToast?.(t("会话已经开始，工作文件夹不能再改（换了 AI 会接不上上一轮的上下文）"));
@@ -741,13 +783,14 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
 
   // 输入框 `/` 指令面板列的是**这些**（宿主真有的动作），不是编出来的「技能」。
   // 每一条都直接调上面那几个已经存在的 handler —— 没有第二份实现，也就没有「菜单里有、点了没反应」的可能。
+  const canClear = hydrated && !preparing && !busy && !describing && !queue.length;
   const slashCommands = useMemo(
     () => [
       { label: "开终端", hint: "右侧开一个终端", run: () => togglePanel("terminal") },
       { label: "换工作文件夹", hint: "AI 在哪儿干活", run: () => void pickWorkspace() },
-      { label: "清空对话", hint: "这个会话从头开始", run: () => { if (!inFlightRef.current) setItems([]); } },
+      ...(canClear ? [{ label: "清空对话", hint: "这个会话从头开始", run: () => { if (!inFlightRef.current) setItems([]); } }] : []),
     ],
-    [togglePanel, pickWorkspace],
+    [togglePanel, pickWorkspace, canClear],
   );
   const composer = useComposerMenu({ value: input, setValue: setInput, textareaRef: inputRef, workspace, commands: slashCommands, lite: true });
 
@@ -910,17 +953,36 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   }, []);
 
   // 实际发一轮（text 已就绪；仅在历史水合完成后由同步发送槽 submitTurn / 队列出队调用）
-  const runChat = useCallback(async (text: string) => {
+  const runChat = useCallback(async (text: string, dequeue = false) => {
     inFlightRef.current = true;
     setSessionBusy(sessionId, true);
+    // 先在同一份存档里把队首转为 pending，并保留队尾。自动出队、手动取回后发送
+    // 和普通发送都必须等到这次提交成功，避免强退后把已执行的任务当成待发消息。
+    const waiting = latestQueueRef.current;
+    const remaining = dequeue ? waiting.slice(1) : waiting;
+    const history: Item[] = [...latestItemsRef.current, { type: "text", role: "user", content: text, gap: { status: "pending" } }];
+    preparingRef.current = true;
+    setPreparing(true);
+    const saved = await commitSave(sessionId, withQueue(history, remaining), ++saveEpochRef.current);
+    if (!mountedRef.current) return;
+    preparingRef.current = false;
+    setPreparing(false);
+    if (!saved) {
+      inFlightRef.current = false;
+      setSessionBusy(sessionId, latestQueueRef.current.length > 0 || describingCountRef.current > 0);
+      setQueuePaused(true);
+      if (!dequeue) setInput((draft) => draft ? text + "\n" + draft : text);
+      return;
+    }
+    storedItemsRef.current = history;
+    savedQueueRef.current = remaining;
+    if (dequeue) setQueue((q) => q === waiting ? remaining : q.slice(1));
     // 幂等初始化；collector 未启动时 span 导出只会 warn，绝不能影响客户这轮对话。
     void initOtel().catch((error) => console.warn("[otel] initialization failed", error));
     const gen = ++turnGenRef.current;
     const turnId = `${sessionId}-${Date.now()}-${gen}`;
     activeTurnIdRef.current = turnId;
-    const baseItems = latestItemsRef.current;
     rememberChatEngine(sessionId, "uking");
-    const history: Item[] = [...baseItems, { type: "text", role: "user", content: text, gap: { status: "pending" } }];
     latestItemsRef.current = history;
     setItems(history);
     setBusy(true);
@@ -1020,7 +1082,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         setStopping(false);
       }
     });
-  }, [model, workspace, mode, sessionId, systemText, t, onStatus, effectiveKey, effectiveBase, activeProvider]);
+  }, [model, workspace, mode, sessionId, systemText, t, onStatus, effectiveKey, effectiveBase, activeProvider, commitSave]);
 
   // 统一同步发送槽：send（含识图异步回来后）、护照交接、自动出队全走这里。
   // - 历史未读完（LRU 重挂水合中）先入队等待水合完成，确保首轮一定带上完整历史且不被迟到快照覆盖；
@@ -1033,7 +1095,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       onToast?.(t("读取会话历史失败，正在重试…"));
       return;
     }
-    if (!hydratedRef.current || inFlightRef.current || stoppingRef.current) {
+    if (!hydratedRef.current || inFlightRef.current || stoppingRef.current || (!queuePaused && queue.length > 0)) {
       setSessionBusy(sessionId, true);
       setQueue((q) => [...q, text]);
       return;
@@ -1041,11 +1103,11 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     inFlightRef.current = true;
     setSessionBusy(sessionId, true);
     void runChat(text);
-  }, [runChat, sessionId, onToast, t]);
+  }, [runChat, sessionId, onToast, t, queuePaused, queue.length]);
 
   // 提示词队列：忙时发送先排队，成功收尾后才派发下一条。
   const send = useCallback(async () => {
-    if (isSessionClosing(sessionId)) return;
+    if (preparingRef.current || isSessionClosing(sessionId)) return;
     const text = input.trim();
     if (!text) return;
     if (hydrateFailedRef.current) {
@@ -1097,15 +1159,19 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     submitTurn(prepared);
   }, [input, submitTurn, onTitle, onToast, t, takeImages, restoreImages, effectiveKey, activeProvider, sessionId]);
   useEffect(() => {
-    // 历史水合完成、空闲、未在停止收尾且未进入归档 → 自动发下一条（同步占槽防止同帧双发）
-    if (!queuePaused && hydrated && hydratedRef.current && !isSessionClosing(sessionId) && !busy && !stopping && !inFlightRef.current && !stoppingRef.current && queue.length > 0) {
-      const next = queue[0];
-      inFlightRef.current = true;
-      setSessionBusy(sessionId, true);
-      setQueue((q) => q.slice(1));
-      void runChat(next);
-    }
-  }, [hydrated, busy, stopping, queue, queuePaused, runChat, sessionId]);
+    // 本轮收尾存档成功才能自动派发。等待期间允许用户移除队列，重开后始终交给用户核对。
+    if (queuePaused || !hydrated || preparing || busy || stopping || describing || !queue.length) return;
+    let active = true;
+    void latestSaveRef.current.then((ok) => {
+      if (!active || latestQueueRef.current !== queue || !hydratedRef.current || isSessionClosing(sessionId) || inFlightRef.current || stoppingRef.current) return;
+      if (!ok) {
+        setQueuePaused(true);
+        return;
+      }
+      void runChat(queue[0], true);
+    });
+    return () => { active = false; };
+  }, [hydrated, preparing, busy, stopping, describing, queue, queuePaused, runChat, sessionId]);
 
   /**
    * 护照交接的收件：**这个会话是被一张任务护照点名建出来的**，进来先把状态读进去。
@@ -1354,7 +1420,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                         </div>
                         <div className="border-t border-white/[0.06] my-1" />
                         <button
-                          disabled={busy || stopping || describing || panelBusy || queue.length > 0}
+                          disabled={preparing || busy || stopping || describing || panelBusy || (uk && queue.length > 0)}
                           onClick={() => {
                             setHeaderMenuOpen(false);
                             setEngine(engine === "uking" ? "claude" : "uking");
@@ -1638,7 +1704,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                 </div>
               );
             })}
-            {!busy && hydrated && <TurnRecovery gap={latestGap(items)}
+            {!busy && !preparing && hydrated && <TurnRecovery gap={latestGap(items)}
               draft={describing || input || pendingImages.length ? undefined : (text) => {
                 setInput(text);
                 inputRef.current?.focus();
@@ -1659,7 +1725,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                   <span key={i} className="inline-flex items-center gap-1 h-6 px-2 rounded-full bg-amber-500/[0.12] border border-amber-500/30 text-[11px] text-ink-1 max-w-[170px]">
                     {queuePaused ? (
                       <button type="button" className="truncate hover:underline disabled:opacity-50"
-                        disabled={!!input || busy || describing || pendingImages.length > 0}
+                        disabled={!!input || preparing || busy || describing || pendingImages.length > 0}
                         onClick={() => {
                           setInput(q);
                           setQueue((qq) => qq.filter((_, j) => j !== i));
@@ -1668,7 +1734,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                         {q}
                       </button>
                     ) : <span className="truncate">{q}</span>}
-                    <button onClick={() => setQueue((qq) => qq.filter((_, j) => j !== i))} className="text-ink-4 hover:text-ink-1 shrink-0"><X size={10} /></button>
+                    <button disabled={preparing} onClick={() => setQueue((qq) => qq.filter((_, j) => j !== i))} className="text-ink-4 hover:text-ink-1 shrink-0"><X size={10} /></button>
                   </span>
                 ))}
               </div>
@@ -1710,6 +1776,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
               onSend={() => void send()}
               onStop={stop}
               busy={busy}
+              disabled={preparing}
               textareaRef={inputRef}
               menu={composer.menu}
               onKeyDown={composer.onKeyDown}
@@ -1740,7 +1807,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                 </>
               }
               right={
-                items.length > 0 && !busy ? (
+                items.length > 0 && canClear ? (
                   <button
                     onClick={() => setItems([])}
                     title={t("清空对话（这个会话从头开始）")}

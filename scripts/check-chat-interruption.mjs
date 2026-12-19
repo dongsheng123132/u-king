@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // 用真实打包界面重放本地 Channel 事件。仅访问构建目录，不启动服务、运行工具或请求模型。
 import assert from "node:assert/strict";
-import { access } from "node:fs/promises";
+import { access, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
@@ -13,8 +14,8 @@ const errors = [];
 const editor = (page) => page.locator("textarea:visible").last();
 const recovery = (page) => page.getByTestId("turn-recovery");
 
-async function open(engine, options = {}) {
-  const page = await browser.newPage({ viewport: { width: 1080, height: 730 } });
+async function open(engine, options = {}, page) {
+  page ??= await browser.newPage({ viewport: { width: 1080, height: 730 }, serviceWorkers: "block" });
   page.setDefaultTimeout(10000);
   page.on("pageerror", (e) => errors.push(e.message));
   await page.route("**/*", (route) => {
@@ -23,20 +24,23 @@ async function open(engine, options = {}) {
     if (url.hostname !== "fixture.invalid" || !file.startsWith(dist + path.sep)) return route.abort();
     return route.fulfill({ path: file });
   });
-  await page.addInitScript(({ engine, missing, broken }) => {
+  await page.addInitScript(({ engine, missing, broken, archive }) => {
     const task = { id: "demo", name: "demo", dir: "D:/demo", tool: engine, order: 1,
       status: "idle", kind: "tool", last_opened_at: Date.now(), created_at: Date.now() };
     localStorage.setItem("uking.lang", "zh");
     if (!localStorage.getItem("fixture.started")) {
       localStorage.setItem("fixture.started", "1");
       localStorage.setItem("uking.lastChatEngine.demo", engine);
-      if (broken) localStorage.setItem("uking.chatpanel.demo-claude", "{");
+      if (broken) localStorage.setItem("uking.chatpanel.demo-claude", broken);
+      if (archive) localStorage.setItem("fixture.archive", archive);
     }
     window.turns = [];
     window.finished = 0;
     window.stops = 0;
     window.files = [];
     window.installs = 0;
+    window.archiveWrites = 0;
+    window.archiveReads = 0;
     window.addEventListener("uking:reply-finished", () => window.finished++);
     window.__TAURI_INTERNALS__ = {
       metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
@@ -53,13 +57,37 @@ async function open(engine, options = {}) {
           case "open_produced_file": case "generate_image": case "generate_image_edit":
             window.files.push([cmd, args.path]); return;
           case "chat_send": case "claude_send": case "codex_send":
+            await window.recordSend?.(args.messages);
             return new Promise((resolve) => window.turns.push({
-              cmd, task: args.taskId, text: args.prompt ?? args.messages.at(-1).content,
+              cmd, task: args.taskId, id: args.turnId, text: args.prompt ?? args.messages.at(-1).content,
               push: (event) => args.onEvent.onmessage(event), release: resolve,
             }));
-          case "chat_interrupt": case "claude_interrupt": case "codex_interrupt": window.stops++; return;
-          case "chat_archive_load": return JSON.parse(localStorage.getItem("fixture.archive") || "[]");
-          case "chat_archive_replace": localStorage.setItem("fixture.archive", JSON.stringify(args.items)); return;
+          case "chat_interrupt": case "claude_interrupt": case "codex_interrupt":
+            window.stops++;
+            window.stopTarget = { task: args.taskId, id: args.turnId };
+            return;
+          case "chat_archive_load":
+            window.archiveReads++;
+            return window.readArchive ? window.readArchive() : JSON.parse(localStorage.getItem("fixture.archive") || "[]");
+          case "chat_archive_replace": {
+            if (window.saveBlocked) throw new Error("demo save failed");
+            const last = args.items.findLast((row) => row.role === "user");
+            if (last?.gap?.status === "pending" && last.content === window.holdPending) {
+              window.pendingSnapshot = args.items;
+              await new Promise((resolve, reject) => {
+                window.releasePending = (ok) => {
+                  window.holdPending = window.releasePending = undefined;
+                  if (ok) resolve();
+                  else reject(new Error("demo pending save failed"));
+                };
+              });
+            }
+            if (window.writeArchive) await window.writeArchive(args.items);
+            else localStorage.setItem("fixture.archive", JSON.stringify(args.items));
+            window.archiveWrites++;
+            window.lastQueued = args.items.find((row) => row.queued)?.queued;
+            return;
+          }
           case "list_tasks": return [task];
           case "get_env": return { platform: "windows", home_dir: "D:/demo", installed: true };
           case "list_tools": return [{ id: "claude", name: "Claude Code", installed: !missing, action: "cli" }];
@@ -111,6 +139,125 @@ async function reload(page) {
   assert.equal(await page.evaluate(() => window.turns.length), 0);
 }
 
+async function checkPendingDispatch(accept) {
+  const page = await open("uking");
+  await send(page, "demo 首轮");
+  for (const text of ["demo 队首", "demo 队尾"]) {
+    await editor(page).fill(text);
+    await editor(page).press("Control+Enter");
+  }
+  await page.waitForFunction(() => window.lastQueued?.length === 2);
+  await page.evaluate(() => { window.holdPending = "demo 队首"; });
+  await finish(page, [{ kind: "delta", text: "demo 首轮完成" }], "ok");
+  await page.waitForFunction(() => !!window.releasePending);
+  const pending = await page.evaluate(() => JSON.parse(JSON.stringify(window.pendingSnapshot)));
+  assert.deepEqual(pending.at(-1), {
+    type: "text", role: "user", content: "demo 队首", gap: { status: "pending" }, queued: ["demo 队尾"],
+  });
+  assert.equal(pending[0].queued, undefined);
+  assert.deepEqual(await page.evaluate(() => window.lastQueued), ["demo 队首", "demo 队尾"]);
+  assert.equal(await page.evaluate(() => window.turns.length), 1);
+  await page.evaluate((ok) => window.releasePending(ok), accept);
+  if (!accept) {
+    await page.getByText(/未能保存这次对话/).waitFor();
+    await page.getByRole("button", { name: "demo 队尾" }).waitFor();
+    assert.equal(await page.getByTitle("清空对话（这个会话从头开始）").count(), 0);
+    assert.equal(await page.evaluate(() => window.turns.length), 1);
+    await page.getByRole("button", { name: "demo 队首" }).click();
+    await page.waitForFunction(() => window.lastQueued?.length === 1);
+    // 手动取回后再次提交也必须经过同一扇门。拒绝写入后保留输入，用户可以重试。
+    await page.evaluate(() => { window.holdPending = "demo 队首"; });
+    await editor(page).press("Control+Enter");
+    await page.waitForFunction(() => !!window.releasePending);
+    assert.equal(await page.evaluate(() => window.turns.length), 1);
+    await page.evaluate(() => window.releasePending(false));
+    await page.waitForFunction(() => [...document.querySelectorAll("textarea")].some((el) => el.value === "demo 队首"));
+    assert.equal(await page.evaluate(() => window.turns.length), 1);
+    await send(page, "demo 队首");
+  }
+  await page.waitForFunction(() => window.turns.length === 2);
+  assert.deepEqual(await page.evaluate(() => window.turns.map((turn) => turn.text)), ["demo 首轮", "demo 队首"]);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("fixture.archive"))), pending);
+  await reload(page);
+  await page.getByRole("button", { name: "demo 队尾" }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "demo 队首" }).count(), 0);
+  assert.equal(await page.evaluate(() => window.turns.length), 0);
+  await page.close();
+}
+
+// 真正终止本次启动的浏览器进程。存档走独立的临时文件，模拟桌面端 IPC 已确认的写入。
+async function checkCrashRecovery() {
+  const root = await mkdtemp(path.join(tmpdir(), "uking-chat-"));
+  const profile = path.join(root, "profile");
+  const archive = path.join(root, "demo.json");
+  const requests = [];
+  let context;
+  async function start() {
+    context = await chromium.launchPersistentContext(profile, {
+      channel: process.env.UKING_TEST_CHANNEL, headless: true, serviceWorkers: "block",
+      args: ["--disable-background-networking"], viewport: { width: 1080, height: 730 },
+    });
+    await context.exposeFunction("readArchive", async () => JSON.parse(await readFile(archive, "utf8")));
+    await context.exposeFunction("writeArchive", async (rows) => {
+      await writeFile(archive + ".tmp", JSON.stringify(rows));
+      await rename(archive + ".tmp", archive);
+    });
+    await context.exposeFunction("recordSend", (messages) => { requests.push(messages); });
+    return open("uking", {}, context.pages()[0]);
+  }
+  try {
+    await writeFile(archive, "[]");
+    const page = await start();
+    await send(page, "demo 写一次");
+    await page.evaluate(() => {
+      const { push } = window.turns[0];
+      push({ kind: "delta", text: "demo 已保存进度" });
+      push({ kind: "tool", name: "write_file", phase: "start", path: "demo.txt" });
+    });
+    for (const text of ["demo 待发一", "demo 待发二"]) {
+      await editor(page).fill(text);
+      await editor(page).press("Control+Enter");
+      await page.getByText(text, { exact: true }).waitFor();
+    }
+    await page.waitForFunction(() => window.lastQueued?.length === 2);
+    const before = await readFile(archive, "utf8");
+    assert.deepEqual(JSON.parse(before)[0].queued, ["demo 待发一", "demo 待发二"]);
+    assert.match(before, /demo 已保存进度/);
+    const cdp = await context.browser().newBrowserCDPSession();
+    const command = await cdp.send("Browser.getBrowserCommandLine");
+    assert.ok(command.arguments.includes("--user-data-dir=" + profile));
+    const { processInfo } = await cdp.send("SystemInfo.getProcessInfo");
+    const pid = processInfo.find((p) => p.type === "browser")?.id;
+    assert.ok(Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid);
+    const closed = context.waitForEvent("close", { timeout: 10000 });
+    process.kill(pid, "SIGKILL");
+    await closed;
+    const reopened = await start();
+    await recovery(reopened).waitFor();
+    await reopened.getByText("demo 已保存进度", { exact: true }).waitFor();
+    await reopened.getByText(/结果待核对.*demo\.txt/).waitFor();
+    await reopened.getByText("排队消息已暂停，点击放入输入框").waitFor();
+    await reopened.getByTestId("draft-progress-check").click();
+    const draft = await editor(reopened).inputValue();
+    assert.match(draft, /不要运行命令/);
+    assert.equal(requests.length, 1);
+    assert.equal(await reopened.evaluate(() => window.archiveWrites), 0);
+    assert.equal(await readFile(archive, "utf8"), before);
+    // 主动发送核对草稿也不能附带未发送队列，核对结束后仍须逐条取回。
+    await send(reopened, draft);
+    assert.doesNotMatch(JSON.stringify(requests[1]), /demo 待发/);
+    await finish(reopened, [{ kind: "delta", text: "demo 已核对" }], "ok");
+    await reopened.getByRole("button", { name: "demo 待发二" }).click();
+    assert.equal(await editor(reopened).inputValue(), "demo 待发二");
+    await reopened.getByRole("button", { name: "demo 待发一" }).waitFor();
+    assert.equal(requests.length, 2);
+    console.log("passed isolated browser kill, restart, saved progress and paused queue without replay");
+  } finally {
+    await context?.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
 try {
   const panel = await open("claude");
   await send(panel, "demo 写文件");
@@ -135,7 +282,12 @@ try {
   await finish(panel, [], null);
   assert.match(await recovery(panel).innerText(), /已中断/);
   assert.equal(await panel.evaluate(() => window.stops), 1);
+  assert.equal(await panel.evaluate(() => {
+    const turn = window.turns[0];
+    return !!turn.id && window.stopTarget.id === turn.id && window.stopTarget.task === turn.task;
+  }), true);
   await send(panel, "demo 继续");
+  assert.equal(await panel.evaluate(() => window.turns[0].id !== window.turns[1].id), true);
   await panel.evaluate(() => {
     window.turns[0].push({ kind: "text", text: "demo stale" });
     window.turns[0].push({ kind: "done", status: "error" });
@@ -205,6 +357,9 @@ try {
     assert.ok((await recovery(codex).innerText()).includes(expected));
   }
   await codex.getByText("结果待核对", { exact: true }).waitFor();
+  await send(codex, "demo 工具未收尾");
+  await finish(codex, [{ kind: "tool_start", id: "demo", name: "Write" }], "incomplete");
+  assert.match(await recovery(codex).innerText(), /上轮未完成/);
   await send(codex, "demo Channel");
   await finish(codex, [{ kind: "text", text: "demo 无结束事件" }], null);
   assert.match(await recovery(codex).innerText(), /尚未收到上轮结束的确认/);
@@ -267,12 +422,58 @@ try {
   await lite.close();
   console.log("passed lite paused and normal queues, partial tool output and reload");
 
-  const empty = await open("claude", { missing: true, broken: true });
+  const blocked = await open("uking");
+  await send(blocked, "demo 首条");
+  await editor(blocked).fill("demo 不自动发送");
+  await editor(blocked).press("Control+Enter");
+  await blocked.waitForFunction(() => window.lastQueued?.length === 1);
+  await blocked.evaluate(() => { window.saveBlocked = true; });
+  await finish(blocked, [{ kind: "delta", text: "demo 完成" }], "ok");
+  await blocked.getByText(/未能保存这次对话/).waitFor();
+  await blocked.getByText("排队消息已暂停，点击放入输入框").waitFor();
+  assert.equal(await blocked.evaluate(() => window.turns.length), 1);
+  await reload(blocked);
+  await blocked.getByRole("button", { name: "demo 不自动发送" }).waitFor();
+  await blocked.close();
+  console.log("passed failed final save, paused dispatch and restart");
+  await checkPendingDispatch(true);
+  await checkPendingDispatch(false);
+  console.log("passed delayed and failed pending saves before automatic and manual dispatch");
+
+  // 上轮成功与下一条出队之间关窗，存档里没有 gap，也必须停下来。
+  const ready = await open("uking", { archive: JSON.stringify([
+    { type: "text", role: "user", content: "demo 上轮", queued: ["demo 未确认"] },
+    { type: "text", role: "assistant", content: "demo 完成" },
+  ]) });
+  await ready.getByRole("button", { name: "demo 未确认" }).click();
+  assert.equal(await editor(ready).inputValue(), "demo 未确认");
+  await ready.waitForFunction(() => window.archiveWrites === 1 && !window.lastQueued);
+  await ready.reload();
+  await ready.getByTestId("resume-session").click();
+  await ready.getByText("demo 完成", { exact: true }).waitFor();
+  assert.equal(await ready.getByText("demo 未确认").count(), 0);
+  assert.equal(await ready.evaluate(() => window.turns.length + window.archiveWrites), 0);
+  await ready.close();
+
+  const empty = await open("claude", { missing: true, broken: "{" });
   await empty.getByText(/未能保存这次对话/).waitFor();
   await empty.getByRole("button", { name: "先用内置轻助手直接聊" }).waitFor();
   assert.equal(await empty.evaluate(() => localStorage.getItem("uking.chatpanel.demo-claude")), "{");
   assert.equal(await empty.evaluate(() => window.installs + window.turns.length), 0);
   await empty.close();
+  const malformed = await open("claude", { broken: "[{}]" });
+  await malformed.getByText(/未能保存这次对话/).waitFor();
+  assert.equal(await malformed.evaluate(() => localStorage.getItem("uking.chatpanel.demo-claude")), "[{}]");
+  await malformed.close();
+  const invalidLite = await open("uking", { archive: "[null]" });
+  await invalidLite.waitForFunction(() => window.archiveReads === 2);
+  await editor(invalidLite).fill("demo 保留草稿");
+  await editor(invalidLite).press("Control+Enter");
+  await invalidLite.waitForFunction(() => window.archiveReads === 4);
+  assert.equal(await editor(invalidLite).inputValue(), "demo 保留草稿");
+  assert.equal(await invalidLite.evaluate(() => window.turns.length + window.archiveWrites), 0);
+  await invalidLite.close();
+  await checkCrashRecovery();
   assert.deepEqual(errors, []);
   console.log("passed malformed archive protection and explicit engine choice");
 } finally {

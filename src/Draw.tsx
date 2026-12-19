@@ -31,6 +31,9 @@ import { Lightbox } from "./components/Lightbox";
 import { ModelMenu } from "./components/ModelMenu";
 import { classifyError } from "./lib/errorKind";
 import { useI18n } from "./i18n";
+import { createTauriActionClient } from "./generated/action-client";
+
+const callAction = createTauriActionClient(invoke, { surface: "desktop" });
 
 /** 翻译函数类型（模块级 helper 里透传，组件内用 useI18n 拿）。 */
 type TFn = (zh: string, vars?: Record<string, string | number>) => string;
@@ -54,6 +57,7 @@ type DrawItem = {
   temporary?: boolean;
   revised?: string | null;
   error?: string | null;
+  retry_token?: string | null;
   ts: number;
 };
 
@@ -64,6 +68,7 @@ const MAX_REFS = 4;
 
 const drawState: {
   busy: boolean;
+  downloadingId: number | null;
   revision: number;
   pendingPrompt: string;
   pendingRefs: string[];
@@ -80,6 +85,7 @@ const drawState: {
   customRoute: boolean;
 } = {
   busy: false,
+  downloadingId: null,
   revision: 0,
   pendingPrompt: "",
   pendingRefs: [],
@@ -296,6 +302,11 @@ async function runGenerate(onToast: (s: string) => void, t: TFn) {
     }
   } catch (e) {
     const msg = String(e);
+    if (msg.includes("服务已返回结果，但图片未能完整下载")) {
+      // 下载中断已经记入作图历史，避免误报出图失败或建议再次付费生成。
+      onToast(t("图片下载未完成，请查看作图记录。"));
+      return;
+    }
     // 余额/Key/网络/服务端过载/安全审核都不是 bug —— 别污染 bug 仓库，给人话。
     // 判据下沉到 lib/errorKind.ts（原来这里和 Video.tsx 各有一份正则，漏的是同一批）。
     const { actionable, hint } = classifyError(msg);
@@ -317,6 +328,36 @@ async function runGenerate(onToast: (s: string) => void, t: TFn) {
     drawState.busy = false;
     drawState.pendingPrompt = "";
     drawState.pendingRefs = [];
+    drawState.revision++;
+    notify();
+  }
+}
+
+/** 文生图和改图共用原记录。下载地址和账号校验留在本次运行的后端。 */
+async function retryDownload(it: DrawItem, onToast: (s: string) => void, t: TFn) {
+  if (!it.retry_token || it.src || drawState.downloadingId !== null) return;
+  drawState.downloadingId = it.id;
+  notify();
+  try {
+    const response = await callAction("runtime.creator.image.retry_download", {
+      id: it.id, retry_token: it.retry_token,
+    }, { confirmed: true });
+    if (!response.ok) {
+      onToast(t(response.error.message || "原图未能完整下载，请稍后重试。"));
+    } else if (response.result.id !== it.id) {
+      onToast(t("作图记录已变化，请刷新后重试。"));
+    } else if (response.result.status === "saved") {
+      onToast(t("原图已存入作图记录。"));
+    } else if (response.result.status === "temporary") {
+      onToast(t("已找回原图，请在关闭应用前另存。"));
+    } else {
+      onToast(t("原图未能完整下载，请稍后重试。"));
+    }
+  } catch {
+    onToast(t("原图未能完整下载，请稍后重试。"));
+  } finally {
+    // 切页回来也要看到结果。失败时重读可用性，让已失效的入口退场。
+    drawState.downloadingId = null;
     drawState.revision++;
     notify();
   }
@@ -420,12 +461,13 @@ export function Draw({
     };
   }, []);
 
-  const { busy, pendingPrompt, pendingRefs, prompt, model, size, quality, refs } = drawState;
+  const { busy, downloadingId, pendingPrompt, pendingRefs, prompt, model, size, quality, refs } = drawState;
 
-  // 新内容出现时滚到底（对话框习惯）
+  // 只在新增记录时滚到底，补下载旧图时保留用户的位置。
+  const newestId = items[0]?.id;
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
-  }, [items, busy]);
+  }, [newestId, busy]);
 
   // 出图中每秒计时：慢图（文字多的海报要 2~4 分钟）显示「已等待 1:23」，避免误以为卡死
   const [elapsed, setElapsed] = useState(0);
@@ -547,7 +589,7 @@ export function Draw({
           {deviceKey?.key && <CopyKey apiKey={deviceKey.key} onToast={onToast} />}
           {items.length > 0 && (
             <button
-              disabled={busy || clearing || refreshing || historyFailed || exportingId !== null}
+              disabled={busy || clearing || refreshing || historyFailed || exportingId !== null || downloadingId !== null}
               onClick={async () => {
                 setClearing(true);
                 try {
@@ -703,6 +745,23 @@ export function Draw({
                         {t("改写：")}{it.revised}
                       </p>
                     )}
+                  </div>
+                </div>
+              ) : it.retry_token ? (
+                <div className="max-w-[78%] min-w-0 space-y-2 rounded-2xl rounded-bl-sm bg-bg-2 border border-white/[0.06] px-3.5 py-2.5 text-[12px] text-ink-2">
+                  <p>{t("图片已生成，下载中断了。请尽快下载原图，关闭应用后链接会失效。")}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-action-id="runtime.creator.image.retry_download"
+                      onClick={() => void retryDownload(it, onToast, t)}
+                      disabled={downloadingId !== null || refreshing || clearing || historyFailed}
+                      className="inline-flex items-center gap-1.5 px-3 h-8 rounded-lg border border-accent/30 text-accent bg-accent/[0.06] hover:bg-accent/[0.12] disabled:opacity-60"
+                    >
+                      {downloadingId === it.id ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                      {downloadingId === it.id ? t("正在下载原图…") : t("只下载原图")}
+                    </button>
+                    <span className="text-ink-3">{t("不会重新生成图片。")}</span>
                   </div>
                 </div>
               ) : (

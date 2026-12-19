@@ -5830,6 +5830,8 @@ fn persist_python_scripts_path(on_log: &(dyn Fn(&str, &str) + Send + Sync)) {
 /// 修「无法加载 claude.ps1，因为在此系统上禁止运行脚本」这个 npm-on-PowerShell 通病。
 #[cfg(windows)]
 fn ensure_powershell_policy(on_log: &(dyn Fn(&str, &str) + Send + Sync)) {
+    // CurrentUser 不受 HOME 重定向约束，测试安装不能改登录用户的真实策略。
+    if sandboxed() { return; }
     let ps = "if ((Get-ExecutionPolicy -Scope CurrentUser) -notin @('RemoteSigned','Unrestricted','Bypass')) { Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force }";
     match run_capture_raw("powershell", &["-NoProfile", "-NonInteractive", "-Command", ps], None) {
         Ok((0, _)) => on_log("out", "已放开 PowerShell 脚本运行限制（CurrentUser RemoteSigned）"),
@@ -5948,6 +5950,10 @@ pub fn env_precheck_and_fix() -> serde_json::Value {
             if !std::path::Path::new(&p).exists() {
                 issues.push(format!("Windows 自带组件缺失：{p}（系统本身异常，建议系统修复/重装）"));
             }
+        }
+        if sandboxed() {
+            return serde_json::json!({ "ok": issues.is_empty(), "issues": issues, "fixed": fixed,
+                "warnings": [], "repairable": [] });
         }
         // PATH 是否含 System32；缺则追加到用户级 PATH（SetEnvironmentVariable 自带广播）
         let ps = "$sys=Join-Path $env:SystemRoot 'System32'; \

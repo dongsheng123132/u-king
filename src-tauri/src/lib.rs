@@ -1526,6 +1526,30 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
                 Ok(serde_json::json!({ "tools": action_json(items)? }))
             },
         ),
+        actions::write(
+            actions::CREATOR_IMAGE_RETRY_DOWNLOAD,
+            "Download an existing image again",
+            "Retrieve a generated image in the same running app using its history id and short-lived retry token. Never submits a generation request. Requires the original account and provider.",
+            195_000,
+            "required",
+            serde_json::json!({
+                "id": { "type": "integer", "minimum": 1 },
+                "retry_token": { "type": "string", "description": "Current retry token from this image history item." }
+            }),
+            &["id", "retry_token"],
+            &["id", "status"],
+            |_, input, _| {
+                let id = input["id"].as_i64().ok_or("invalid_input: id")?;
+                let token = input["retry_token"].as_str().ok_or("invalid_input: retry_token")?;
+                let status = draw::retry_download(
+                    id, token,
+                    || providers::current_image_owner(&device::device_key_offline()?),
+                    providers::retry_image_download,
+                )?;
+                Ok(serde_json::json!({"id": id, "status": status}))
+            },
+            None,
+        ),
         // 按次收费的出片只有这一条提交入口。`action_parity_call` 会把其 execution_id
         // 送进 run_video_generation，落为服务端 idempotency_key；重试不会重复扣费。
         actions::with_progress(actions::write(
@@ -3779,6 +3803,34 @@ mod device_wallet_sync_tests {
 mod action_parity_adapter_tests {
     use super::*;
 
+    #[test]
+    fn image_recovery_requires_confirmation_rejects_urls_and_does_not_generate() {
+        use serde_json::json;
+        let _sb = crate::testsandbox::enter("demo-retry-action", &[]);
+        let result = providers::ImageResult {
+            b64: None, url: Some("https://example.com/demo?sig=private".into()),
+            download_owner: Some("user1".into()), model: "actual".into(),
+            revised_prompt: Some("demo".into()), fallback_from: None,
+        };
+        let error = record_image(Ok(result), "demo", "requested", "1x1").err().unwrap();
+        assert!(error.contains("未能完整下载") && !error.contains("private"));
+        let items = draw::list_draw_history().unwrap();
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.model, "actual");
+        let token = item.retry_token.as_deref().unwrap();
+        let call = |input| actions::run(actions::CREATOR_IMAGE_RETRY_DOWNLOAD, input).unwrap_err();
+        assert!(call(json!({"id":item.id,"retry_token":token})).contains("confirmation_required"));
+        for arg in ["url", "prompt", "images"] {
+            let mut input = json!({"id":item.id, "retry_token":token, "confirm":true});
+            input[arg] = json!("demo");
+            assert!(call(input).contains("invalid_input"));
+        }
+        assert!(call(json!({"id":item.id, "retry_token":"stale", "confirm":true})).contains("失效"));
+        assert_eq!(draw::list_draw_history().unwrap().len(), 1);
+        draw::clear_draw_history(vec![item.id]).unwrap();
+    }
+
     /// **回归（0.9.99）**：契约对外声明的 `targets` 必须覆盖后端真会配的全部工具。
     ///
     /// 2026-08-03 上架 pi/qwen/crush/opencode 之后，后端分派表有 8 个、
@@ -4732,18 +4784,37 @@ fn report_bug(kind: String, summary: String, detail: String) {
     report::report_bug(&kind, &summary, &detail);
 }
 
-/// 把「拿到结果但只有 url、b64 下载失败」归一成清晰可操作的错误。
-/// 背景（2026-06-22 Mac 裸网实测）：seedream/wanx 出图存字节 TOS / 阿里 OSS 的新加坡 CDN
-/// （`ark-...ap-southeast-1...volces.com`），国内裸网 TLS 直接 reset（curl 35）→ ensure_b64 下载空。
-/// 2026-10-19 事实已变：出图 URL 现在一律被网关改写成自家 /media/x/ 签名地址（media_url.go），
-/// 下载失败不再是「客户连不上境外图床」，而几乎总是「图刚生成、服务端中转还在慢慢回源」。
-/// 所以这里不再劝客户换模型（换了也一样），只说稍等重试——下载超时本身也已放宽到 180s。
-fn require_image_b64(r: Result<providers::ImageResult, String>) -> Result<providers::ImageResult, String> {
-    match r {
-        Ok(img) if img.b64.is_some() => Ok(img),
-        Ok(_) => Err("服务已返回结果，但图片未能完整下载。请先检查服务商的历史记录，重新生成可能再次计费。".into()),
-        Err(e) => Err(e),
+/// 文生图和图生图共享同一份历史。生成完成但未拿到原图时，保留实际模型和下载机会。
+fn record_image(
+    result: Result<providers::ImageResult, String>,
+    prompt: &str,
+    model: &str,
+    size: &str,
+) -> Result<providers::ImageResult, String> {
+    let mut image = match result {
+        Ok(img) => img,
+        Err(error) => {
+            let _ = draw::save_record(prompt, model, size, None, None, Some(&error));
+            return Err(error);
+        }
+    };
+    let revised = image.revised_prompt.as_deref();
+    if image.b64.is_none() {
+        let error =
+            "服务已返回结果，但图片未能完整下载。请先检查服务商的历史记录，重新生成可能再次计费。";
+        let download = image.url.take().zip(image.download_owner.take());
+        let _ = draw::save_missing_image(prompt, &image.model, size, revised, error, download);
+        return Err(error.into());
     }
+    let _ = draw::save_record(
+        prompt,
+        &image.model,
+        size,
+        image.b64.as_deref(),
+        revised,
+        None,
+    );
+    Ok(image)
 }
 
 #[tauri::command]
@@ -4768,12 +4839,8 @@ fn generate_image_core(
     let key = device::device_key_offline()?;
     let model = model.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "gpt-image-2.6-1k".into());
     let size = size.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1024x1024".into());
-    let r = require_image_b64(providers::generate_image(&key, &prompt, &model, &size, quality.as_deref()));
-    match &r {
-        Ok(img) => { let _ = draw::save_record(&prompt, &img.model, &size, img.b64.as_deref(), img.revised_prompt.as_deref(), None); }
-        Err(e) => { let _ = draw::save_record(&prompt, &model, &size, None, None, Some(e)); }
-    }
-    r
+    let result = providers::generate_image(&key, &prompt, &model, &size, quality.as_deref());
+    record_image(result, &prompt, &model, &size)
 }
 
 /// AI 图生图 / 图片编辑：带参考图调虾盘云 edits 端点。images 为 base64（可带 data: 前缀）。
@@ -4788,18 +4855,8 @@ async fn generate_image_edit(
         let key = device::device_key_offline()?;
         let model = model.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "gpt-image-2.6-1k".into());
         let size = size.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1024x1024".into());
-        let r = require_image_b64(providers::generate_image_edit(&key, &prompt, &model, &size, &images));
-        // 成功/失败都落历史（与文生图一致）。出图本体落 png，历史只留文件名。
-        // 用 img.model（实际出图模型）：安全兜底换了 Seedream 时历史如实显示 seedream-4-0。
-        match &r {
-            Ok(img) => {
-                let _ = draw::save_record(&prompt, &img.model, &size, img.b64.as_deref(), img.revised_prompt.as_deref(), None);
-            }
-            Err(e) => {
-                let _ = draw::save_record(&prompt, &model, &size, None, None, Some(e));
-            }
-        }
-        r
+        let result = providers::generate_image_edit(&key, &prompt, &model, &size, &images);
+        record_image(result, &prompt, &model, &size)
     })
     .await
     .map_err(|e| format!("图生图任务异常: {e}"))?

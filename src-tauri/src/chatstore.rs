@@ -83,6 +83,21 @@ fn archived_dir(chats: &Directory, create: bool) -> io::Result<Directory> {
     chats.child(OsStr::new("archived"), create)
 }
 
+// 残缺行不能静默消失。加载与写入共用校验，避免旧页面的定时保存覆盖损坏的档案。
+fn parse_lines(raw: &str) -> impl Iterator<Item = io::Result<serde_json::Value>> + '_ {
+    raw.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(i, line)| {
+            serde_json::from_str(line).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("聊天存档第 {} 行不完整，已保留原文件", i + 1),
+                )
+            })
+        })
+}
+
 fn save(session_id: &str, items: &[serde_json::Value], append: bool) -> io::Result<()> {
     let name = filename(session_id)?;
     let (_guard, chats) = lock_chats_create()?;
@@ -93,12 +108,16 @@ fn save(session_id: &str, items: &[serde_json::Value], append: bool) -> io::Resu
     }
     let mut data = Vec::new();
     if let Some(file) = open_file(&chats, &name)? {
+        if append && file.metadata()?.len() > MAX_ARCHIVE_BYTES {
+            return Err(io::Error::other("这个会话的存档已到大小上限，请新建一个会话继续"));
+        }
+        let mut old = String::new();
+        (&file).read_to_string(&mut old)?;
+        for line in parse_lines(&old) { line?; }
         if append {
-            file.take(MAX_ARCHIVE_BYTES + 1).read_to_end(&mut data)?;
-            if data.len() as u64 > MAX_ARCHIVE_BYTES {
-                return Err(io::Error::other(
-                    "这个会话的存档已到大小上限，请新建一个会话继续",
-                ));
+            data = old.into_bytes();
+            if !data.is_empty() && !data.ends_with(b"\n") {
+                data.push(b'\n');
             }
         }
     }
@@ -132,10 +151,7 @@ pub fn chat_archive_load(session_id: String) -> Result<Vec<serde_json::Value>, S
                 file.read_to_string(&mut raw)?;
             }
         }
-        Ok(raw
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect())
+        parse_lines(&raw).collect()
     };
     load().map_err(|e| format!("读取聊天存档失败：{e}"))
 }
@@ -442,6 +458,29 @@ mod tests {
         assert!(archive_path("有中文").is_none()); // 非 ASCII
         assert!(archive_path("a\\b").is_none()); // 反斜杠
         assert!(archive_path(&"x".repeat(121)).is_none()); // 超长
+    }
+
+    #[test]
+    fn damaged_line_is_reported_without_rewriting_history() {
+        crate::testsandbox::with_sandbox("demo-chat-damaged", &["chats"], |root| {
+            let path = root.join("chats/demo.jsonl");
+            let damaged = b"{}\n{\"demo\":\n{}\n";
+            std::fs::write(&path, damaged).unwrap();
+            let err = chat_archive_load("demo".into()).unwrap_err();
+            assert!(err.contains("第 2 行") && !err.contains("demo"));
+            assert!(chat_archive_replace("demo".into(), vec![]).is_err());
+            assert!(chat_archive_append("demo".into(), vec![serde_json::json!({})]).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
+            // IgnoredAny 允许不成对的 Unicode 转义。必须与读取路径同样严格。
+            let invalid = br#"{"text":"\uD800"}"#;
+            std::fs::write(&path, invalid).unwrap();
+            assert!(chat_archive_load("demo".into()).is_err());
+            assert!(chat_archive_replace("demo".into(), vec![]).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), invalid);
+            std::fs::write(&path, b"{}").unwrap();
+            chat_archive_append("demo".into(), vec![serde_json::json!({})]).unwrap();
+            assert_eq!(chat_archive_load("demo".into()).unwrap().len(), 2);
+        });
     }
 
     #[test]

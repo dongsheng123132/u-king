@@ -1022,6 +1022,68 @@
         },
         {
           "surface": "cli",
+          "target": "cli:action run runtime.creator.image.retry_download --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_creator_image_retry_download"
+        }
+      ],
+      "description": "Retrieve a generated image in the same running app using its history id and short-lived retry token. Never submits a generation request. Requires the original account and provider.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "always",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 195000
+      },
+      "id": "runtime.creator.image.retry_download",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "id": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_token": {
+            "description": "Current retry token from this image history item.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "retry_token"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "id",
+          "status"
+        ],
+        "type": "object"
+      },
+      "title": "Download an existing image again"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "desktop",
+          "target": "tauri:command/action_run"
+        },
+        {
+          "surface": "cli",
           "target": "cli:action run runtime.creator.video.submit --json --no-input"
         },
         {

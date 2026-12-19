@@ -8,9 +8,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// 一条作图记录（成功有 file，失败有 error）。前端 DrawItem 的持久化镜像。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DrawRecord {
     pub id: i64,
     pub prompt: String,
@@ -35,6 +36,8 @@ pub struct DrawItemOut {
     pub size: String,
     pub src: Option<String>,
     pub temporary: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_token: Option<String>,
     pub revised: Option<String>,
     pub error: Option<String>,
     pub ts: i64,
@@ -48,8 +51,38 @@ struct HistoryFile {
 
 const MAX_ITEMS: usize = 30;
 
-// 串行修改历史。持久化失败的图片只留在本次进程中，仍可通过原有下载入口另存。
-static TEMPORARY: std::sync::Mutex<Vec<(DrawRecord, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+// 短时链接仅存在于生成它的进程内。历史文件、前端和动作调用都不持有 URL。
+const DOWNLOAD_TTL: Duration = Duration::from_secs(15 * 60);
+const EXPIRED: &str = "原图下载链接已失效，请查看服务商的历史记录。";
+const CHANGED: &str = "作图记录已变化，请刷新后重试。";
+const WRONG_OWNER: &str = "请切回生成原图时的账号和作图服务。";
+const INCOMPLETE: &str = "原图未能完整下载，请稍后重试。";
+
+struct Pending {
+    record: DrawRecord,
+    url: String,
+    owner: String,
+    token: String,
+    created: Instant,
+    downloading: bool,
+}
+
+struct Memory {
+    temporary: Vec<(DrawRecord, Vec<u8>)>,
+    pending: Vec<Pending>,
+}
+
+// 持久化、清空和下载结果写回共用一把锁，网络传输期间不持锁。
+static MEMORY: std::sync::Mutex<Memory> = std::sync::Mutex::new(Memory {
+    temporary: Vec::new(),
+    pending: Vec::new(),
+});
+
+fn memory() -> std::sync::MutexGuard<'static, Memory> {
+    let mut m = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    m.pending.retain(|p| p.created.elapsed() < DOWNLOAD_TTL);
+    m
+}
 
 fn draw_dir() -> PathBuf {
     crate::installer::uking_home().join("draw")
@@ -89,14 +122,22 @@ fn persist(
     if let (Some(data), Some(path)) = (bytes, image_path(record)) {
         crate::fs::atomic::atomic_write_owner_only(&path, data)?;
     }
-    history.items.insert(0, record.clone());
+    if let Some(old) = history.items.iter_mut().find(|r| r.id == record.id) {
+        *old = record.clone();
+    } else {
+        history.items.insert(0, record.clone());
+    }
     let expired = history.items.split_off(history.items.len().min(MAX_ITEMS));
     history.version = 1;
     let index = serde_json::to_vec_pretty(history).map_err(|e| e.to_string())?;
     if let Err(error) = crate::fs::atomic::atomic_write_owner_only(&history_path(), &index) {
         // 索引未接纳新图时清理本轮新文件。若写入成功但回读失败则保守保留。
         if let (Some(path), Ok(current)) = (image_path(record), read_file()) {
-            if !current.items.iter().any(|r| r.id == record.id) {
+            if !current
+                .items
+                .iter()
+                .any(|r| r.id == record.id && r.file.is_some())
+            {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -119,8 +160,32 @@ pub fn save_record(
     revised: Option<&str>,
     error: Option<&str>,
 ) -> Result<i64, String> {
+    store_record(prompt, model, size, b64, revised, error, None)
+}
+
+pub(crate) fn save_missing_image(
+    prompt: &str,
+    model: &str,
+    size: &str,
+    revised: Option<&str>,
+    error: &str,
+    download: Option<(String, String)>,
+) -> Result<i64, String> {
+    store_record(prompt, model, size, None, revised, Some(error), download)
+}
+
+fn store_record(
+    prompt: &str,
+    model: &str,
+    size: &str,
+    b64: Option<&str>,
+    revised: Option<&str>,
+    error: Option<&str>,
+    download: Option<(String, String)>,
+) -> Result<i64, String> {
     let bytes = b64.filter(|s| !s.is_empty()).map(b64_decode).transpose()?;
-    let mut temporary = TEMPORARY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = memory();
+    let temporary = &mut state.temporary;
     let mut disk = read_file();
     let mut id = now_ms();
     while temporary.iter().any(|(r, _)| r.id == id)
@@ -151,6 +216,21 @@ pub fn save_record(
         };
         temporary.insert(0, (record, data));
         temporary.truncate(MAX_ITEMS);
+    } else if let Ok(history) = disk {
+        state.pending.retain(|p| history.items.contains(&p.record));
+        if let Some((url, owner)) = download {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let revision = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let token = format!("{id}-{revision}");
+            state.pending.push(Pending {
+                record,
+                url,
+                owner,
+                token,
+                created: Instant::now(),
+                downloading: false,
+            });
+        }
     }
     Ok(id)
 }
@@ -175,7 +255,8 @@ pub fn detect_image_format(b: &[u8]) -> Option<(&'static str, &'static str)> {
 /// 历史文件若已损坏（不是有效图片），不返回坏 data URL，直接转成清晰错误提示避免前端空白与无效下载。
 #[tauri::command]
 pub fn list_draw_history() -> Result<Vec<DrawItemOut>, String> {
-    let temporary = TEMPORARY.lock().unwrap_or_else(|e| e.into_inner());
+    let state = memory();
+    let temporary = &state.temporary;
     let mut records = match read_file() {
         Ok(f) => f.items,
         Err(e) if temporary.is_empty() => return Err(e),
@@ -186,10 +267,23 @@ pub fn list_draw_history() -> Result<Vec<DrawItemOut>, String> {
     for (record, bytes) in temporary.iter() {
         items.push(history_item(record.clone(), Some(bytes), true));
     }
-    drop(temporary);
-    for record in records {
+    let records: Vec<_> = records
+        .into_iter()
+        .map(|r| {
+            let token = state
+                .pending
+                .iter()
+                .find(|p| p.record == r)
+                .map(|p| p.token.clone());
+            (r, token)
+        })
+        .collect();
+    drop(state);
+    for (record, token) in records {
         let bytes = image_path(&record).and_then(|p| std::fs::read(p).ok());
-        items.push(history_item(record, bytes.as_deref(), false));
+        let mut item = history_item(record, bytes.as_deref(), false);
+        item.retry_token = token;
+        items.push(item);
     }
     items.sort_by_key(|r| std::cmp::Reverse(r.ts));
     Ok(items)
@@ -211,14 +305,78 @@ fn history_item(r: DrawRecord, data: Option<&[u8]>, temporary: bool) -> DrawItem
         size: r.size,
         src,
         temporary,
+        retry_token: None,
         revised: r.revised,
         error,
         ts: r.ts,
     }
 }
 
+/// 只重取这张图。下载前、写回前均校验身份和原记录，清空或淘汰后的结果不能复活。
+pub(crate) fn retry_download(
+    id: i64,
+    token: &str,
+    current_owner: impl Fn() -> Result<String, String>,
+    fetch: impl FnOnce(&str) -> Result<Vec<u8>, u16>,
+) -> Result<&'static str, String> {
+    let matches = |p: &Pending| p.record.id == id && p.token == token;
+    let check = |p: &Pending| -> Result<HistoryFile, String> {
+        let history = read_file()?;
+        if !history.items.contains(&p.record) || draw_dir().join(format!("{id}.png")).exists() {
+            return Err(CHANGED.into());
+        }
+        Ok(history)
+    };
+    let owner = || current_owner().map_err(|_| WRONG_OWNER.to_owned());
+    let (url, expected) = {
+        let mut state = memory();
+        let pending = state
+            .pending
+            .iter_mut()
+            .find(|p| matches(p))
+            .ok_or(EXPIRED)?;
+        if pending.downloading {
+            return Err("这张原图正在下载，请稍候。".into());
+        }
+        check(pending)?;
+        if owner()? != pending.owner {
+            return Err(WRONG_OWNER.into());
+        }
+        pending.downloading = true;
+        (pending.url.clone(), pending.owner.clone())
+    };
+    let result = fetch(&url);
+    let mut state = memory();
+    let index = state.pending.iter().position(matches).ok_or(EXPIRED)?;
+    let pending = &mut state.pending[index];
+    pending.downloading = false;
+    let data = match result {
+        Ok(bytes) if detect_image_format(&bytes).is_some() => bytes,
+        Err(401 | 403 | 410) => {
+            state.pending.remove(index);
+            return Err(EXPIRED.into());
+        }
+        _ => return Err(INCOMPLETE.into()),
+    };
+    if owner()? != expected {
+        return Err(WRONG_OWNER.into());
+    }
+    let mut history = check(pending)?;
+    let mut record = pending.record.clone();
+    record.file = Some(format!("{id}.png"));
+    record.error = None;
+    state.pending.remove(index);
+    if persist(&mut history, &record, Some(&data)).is_err() {
+        state.temporary.insert(0, (record, data));
+        state.temporary.truncate(MAX_ITEMS);
+        return Ok("temporary");
+    }
+    Ok("saved")
+}
+
 pub fn export_bytes(id: i64) -> Result<Vec<u8>, String> {
-    let temporary = TEMPORARY.lock().unwrap_or_else(|e| e.into_inner());
+    let state = memory();
+    let temporary = &state.temporary;
     if let Some((_, bytes)) = temporary.iter().find(|(r, _)| r.id == id) {
         return Ok(bytes.clone());
     }
@@ -233,7 +391,8 @@ pub fn export_bytes(id: i64) -> Result<Vec<u8>, String> {
 
 #[tauri::command]
 pub fn clear_draw_history(mut expected_ids: Vec<i64>) -> Result<(), String> {
-    let mut temporary = TEMPORARY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = memory();
+    let temporary = &mut state.temporary;
     let history = read_file()?;
     // 前端读历史后可能又有图片完成。只允许清空当前页面已经看过的那批记录。
     let mut current: Vec<_> = history
@@ -262,6 +421,7 @@ pub fn clear_draw_history(mut expected_ids: Vec<i64>) -> Result<(), String> {
         }
     }
     temporary.clear();
+    state.pending.clear();
     Ok(())
 }
 
@@ -323,6 +483,124 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn missing() -> (i64, String) {
+        let id = save_missing_image(
+            "demo",
+            "demo",
+            "1x1",
+            Some("revised"),
+            INCOMPLETE,
+            Some((
+                "https://example.com/demo?sig=private".into(),
+                "user1".into(),
+            )),
+        )
+        .unwrap();
+        let items = list_draw_history().unwrap();
+        let item = items.iter().find(|i| i.id == id).unwrap();
+        let token = item.retry_token.clone().unwrap();
+        let disk = std::fs::read_to_string(history_path()).unwrap();
+        for raw in [disk, serde_json::to_string(item).unwrap()] {
+            assert!(!raw.contains("private") && !raw.contains("user1"));
+        }
+        (id, token)
+    }
+
+    #[test]
+    fn retry_only_updates_the_original_and_rejects_duplicate_or_stale_calls() {
+        let _sb = crate::testsandbox::enter("demo-original-image", &[]);
+        let (id, token) = missing();
+        let owner = || Ok("user1".to_string());
+        let other = || Ok("user2".to_string());
+        let no_fetch = |_: &str| panic!("不应请求下载");
+        let gif = b64_decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==").unwrap();
+        assert_eq!(
+            retry_download(id, "old", owner, no_fetch),
+            Err(EXPIRED.into())
+        );
+        assert_eq!(
+            retry_download(id, &token, other, no_fetch),
+            Err(WRONG_OWNER.into())
+        );
+        assert_eq!(
+            retry_download(id, &token, owner, |_| Err(503)),
+            Err(INCOMPLETE.into())
+        );
+        assert_eq!(
+            retry_download(id, &token, owner, |_| Ok(b"html".to_vec())),
+            Err(INCOMPLETE.into())
+        );
+        let switched = std::cell::Cell::new(false);
+        let result = retry_download(
+            id,
+            &token,
+            || if switched.get() { other() } else { owner() },
+            |_| {
+                switched.set(true);
+                Ok(gif.clone())
+            },
+        );
+        assert_eq!(result, Err(WRONG_OWNER.into()));
+        assert!(export_bytes(id).is_err());
+        let second = save_record("another", "demo", "1x1", None, None, Some("demo")).unwrap();
+        let result = retry_download(id, &token, owner, |url| {
+            assert_eq!(url, "https://example.com/demo?sig=private");
+            assert!(retry_download(id, &token, owner, no_fetch)
+                .unwrap_err()
+                .contains("正在下载"));
+            Ok(gif.clone())
+        });
+        assert_eq!(result, Ok("saved"));
+        let items = list_draw_history().unwrap();
+        assert_eq!(
+            items.iter().map(|it| it.id).collect::<Vec<_>>(),
+            [second, id]
+        );
+        assert!(items[1].retry_token.is_none() && items[1].error.is_none());
+        assert_eq!(items[1].revised.as_deref(), Some("revised"));
+        assert_eq!(export_bytes(id).unwrap(), gif);
+        assert_eq!(
+            retry_download(id, &token, owner, no_fetch),
+            Err(EXPIRED.into())
+        );
+        clear_draw_history(vec![id, second]).unwrap();
+    }
+
+    #[test]
+    fn expired_cleared_or_evicted_downloads_do_not_reappear() {
+        let _sb = crate::testsandbox::enter("demo-expired-image", &[]);
+        let owner = || Ok("user1".to_string());
+        let (id, token) = missing();
+        memory().pending[0].created -= DOWNLOAD_TTL;
+        assert_eq!(
+            retry_download(id, &token, owner, |_| panic!()),
+            Err(EXPIRED.into())
+        );
+        assert!(list_draw_history().unwrap()[0].retry_token.is_none());
+        let (revoked, t) = missing();
+        assert_eq!(
+            retry_download(revoked, &t, owner, |_| Err(403)),
+            Err(EXPIRED.into())
+        );
+        assert!(list_draw_history().unwrap()[0].retry_token.is_none());
+        let (active, t) = missing();
+        let result = retry_download(active, &t, owner, |_| {
+            clear_draw_history(vec![id, revoked, active]).unwrap();
+            Ok(b"GIF89a...".to_vec())
+        });
+        assert_eq!(result, Err(EXPIRED.into()));
+        assert!(list_draw_history().unwrap().is_empty());
+        let (old, t) = missing();
+        for _ in 0..MAX_ITEMS {
+            save_record("demo", "demo", "1x1", None, None, Some("error")).unwrap();
+        }
+        assert_eq!(
+            retry_download(old, &t, owner, |_| panic!()),
+            Err(EXPIRED.into())
+        );
+        assert!(memory().pending.is_empty());
+    }
 
     #[test]
     fn damaged_index_preserves_the_original_and_still_allows_export() {

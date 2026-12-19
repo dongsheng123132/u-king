@@ -63,7 +63,7 @@ shasum -a 256 -c SHA256SUMS    # macOS
 
 ## 从源码构建
 
-前端为 React 19 + TypeScript，桌面壳为 Tauri 2，后端使用 Rust。需先安装 Node.js、pnpm 和 Rust 工具链。
+前端为 React 19 + TypeScript，桌面壳为 Tauri 2，后端使用 Rust。需先安装 Node.js、pnpm 和 Rust 工具链。Windows 构建需要 Rust 1.100 或更新版本，以支持挂起启动对话命令并在进程加入作业后恢复主线程。
 
 ```bash
 pnpm install
