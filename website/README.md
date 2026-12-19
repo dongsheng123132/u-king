@@ -1,20 +1,27 @@
-# u-king.org 网站骨架
+# U-King 官网
 
-静态站，结构对齐 u-claw.org 的 Vercel 部署方式。
+中英文首页共用静态资源，可从站点根目录或 `/uking/` 提供。样式、图标和版本清单相对站点目录加载。安装包使用独立下载地址。
 
 ## 内容
 
 | 路径 | 作用 |
 |---|---|
-| `index.html` | 下载落地页（黑金主题，下载按钮指向 `/download/...`） |
+| `index.html`、`en/index.html` | 中英文首页，按设备提供安装、下载或复制网址入口 |
+| `home.css`、`home.js`、`home-icons.svg` | 两种语言共用的布局、交互与图标 |
+| `keypad.webp`、`logos/`、`apple-touch-icon.png` | 主图、品牌和工具标志 |
+| `og-cover.png`、`en/og-cover.png` | 中英文分享封面 |
+| `version.json`、`stable-version.json` | 当前版本和可回退版本，读取失败时保留安装包直链和稳定版清单入口 |
 | `skills/install-windows.json` | **服务器下发的安装 skill**。app 内嵌同源兜底版；此文件 `version` 调大后，所有客户端下次安装自动用新清单（改 npm 源、加修复步骤、换 Node 版本都不用发版） |
 | `skills/xiapan-models.json` | 虾盘云对话与作图模型目录。客户端只接受版本号更高且格式有效的目录。 |
 | `download/`（待放置） | `U-King-Setup.exe`（NSIS 安装包）与 `U-King.exe`（绿色单 exe），从 `src-tauri/target/release/` 拷入 |
 
 ## 部署
 
-站点为纯静态；部署由维护者的发布流程完成，见仓库根 README。
+站点为纯静态。获得授权后，通过站点发布流程一起更新中英文入口和上表中的页面资源，保留线上发布清单与安装包。`website/deploy.sh` 管理客户端发布物，不同步首页。不要用本地目录整体覆盖线上下载目录。
 
+## 首页回归
+
+在能加载 Playwright 的 Node 环境下，从仓库根目录运行 `node website/verify-home.mjs`。如使用本机 Chrome，可指定 `PLAYWRIGHT_CHANNEL=chrome`。测试拦截请求，用本地文件模拟根目录和 `/uking/`，检查中英文、不同屏宽、演示、下载选线与回退。不会访问真实下载源或写系统剪贴板。
 
 ## 发布前
 
