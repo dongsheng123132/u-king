@@ -139,6 +139,15 @@ const WORKBENCH: Pack = Pack {
     files: &[("SKILL.md", include_str!("../skills/workbench/SKILL.md"))],
 };
 
+const UDRAMA: Pack = Pack {
+    name: "udrama",
+    files: &[
+        ("SKILL.md", include_str!("../skills/udrama/SKILL.md")),
+        ("MV.md", include_str!("../skills/udrama/MV.md")),
+        ("scripts/mv_check.py", include_str!("../skills/udrama/scripts/mv_check.py")),
+    ],
+};
+
 /// 全部技能包。新增一个包 = 这里加一行 + 上面定义。`export_to`/`install_into_tools` 自动一起释放。
 const PACKS: &[&Pack] = &[
     &WORKBENCH,
@@ -149,6 +158,7 @@ const PACKS: &[&Pack] = &[
     &OFFICE_READ,
     &OFFICE_EDIT,
     &CAD,
+    &UDRAMA,
 ];
 
 /// 本 U-King 版本会装进各工具的技能包文件夹名（`uking-aigc` 等）。给 cleanup 的「安全卸载」
@@ -897,6 +907,23 @@ pub fn reveal_dir(path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udrama_catalog_install_and_reinstall() {
+        let sb = crate::testsandbox::enter("skillpack-udrama", &[".claude"]);
+        let root = sb.root().join(".claude/skills/udrama");
+        std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+        assert!(skill_catalog().iter().any(|(name, desc)| name == "udrama" && desc.contains("MV")));
+        assert!(!DEFAULT_PACKS.contains(&"udrama"));
+        install_pack("udrama").unwrap();
+        install_pack("udrama").unwrap();
+        for (file, content) in UDRAMA.files {
+            assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), *content);
+        }
+        assert!(pack_status().iter().any(|(name, _, installed, _)| name == "udrama" && *installed));
+        uninstall_pack("udrama").unwrap();
+        assert!(!root.join("SKILL.md").exists());
+    }
 
     #[test]
     fn every_pack_exports_its_complete_script_directory() {
