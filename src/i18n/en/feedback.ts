@@ -1,5 +1,12 @@
 /** 英文覆盖字典 · 技术支持（Feedback.tsx）+ 首页卡片「卸载」（App.tsx）。key = 中文原文。 */
 export const feedback: Record<string, string> = {
+  "部分故障默认尝试自动上报脱敏日志。启动前设置 UKING_DISABLE_AUTO_REPORT=1 可关闭自动上报，不影响主动反馈。": "The app tries to send redacted logs for some errors by default. Set UKING_DISABLE_AUTO_REPORT=1 before launch to disable automatic reporting. You can still submit feedback.",
+  "联系方式": "Contact details",
+  "回复邮箱或微信号（选填，将原样发送给技术支持）": "Email or WeChat ID for replies (optional, shared directly with support)",
+  "部分截图仅保存在本机。如需上传，请移除后重新粘贴。": "Some screenshots are only stored locally. Remove and paste them again to upload.",
+  "一并上传本次粘贴的截图（图片不会自动打码）": "Attach screenshots pasted this time (images are not redacted)",
+  "附带诊断日志（含工具使用统计、代理和错误信息，建议先预览）": "Include diagnostics (tool usage, proxy and errors). Preview before sending.",
+  "反馈会附带版本、系统和设备标识前缀。请勿填写密码或密钥。邮件需自行检查正文并添加附件。": "Feedback includes the version, OS and a device ID prefix. Omit passwords and API keys. Review the email and attach files yourself.",
   // 远程协助（Feedback.tsx 底部区块）
   "远程协助（需要时再开）": "Remote assistance (only when you need it)",
   "请先提供脱敏的报错截图。需要进一步排查时，可选择远程命令协助或屏幕协助。":
@@ -88,6 +95,10 @@ export const feedback: Record<string, string> = {
     "“Submit” sends your feedback to the author (with redacted diagnostics); or use “Email the author” directly. For logs, click “Open log folder” and drag the files into the email.",
 
   // Feedback toasts
+  "反馈已收到，工单号 #{issue}。跟进时请提供这个号码。": "Feedback received. Use ticket #{issue} when following up.",
+  "请填写有效的邮箱或微信号，也可留空": "Enter a valid email address or WeChat ID, or leave it blank.",
+  "反馈服务未受理（HTTP {code}），草稿已保留，请稍后重试。": "Feedback was not accepted (HTTP {code}). Your draft is saved. Try again later.",
+  "未能确认反馈是否送达。草稿已保留，请勿连续提交。也可发邮件联系。": "Delivery could not be confirmed. Your draft is saved. Avoid repeated submissions. You can also contact us by email.",
   "（诊断采集失败）": "(failed to collect diagnostics)",
   "请先写一句你遇到的问题或建议": "Please write the problem or suggestion first",
   "提交失败：": "Submit failed: ",

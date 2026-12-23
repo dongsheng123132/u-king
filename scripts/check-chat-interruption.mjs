@@ -35,6 +35,7 @@ async function open(engine, options = {}, page) {
       if (archive) localStorage.setItem("fixture.archive", archive);
     }
     window.turns = [];
+    window.deliveryReports = [];
     window.finished = 0;
     window.stops = 0;
     window.files = [];
@@ -48,6 +49,9 @@ async function open(engine, options = {}, page) {
         : "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", transformCallback: () => 1, plugins: {},
       invoke: async (cmd, args) => {
         switch (cmd) {
+          case "report_bug":
+            if (args.kind === "turn_delivery") window.deliveryReports.push(args);
+            return;
           case "produced_file_info":
             window.files.push([cmd, args.path]);
             return { exists: args.path === "D:/demo/图片/完成 稿.png" && !localStorage.getItem("fixture.moved"),
@@ -195,7 +199,7 @@ async function checkCrashRecovery() {
   async function start() {
     context = await chromium.launchPersistentContext(profile, {
       channel: process.env.UKING_TEST_CHANNEL, headless: true, serviceWorkers: "block",
-      args: ["--disable-background-networking"], viewport: { width: 1080, height: 730 },
+      args: ["--enable-automation", "--disable-background-networking"], viewport: { width: 1080, height: 730 },
     });
     await context.exposeFunction("readArchive", async () => JSON.parse(await readFile(archive, "utf8")));
     await context.exposeFunction("writeArchive", async (rows) => {
@@ -309,9 +313,29 @@ try {
   await reload(panel);
   assert.match(await recovery(panel).innerText(), /尚未收到上轮结束的确认/);
   await panel.getByText("demo 重载前", { exact: true }).waitFor();
+  await panel.waitForFunction(() => window.deliveryReports.some(r => r.summary === "turn claude restored_pending"));
   await panel.getByText("结果待核对", { exact: true }).waitFor();
   await panel.close();
   console.log("passed Claude timeout, mid-stream reload, draft, late events and stop lock");
+
+  const lost = await open("claude");
+  await send(lost, "demo missing tools");
+  await lost.evaluate(() => {
+    const turn = window.turns.at(-1);
+    turn.push({ kind: "tool_input", id: "demo", name: "Write", input: {file_path:"D:/demo/a.md",content:"x".repeat(20000)} });
+    turn.push({ kind: "text", text: "demo partial" });
+    turn.release({ events: 9, done: { kind: "done", status: "ok" }, finalText: "demo partial answer recovered" });
+  });
+  await lost.getByText("demo partial answer recovered", { exact:true }).waitFor();
+  assert.equal(await recovery(lost).count(), 1);
+  assert.deepEqual(await lost.evaluate(() => window.deliveryReports.at(-1)), {
+    kind: "turn_delivery", summary: "turn claude missing_events", detail: "received=2 expected=9",
+  });
+  await reload(lost);
+  await lost.getByText("demo partial answer recovered", {exact:true}).waitFor();
+  assert.equal(await lost.evaluate(() => localStorage.getItem("uking.chatpanel.demo-claude").includes("x".repeat(20000))), false);
+  assert.equal(await lost.evaluate(() => window.turns.length), 0);
+  await lost.close();
 
   const image = await open("claude");
   await send(image, "demo 本地图片");
@@ -386,6 +410,27 @@ try {
   await codex.getByText("demo 本地提示", { exact: true }).waitFor();
   await codex.getByText("demo 正文", { exact: true }).waitFor();
   await recovery(codex).waitFor({ state: "hidden" });
+  await send(codex, "demo secret prompt");
+  await codex.evaluate(() => {
+    const { push, release } = window.turns.at(-1);
+    push({ kind: "text_done", text: "demo recovered" });
+    release({ events: 1, done: { kind: "done", status: "ok" } });
+  });
+  await codex.waitForFunction(() => window.finished === window.turns.length);
+  await codex.getByText("demo recovered", { exact: true }).waitFor();
+  assert.equal(await recovery(codex).count(), 0);
+  assert.deepEqual(await codex.evaluate(() => window.deliveryReports.at(-1)), {
+    kind: "turn_delivery", summary: "turn codex recovered_done", detail: "received=1 expected=1",
+  });
+  await send(codex, "demo omitted output");
+  await codex.evaluate(() => window.turns.at(-1).release({ events: 2, done: { kind: "done", status: "ok" } }));
+  await recovery(codex).waitFor();
+  assert.equal(await codex.evaluate(() => window.deliveryReports.at(-1).summary), "turn codex missing_events");
+  const beforeDraft = await codex.evaluate(() => window.turns.length);
+  await codex.getByTestId("draft-resume").click();
+  assert.match(await editor(codex).inputValue(), /只继续未完成的部分/);
+  assert.doesNotMatch(await editor(codex).inputValue(), /demo/);
+  assert.equal(await codex.evaluate(() => window.turns.length), beforeDraft);
   await codex.close();
   console.log("passed Codex startup, wait, tool, missing done");
 

@@ -35,7 +35,7 @@ export class ErrorBoundary extends Component<Props, State> {
           kind: "ui_crash",
           summary: `UI 渲染崩溃: ${(error?.message || String(error)).slice(0, 140)}`,
           detail: `UA=${navigator.userAgent}\n${stack}`,
-        });
+        }).catch(() => {});
       } catch {
         /* 上报失败不致命，本地仍显示错误 */
       }
@@ -65,9 +65,9 @@ export class ErrorBoundary extends Component<Props, State> {
             U-King 遇到问题，界面已停止 · Something went wrong
           </div>
           <div style={{ color: "#9aa0b4", marginBottom: 20 }}>
-            已自动上报，你可以直接「重新加载」恢复。若反复出现，请把下方信息发给我们。
+            请点「重新加载」恢复。默认会尝试发送脱敏错误日志。联系技术支持前请遮盖隐私。
             <br />
-            Auto-reported. Click “Reload” to recover; if it keeps happening, send us the details below.
+            Click “Reload” to recover. The app tries to send redacted error logs by default. Hide personal details before sharing with support.
           </div>
           <div style={{ display: "flex", gap: 10, marginBottom: 18 }}>
             <button

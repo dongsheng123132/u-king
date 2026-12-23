@@ -19,7 +19,7 @@
  * Esc 关掉后**同一个触发点不再自动弹回来**（`dismissedRef`）—— 不然用户按了 Esc、
  * 接着打下一个字，菜单又跳出来，等于 Esc 没用。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { CornerDownLeft, FileText, Folder, Wand2, Zap } from "lucide-react";
 import { useI18n } from "../i18n";
@@ -77,13 +77,15 @@ export function useComposerMenu({
   const cacheRef = useRef(new Map<string, Entry[]>());
   const dismissedRef = useRef<string | null>(null);
 
-  // 每次输入变化重新判定。此时 DOM 已更新，selectionStart 是准的。
-  useEffect(() => {
+  // DOM 更新后立即按光标同步菜单。被动 effect 每次都排队更新时，连续的同步 input
+  // 会让上一轮菜单更新一直挂起，React 19 在第 53 次输入时可能抛出 #185。
+  useLayoutEffect(() => {
     const caret = textareaRef.current?.selectionStart ?? value.length;
     const next = detect(value, caret);
     const sig = next ? `${next.kind}:${next.start}` : null;
     if (sig && dismissedRef.current === sig) return; // Esc 关过这一个触发点，别自己弹回来
     if (!sig) dismissedRef.current = null;
+    if (!next && !trig) return; // 普通文本无需再渲染一次；只在输入变化时重新判定，避免关闭后重开
     setTrig(next);
     setSel(0);
   }, [value, textareaRef]);

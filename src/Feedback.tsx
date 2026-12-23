@@ -4,7 +4,7 @@
  * 是**用不了了**。名字叫「反馈」会让人觉得说了也没人管，于是转头去骂而不是来找我们。
  *
  * 三条路，任选：
- *  ① 一键提交（走服务端上报，自动带**脱敏**诊断日志，作者能收到 → 建 Issue）；
+ *  ① 一键提交（可选附带诊断日志、回复方式和截图）；
  *  ② 发邮件给作者 hefangsheng@gmail.com（mailto 预填件名 + 脱敏摘要；日志走「打开日志文件夹」手动附）；
  *  ③ 复制脱敏诊断 / 打开日志文件夹（自己贴到微信/邮件）。
  *
@@ -78,22 +78,19 @@ const DRAFT_KEY = "uking.feedback.draft";
 type Shot = { path: string; preview?: string; upload?: string };
 
 /** 草稿结构：正文 + 截图路径（缩略图不存，恢复后显示文件名）。 */
-type Draft = { message: string; shots: string[]; includeDiag: boolean; uploadShots?: boolean };
+type Draft = { message: string; shots: string[] };
 
 function loadDraft(): Draft {
   try {
     const raw = localStorage.getItem(DRAFT_KEY);
-    if (!raw) return { message: "", shots: [], includeDiag: true, uploadShots: false };
+    if (!raw) return { message: "", shots: [] };
     const d = JSON.parse(raw) as Partial<Draft>;
     return {
       message: typeof d.message === "string" ? d.message : "",
       shots: Array.isArray(d.shots) ? d.shots.filter((s) => typeof s === "string") : [],
-      includeDiag: d.includeDiag !== false,
-      // 隐私默认：不上传。必须用户这次主动勾，才为 true。
-      uploadShots: d.uploadShots === true,
     };
   } catch {
-    return { message: "", shots: [], includeDiag: true, uploadShots: false };
+    return { message: "", shots: [] };
   }
 }
 
@@ -102,13 +99,16 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
   const draft0 = useRef(loadDraft()).current;
   const [message, setMessage] = useState(draft0.message);
   const [shots, setShots] = useState<Shot[]>(draft0.shots.map((path) => ({ path })));
-  const [includeDiag, setIncludeDiag] = useState(draft0.includeDiag);
+  const [contact, setContact] = useState("");
+  const [includeDiag, setIncludeDiag] = useState(false);
   // 截图是否随反馈上传。默认 false —— 截图可能拍到桌面上的私人内容，必须用户主动勾。
-  const [uploadShots, setUploadShots] = useState(draft0.uploadShots === true);
+  const [uploadShots, setUploadShots] = useState(false);
+  const uploadable = shots.flatMap((s) => s.upload ? [s.upload] : []);
   const [submitting, setSubmitting] = useState(false);
   const [diag, setDiag] = useState<string | null>(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
   const [sent, setSent] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   // 二维码大图（小图 92px 手机不一定扫得动，点开给一张够大的）
   const [qrOpen, setQrOpen] = useState(false);
   // 屏幕协助（UU远程）
@@ -149,14 +149,14 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
 
   // 草稿随打随存：切页/关窗都不丢，提交成功才清（下面 submit 里 clearDraft）。
   useEffect(() => {
-    const d: Draft = { message, shots: shots.map((s) => s.path), includeDiag, uploadShots };
+    const d: Draft = { message, shots: shots.map((s) => s.path) };
     try {
       if (!d.message && d.shots.length === 0) localStorage.removeItem(DRAFT_KEY);
       else localStorage.setItem(DRAFT_KEY, JSON.stringify(d));
     } catch {
       /* 存储满/隐私模式：草稿存不了不影响提交 */
     }
-  }, [message, shots, includeDiag, uploadShots]);
+  }, [message, shots]);
 
   /**
    * 按需拉一份脱敏诊断（展示/复制/拼 mailto 用）。缓存到 state 避免重复采集；
@@ -179,8 +179,7 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
   };
 
   /**
-   * 粘贴截图（Ctrl+V）：图存到本机 `~/.uking/feedback/`，反馈正文里注明路径。
-   * 图默认**不**上传（隐私优先）：正文只记路径，作者需要时让用户点「截图文件夹」发过来。
+   * 粘贴截图（Ctrl+V）：图存到本机 `~/.uking/feedback/`，路径不外发。
    * 用户勾选「同意上传截图」后，才把压缩版随反馈一起发出 —— 服务端用建 issue 那把 token
    * 把图传进仓库并贴进 Issue，客户端不接触任何凭证。
    */
@@ -229,6 +228,7 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
         const path = await invoke<string>("save_feedback_shot", { dataUrl });
         // 压缩版立刻算好放在内存里：上传与否等提交时看勾选框，用户随时可以改主意。
         const upload = await compressForUpload(dataUrl);
+        setUploadShots(false);
         setShots((prev) => [...prev, { path, preview: dataUrl, upload }]);
         onToast(t("截图已附上"));
       } catch (err) {
@@ -237,7 +237,10 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
     }
   };
 
-  const removeShot = (path: string) => setShots((prev) => prev.filter((s) => s.path !== path));
+  const removeShot = (path: string) => {
+    setUploadShots(false);
+    setShots((prev) => prev.filter((s) => s.path !== path));
+  };
 
   const openShots = () => {
     invoke("open_feedback_shots_dir")
@@ -252,20 +255,24 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
       return;
     }
     setSent(null);
+    setSubmitError(null);
     setSubmitting(true);
     try {
-      const msg = await invoke<string>("submit_feedback", {
+      const issue = await invoke<string>("submit_feedback", {
         message,
         includeDiagnostics: includeDiag,
-        shots: shots.map((s) => s.path),
-        // 只有勾了才发图。草稿恢复回来的截图没有内存里的压缩版（upload 为空），
-        // 那几张就退回「只记路径」的老行为，不会静默漏发也不会报错。
-        shotData: uploadShots ? shots.map((s) => s.upload).filter(Boolean) : [],
+        contact: contact.trim() || null,
+        shotData: uploadShots ? uploadable : [],
       });
-      onToast(String(msg));
+      if (typeof issue !== "string" || !/^[1-9]\d*$/.test(issue)) throw new Error("Invalid receipt");
+      const msg = t("反馈已收到，工单号 #{issue}。跟进时请提供这个号码。", { issue });
+      onToast(msg);
       // 页面上留一条持久确认（toast 一闪而过，用户会怀疑到底发没发出去）。
-      setSent(String(msg));
+      setSent(msg);
       setMessage("");
+      setContact("");
+      setIncludeDiag(false);
+      setUploadShots(false);
       setShots([]);
       try {
         localStorage.removeItem(DRAFT_KEY);
@@ -273,7 +280,13 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
         /* 忽略 */
       }
     } catch (e) {
-      onToast(t("提交失败：") + String(e));
+      const status = String(e).match(/HTTP (\d{3})/);
+      const message = String(e) === "请填写有效的邮箱或微信号，也可留空"
+        ? t("请填写有效的邮箱或微信号，也可留空")
+        : status ? t("反馈服务未受理（HTTP {code}），草稿已保留，请稍后重试。", { code: status[1] })
+        : t("未能确认反馈是否送达。草稿已保留，请勿连续提交。也可发邮件联系。");
+      setSubmitError(message);
+      onToast(message);
     } finally {
       setSubmitting(false);
     }
@@ -283,11 +296,7 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
   const sendMail = async () => {
     const subject = t("U-King 反馈 v{v}", { v: version ?? "" });
     let body = message.trim() ? message.trim() + "\n\n" : "";
-    if (shots.length > 0) {
-      // 邮件能带附件 —— 这是截图唯一能真正到作者手上的路，正文里把路径列清楚。
-      body += t("（附了 {n} 张截图，在本机：）", { n: String(shots.length) }) + "\n";
-      body += shots.map((s) => "  " + s.path).join("\n") + "\n\n";
-    }
+    if (contact.trim()) body += `${t("联系方式")} ${contact.trim()}\n\n`;
     if (includeDiag) {
       const d = await ensureDiag();
       // mailto 正文别太长（部分邮件客户端会截断），诊断截到 ~1500 字，完整版可点「复制脱敏诊断」。
@@ -422,6 +431,7 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
           disabled={submitting}
           onChange={(e) => {
             setSent(null);
+            setSubmitError(null);
             setMessage(e.target.value);
           }}
           onPaste={onPaste}
@@ -429,6 +439,19 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
           placeholder={t("例如：装 Claude 一直失败 / 作图点了没反应 / 希望能加某个功能…（截图可以直接 Ctrl+V 粘贴进来）")}
           className="w-full rounded-lg border border-white/[0.10] bg-bg-0 px-3 py-2.5 text-[13px] text-ink-0 placeholder:text-ink-5 outline-none focus:border-accent/50 resize-y"
         />
+
+        <label className="block text-[12px] text-ink-2">
+          {t("回复邮箱或微信号（选填，将原样发送给技术支持）")}
+          <input
+            type="text"
+            autoComplete="off"
+            maxLength={254}
+            value={contact}
+            disabled={submitting}
+            onChange={(e) => { setSubmitError(null); setContact(e.target.value); }}
+            className="mt-1 block w-full rounded-lg border border-white/[0.10] bg-bg-0 px-3 py-2 text-[13px] text-ink-0"
+          />
+        </label>
 
         {/* 粘贴进来的截图 */}
         <div className="flex flex-wrap items-center gap-2">
@@ -470,26 +493,31 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
           )}
         </div>
 
-        {shots.length > 0 && (
+        {uploadable.length < shots.length && (
+          <p className="text-[12px] text-ink-2">{t("部分截图仅保存在本机。如需上传，请移除后重新粘贴。")}</p>
+        )}
+        {uploadable.length > 0 && (
           <label className="flex items-center gap-2 text-[12px] text-ink-2 cursor-pointer select-none">
             <input
               type="checkbox"
+              disabled={submitting}
               checked={uploadShots}
               onChange={(e) => setUploadShots(e.target.checked)}
               className="w-4 h-4 accent-accent"
             />
-            {t("同意把截图一起上传（能快很多定位问题；不勾则只留在本机）")}
+            {t("一并上传本次粘贴的截图（图片不会自动打码）")}
           </label>
         )}
 
         <label className="flex items-center gap-2 text-[12px] text-ink-2 cursor-pointer select-none">
           <input
             type="checkbox"
+            disabled={submitting}
             checked={includeDiag}
             onChange={(e) => setIncludeDiag(e.target.checked)}
             className="w-4 h-4 accent-accent"
           />
-          {t("附带脱敏诊断日志（版本 / 系统 / 装机状态 / 报错尾部，已抹掉 Key 与隐私）")}
+          {t("附带诊断日志（含工具使用统计、代理和错误信息，建议先预览）")}
           <button
             type="button"
             onClick={() => void ensureDiag(diag != null)}
@@ -534,15 +562,16 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
             <ClipboardCopy size={14} /> {t("复制脱敏诊断")}
           </button>
         </div>
+        {submitError && <p role="alert" className="text-[12px] text-warning-700 dark:text-warning-400">{submitError}</p>}
         {sent && (
-          <p className="rounded-lg border border-accent/30 bg-accent/[0.08] px-3 py-2 text-[12px] text-ink-1">
+          <p role="status" className="rounded-lg border border-accent/30 bg-accent/[0.08] px-3 py-2 text-[12px] text-ink-1">
             ✅ {sent}
-            {t("（截图留在本机，作者需要时会找你要；也可以点上面「截图文件夹」直接发邮件附上。）")}
           </p>
         )}
         <p className="text-[11px] text-ink-4">
-          {t("「一键提交」会把反馈发给作者（自动带脱敏诊断）；也可「发邮件给作者」直接联系。日志需要时点「打开日志文件夹」，把里面的文件拖进邮件附件即可。")}
+          {t("反馈会附带版本、系统和设备标识前缀。请勿填写密码或密钥。邮件需自行检查正文并添加附件。")}
         </p>
+        <p className="text-[11px] text-ink-3 select-text">{t("部分故障默认尝试自动上报脱敏日志。启动前设置 UKING_DISABLE_AUTO_REPORT=1 可关闭自动上报，不影响主动反馈。")}</p>
       </section>
 
       {/* 远程协助不在客户端内置连接实现：说明和命令由网站维护，避免发布包携带运维连接细节。 */}

@@ -13,6 +13,7 @@ pub mod chat;
 pub mod claude;
 mod cmdline;
 pub mod codex;
+mod delivery;
 mod launcher;
 mod process;
 mod protocol;

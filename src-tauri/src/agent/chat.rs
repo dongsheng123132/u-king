@@ -462,20 +462,19 @@ pub async fn chat_send(
     approval_mode: Option<String>,
     turn_id: Option<String>,
     on_event: Channel<Value>,
-) -> Result<(), String> {
+) -> Result<Value, String> {
+    let delivery = super::delivery::TurnDelivery::new(on_event);
     // Register the turn synchronously before spawn_blocking so an immediate chat_interrupt
     // can never slip ahead of registration and be dropped.
     let run = match ChatRun::begin(&task_id, turn_id)? {
         BeginRun::Started(run) => run,
         BeginRun::PreCancelled => {
-            let _ = on_event.send(json!({"kind": "done", "status": "cancelled"}));
-            return Ok(());
+            delivery.send(json!({"kind": "done", "status": "cancelled"}));
+            return Ok(delivery.receipt());
         }
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let emit = |v: Value| {
-            let _ = on_event.send(v);
-        };
+        let emit = |v: Value| delivery.send(v);
         run_chat_with_run(
             run,
             ChatCall {
@@ -490,7 +489,8 @@ pub async fn chat_send(
                 headless: false,
                 emit: &emit,
             },
-        )
+        )?;
+        Ok(delivery.receipt())
     })
     .await
     .map_err(|e| format!("对话调度失败: {e}"))?

@@ -59,6 +59,8 @@ mod providers;
 mod report;
 mod rtk_retire;
 mod skillpack;
+#[cfg(any(windows, test))]
+mod startup;
 mod tasks;
 mod term;
 mod toolprobe;
@@ -4190,7 +4192,7 @@ async fn collect_diagnostics() -> String {
 async fn submit_feedback(
     message: String,
     include_diagnostics: bool,
-    shots: Option<Vec<String>>,
+    contact: Option<String>,
     // 只有用户在反馈页勾了「同意上传截图」，前端才会填这个字段（压缩后的 JPEG base64）。
     shot_data: Option<Vec<String>>,
 ) -> Result<String, String> {
@@ -4198,7 +4200,7 @@ async fn submit_feedback(
         feedback::submit_feedback(
             &message,
             include_diagnostics,
-            &shots.unwrap_or_default(),
+            contact.as_deref(),
             &shot_data.unwrap_or_default(),
         )
     })
@@ -8316,7 +8318,7 @@ pub fn run() {
         let _ = app.emit("uking:reopen", ());
     })) };
 
-    builder
+    let app = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
@@ -8791,8 +8793,23 @@ pub fn run() {
         // 崩溃取证靠「会话标记还在不在」判断上次是不是异常退出，所以**正常退出必须销账**，
         // 否则每次托盘退出都会给自己记一笔假崩溃，真信号立刻被噪音埋掉。
         .build(tauri::generate_context!())
-        .expect("启动 U-King 失败")
-        .run(|_app, event| {
+        .expect("启动 U-King 失败");
+
+    // build 已初始化单实例插件。Ready 会在应用 setup 之前为主窗口创建 WebView2 目录；
+    // 等进 setup 才处理权限错误，Tauri 已经 panic 了。
+    #[cfg(windows)]
+    if app.config().app.windows.iter().any(|w| w.create && w.label == "main" && w.data_directory.is_none()) {
+        if let Ok(dir) = app.path().app_local_data_dir() {
+            if !startup::prepare_webview_dir(&dir, |err| {
+                ulog::write("startup", &format!("WebView2 data directory: {:?} os={:?}", err.kind(), err.raw_os_error()));
+                !nav_probe && startup::ask_retry(&dir, err)
+            }) {
+                std::process::exit(1);
+            }
+        }
+    }
+
+    app.run(|_app, event| {
             // macOS：主窗口被 CloseRequested 拦下 hide 进托盘后，点 Dock 图标要能唤回。
             // 2026-10-15 Mac Mini 实测：hide 后点 Dock 无反应（此前没有 Reopen 处理），
             // 用户只能重启进程。Reopen 是 macOS 点击 Dock 图标的系统标准事件。

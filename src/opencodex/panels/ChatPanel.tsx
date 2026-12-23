@@ -11,7 +11,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { Bot, FileEdit, Terminal as TermIcon, Eye, Globe, Wrench, RotateCcw, AlertTriangle, Copy, Check, X, ChevronDown, ChevronRight, Info, Play, Loader2, FolderOpen, Cpu, File as FileIcon, Sparkles } from "lucide-react";
 import { resolvePath } from "../term/fileLinks";
 import { panelChatKey } from "../session";
-import { TurnRecovery, finishTurn, invokeTurn, latestGap, turnGap, type TurnGap, type Stage } from "../TurnRecovery";
+import { TurnRecovery, finishTurn, invokeTurn, lastUser, latestGap, turnGap, type TurnGap, type Stage } from "../TurnRecovery";
 import { DiffView } from "./DiffView";
 import { copyToClipboard } from "../../lib/clipboard";
 import { useDropZone, pathsToText } from "../../lib/fileDrop";
@@ -77,12 +77,29 @@ function loadChatItems(key: string): Item[] | null {
 }
 function saveChatItems(key: string, items: Item[]) {
   try {
-    const trimmed = items.map((it) =>
-      it.kind === "tool" && it.output && it.output.length > 4000
-        ? { ...it, output: it.output.slice(0, 4000) + "\n…（历史已截断）" }
-        : it,
-    );
-    localStorage.setItem(panelChatKey(key), JSON.stringify(trimmed));
+    // A single tool can contain a whole document. Limit the history copy, not the live event.
+    const trimmed = items.map((it) => {
+      if (it.kind !== "tool") return it;
+      const output = it.output && it.output.length > 4000 ? it.output.slice(0, 4000) + "\n…（历史已截断）" : it.output;
+      if (it.input && JSON.stringify(it.input).length > 16384) {
+        const input = it.input as Record<string, unknown>;
+        const paths = Object.fromEntries(Object.entries(input).filter(([k, v]) =>
+          (k === "file_path" || k === "path") && typeof v === "string" && v.length <= 2048));
+        return { ...it, input: paths, output, historyTrimmed: true };
+      }
+      return { ...it, output };
+    });
+    try {
+      localStorage.setItem(panelChatKey(key), JSON.stringify(trimmed));
+    } catch (err) {
+      if (!(err instanceof DOMException) || err.name !== "QuotaExceededError") throw err;
+      // Retry only this turn. Preserve all earlier turns, user messages and answers.
+      const start = lastUser(trimmed);
+      if (start < 0) return false;
+      const compact = trimmed.map((it, i) => i > start && it.kind === "tool"
+        ? { ...it, input: undefined, output: undefined, historyTrimmed: true } : it);
+      localStorage.setItem(panelChatKey(key), JSON.stringify(compact));
+    }
     return true;
   } catch {
     return false;
@@ -146,6 +163,7 @@ type ToolItem = {
   isError?: boolean;
   done: boolean;
   unconfirmed?: boolean;
+  historyTrimmed?: boolean;
 };
 type TextItem = { kind: "text"; gap?: TurnGap; role: "user" | "assistant"; text: string; detail?: string; needRecharge?: boolean };
 type UsageItem = { kind: "usage"; inTok: number; outTok: number; cacheRead: number; cacheWrite: number; costUsd: number; ms: number };
@@ -754,7 +772,18 @@ export function ChatPanel({
         setSpentTok((v) => v + inTok + outTok + cr + cw);
       } else if (kind === "done") {
         const gap = turnGap(ev, stage.current);
-        setItems((prev) => finishTurn(closeUnconfirmedTools(prev), gap));
+        setItems((prev) => {
+          const next = finishTurn(closeUnconfirmedTools(prev), gap);
+          const text = ev.finalText;
+          if (ev.status !== "unconfirmed" || typeof text !== "string" || !text.trim()) return next;
+          const last = next[next.length - 1];
+          if (last?.kind === "text" && last.role === "assistant" && text.startsWith(last.text)) {
+            return [...next.slice(0, -1), { ...last, text }];
+          }
+          const start = lastUser(next);
+          if (start < 0 || next.slice(start + 1).some(it => it.kind === "text" && it.text.trim() === text.trim())) return next;
+          return [...next, { kind: "text", role: "assistant", text }];
+        });
         streaming.current = false;
         inFlightRef.current = false;
         stopping.current = false;
@@ -1026,7 +1055,7 @@ export function ChatPanel({
               <Bubble key={i} cwd={cwd} item={it} onDismiss={busy ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
             ),
           )}
-          <TurnRecovery gap={recovery}
+          <TurnRecovery gap={recovery} engine={agent}
             draft={describing || input || pendingImages.length ? undefined : (text) => {
               setInput(text);
               inputRef.current?.focus();
@@ -1605,6 +1634,7 @@ export function ToolBubble({ item, cwd, onPreview }: { cwd?: string; item: Extra
         ) : (
           <span className="text-ink-3 truncate font-mono text-[12px] min-w-0 flex-1">{hint}</span>
         )}
+        {item.historyTrimmed && <span className="text-ink-3">{t("已精简工具记录")}</span>}
         {canToggle && (
           <span className="shrink-0 flex items-center gap-0.5 text-[10.5px] text-ink-5">
             {open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
@@ -1617,7 +1647,7 @@ export function ToolBubble({ item, cwd, onPreview }: { cwd?: string; item: Extra
         </span>
       </button>
       {/* Edit/Write → 内联 diff。例外条款：diff 保留原有可见性，不藏进普通过程行。 */}
-      {isEdit && input && (
+      {isEdit && input && !item.historyTrimmed && (
         <DiffView
           path={input.file_path || input.path || ""}
           oldStr={input.old_string ?? ""}

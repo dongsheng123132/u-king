@@ -104,10 +104,14 @@ pub async fn claude_send(
     model: Option<String>,
     system: Option<String>,
     on_event: Channel<Value>,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     // 在阻塞线程里跑，避免卡 async runtime
     let slot = super::try_begin_turn(AGENT, &task_id, turn_id)?;
-    tauri::async_runtime::spawn_blocking(move || run_turn(slot, task_id, prompt, cwd, model, system, on_event))
+    tauri::async_runtime::spawn_blocking(move || {
+        let delivery = super::delivery::TurnDelivery::new(on_event);
+        run_turn(slot, task_id, prompt, cwd, model, system, &delivery)?;
+        Ok(delivery.receipt())
+    })
         .await
         .map_err(|e| format!("claude 任务调度失败: {e}"))?
 }
@@ -315,7 +319,7 @@ fn run_turn(
     cwd: Option<String>,
     model: Option<String>,
     system: Option<String>,
-    on_event: Channel<Value>,
+    on_event: &super::delivery::TurnDelivery,
 ) -> Result<(), String> {
     // 持槽后再读会话账本。上一轮持槽直到写完 sid，因此本轮只能看到已经提交的快照。
     crate::installer::check_claude_runtime("claude")?;
@@ -380,7 +384,7 @@ fn run_turn(
     let (resume, model_note) = decide_resume(resume, stored_model, cur_model.clone(), xiapan);
     let thread_note = thread_note.or(model_note.map(str::to_string));
     if let Some(n) = &thread_note {
-        let _ = on_event.send(serde_json::json!({ "kind": "text_done", "text": n }));
+        on_event.send(serde_json::json!({ "kind": "text_done", "text": n }));
     }
 
     let mut tlog = TurnLog::start("chat", "claude", &task_id, explicit_model.as_deref(), resume.is_some());
@@ -425,7 +429,7 @@ fn run_turn(
     if let Some(obj) = cmd_ev.as_object_mut() {
         obj.insert("billing".into(), serde_json::json!(billing));
     }
-    let _ = on_event.send(cmd_ev);
+    on_event.send(cmd_ev);
 
     if let Some(d) = cwd.as_deref().filter(|p| std::path::Path::new(p).is_dir()) {
         c.current_dir(d);
@@ -451,7 +455,7 @@ fn run_turn(
         format!("启动 claude 失败（是否已安装？）: {e}")
     })? else {
         tlog.finish("interrupted", None);
-        let _ = on_event.send(serde_json::json!({"kind":"done","status":"interrupted"}));
+        on_event.send(serde_json::json!({"kind":"done","status":"interrupted"}));
         return Ok(());
     };
     let pid = child.id();
@@ -499,6 +503,9 @@ fn run_turn(
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue; // 非 JSON 行（极少）忽略
             };
+            if v["type"] == "result" && !state.completed() {
+                on_event.capture_result(&v);
+            }
             for ev in state.map_event(&v) {
                 reply.observe(&ev);
                 tlog.on_event(
@@ -518,7 +525,7 @@ fn run_turn(
                     "text" | "text_done" | "tool_start" | "tool_input" | "tool_end" => saw_output = true,
                     _ => {}
                 }
-                let _ = on_event.send(ev);
+                on_event.send(ev);
             }
         }
     }
@@ -587,7 +594,7 @@ fn run_turn(
     // 日志里的定性**读同一个 done 事件**，不另起一套判断 —— 否则界面说「你停了它」、
     // 日志说「它挂了」，两边都不可信（同一事实只留一份，宪法第 8 条）。
     tlog.finish_done(&done, code);
-    let _ = on_event.send(done);
+    on_event.send(done);
     Ok(())
 }
 

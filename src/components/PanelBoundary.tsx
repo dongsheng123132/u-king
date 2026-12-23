@@ -62,7 +62,7 @@ export class PanelBoundary extends Component<Props, State> {
           kind: "ui_panel_crash",
           summary: `面板崩溃[${this.props.name}]: ${(error?.message || String(error)).slice(0, 120)}`,
           detail: `panel=${this.props.name}\nUA=${navigator.userAgent}\n${stack}`,
-        });
+        }).catch(() => {});
       } catch {
         /* 上报失败不致命，本地仍显示错误卡 */
       }
@@ -102,7 +102,7 @@ export class PanelBoundary extends Component<Props, State> {
           }}
         >
           <span style={{ opacity: 0.85, minWidth: 0, wordBreak: "break-word" }}>
-            「{this.props.name}」出错了，已自动上报
+            「{this.props.name}」出错了
           </span>
           <button
             onClick={this.retry}
@@ -173,10 +173,10 @@ export class PanelBoundary extends Component<Props, State> {
             这一块出问题了，其余功能仍可用
           </div>
           <div style={{ opacity: 0.7, marginBottom: 16 }}>
-            出问题的是「{this.props.name}」，已自动上报。左侧其他页面照常使用；点「重试」可以只重开这一块，
-            不影响正在跑的终端和会话。
+            「{this.props.name}」出错了。左侧其他页面照常使用。点「重试」可以只重开这一块，
+            不影响正在跑的终端和会话。默认会尝试发送脱敏错误日志。
             <br />
-            This panel crashed and was auto-reported. The rest of the app keeps working.
+            This panel crashed. Other panels still work. The app tries to send redacted error logs by default.
           </div>
           <div style={{ display: "flex", gap: 10, marginBottom: 14, flexWrap: "wrap" }}>
             <button

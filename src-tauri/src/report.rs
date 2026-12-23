@@ -172,29 +172,49 @@ pub(crate) fn should_report_install_failure(r: &crate::installer::InstallToolRes
 /// `detail`：日志尾部等上下文（截断到 6KB）
 pub fn report_bug(kind: &str, summary: &str, detail: &str) {
     let kind = kind.to_string();
-    let summary = truncate(summary, 160);
-    let detail = truncate(detail, DETAIL_MAX_BYTES);
+    let summary = summary.to_owned();
 
     // 先落**本地**数据基台，再尝试上传。顺序不能反 —— 上面那段注释里的教训就是：
     // 域名在国内不可达时，历史上国内客户的 bug **一条都没收到**。本地这条 append
     // 不依赖网络，永远写得进去，客户机上永远查得到。
     // `msg` 进 metrics 前必须脱敏（红线：metrics 只存，不负责脱敏）。
-    crate::metrics::log_error(&kind, None, &crate::feedback::desensitize(&summary));
+    crate::metrics::log_error(&kind, None, &truncate(&crate::feedback::desensitize(&summary), 160));
 
+    let detail = detail.to_owned();
     std::thread::spawn(move || {
-        let _ = send(&kind, &summary, &detail, &[], true);
+        let _ = send_auto(&kind, &summary, &detail, DETAIL_MAX_BYTES);
     });
+}
+
+// 所有自动发送（含 panic）共用一个出口。开关只影响联网，主动反馈另走 report_feedback。
+fn auto_fields(disabled: Option<&str>, summary: &str, detail: &str, limit: usize) -> Option<(String, String)> {
+    if disabled == Some("1") {
+        return None;
+    }
+    // 必须在截断前脱敏，避免把密钥前缀切掉后剩下可识别的后半截。
+    Some((
+        truncate(&crate::feedback::desensitize(summary), 160),
+        keep_tail_bytes(&crate::feedback::desensitize(detail), limit),
+    ))
+}
+
+fn send_auto(kind: &str, summary: &str, detail: &str, limit: usize) -> Result<(), String> {
+    let disabled = std::env::var("UKING_DISABLE_AUTO_REPORT").ok();
+    let Some((summary, detail)) = auto_fields(disabled.as_deref(), summary, detail, limit) else {
+        return Ok(());
+    };
+    let kind = crate::feedback::desensitize(kind);
+    if !throttle_allow(&kind, &summary) {
+        return Ok(());
+    }
+    send(&kind, &summary, &detail, &[], false).map(|_| ())
 }
 
 /// `shots`：客户明确勾选「同意上传」时才有值 —— 已压缩的 JPEG base64（不含 data: 前缀）。
 /// 服务端用建 issue 的同一把 token 传进仓库，客户端不接触任何凭证。
 ///
-/// `throttle`：自动上报传 true（同签名 24h 只发 1 次 + 每小时上限，见本文件节流节）；
-/// 用户主动反馈传 false（用户亲手点的，永不拦）。
-fn send(kind: &str, summary: &str, detail: &str, shots: &[String], throttle: bool) -> Result<(), String> {
-    if throttle && !throttle_allow(kind, summary) {
-        return Ok(()); // 被节流：本地 metrics/crashlog 已落盘，只是不再发网络
-    }
+/// `human` 由调用路径决定，不能让传入的 kind 决定是否按主动反馈验收。
+fn send(kind: &str, summary: &str, detail: &str, shots: &[String], human: bool) -> Result<Option<u64>, String> {
     let device = crate::device::get_device_key_cached_prefix();
     let body = json!({
         "app": "u-king-mini",
@@ -208,12 +228,12 @@ fn send(kind: &str, summary: &str, detail: &str, shots: &[String], throttle: boo
     });
 
     let payload = serde_json::to_vec(&body).map_err(|_| "无法编码反馈内容")?;
-    post_report(REPORT_URLS, &payload, kind == "user_feedback")
+    post_report(REPORT_URLS, &payload, human)
 }
 
 // 人工反馈不会在服务端去重。仅在确定尚未发送请求的情况下切换域名，
 // 避免共享 curl 的 .NET 重试在回包丢失时重复建单。正文走 stdin，不落盘。
-fn post_report(urls: &[&str], payload: &[u8], human: bool) -> Result<(), String> {
+fn post_report(urls: &[&str], payload: &[u8], human: bool) -> Result<Option<u64>, String> {
     use std::io::Write;
     use std::process::Stdio;
 
@@ -245,7 +265,7 @@ fn post_report(urls: &[&str], payload: &[u8], human: bool) -> Result<(), String>
     Err("无法连接反馈服务，请检查网络后重试".into())
 }
 
-fn check_receipt(response: &str, human: bool) -> Result<(), String> {
+fn check_receipt(response: &str, human: bool) -> Result<Option<u64>, String> {
     const INVALID: &str = "未收到有效的提交回执，请稍后再试";
     let (body, status) = response.trim_end().rsplit_once('\n').ok_or(INVALID)?;
     let code = status.parse::<u16>().map_err(|_| INVALID)?;
@@ -254,25 +274,24 @@ fn check_receipt(response: &str, human: bool) -> Result<(), String> {
     }
     // 不把服务端原文带入提示或日志，避免泄漏诊断信息。
     let receipt: serde_json::Value = serde_json::from_str(body).map_err(|_| INVALID)?;
-    let issue = receipt["issue"].as_u64().is_some_and(|n| n > 0);
+    let issue = receipt["issue"].as_u64().filter(|n| *n > 0);
     let filtered = receipt["ignored"] == true || receipt["dedup"] == true;
-    let accepted = if filtered { !human } else { issue };
-    if receipt["ok"] == true && accepted {
-        Ok(())
-    } else {
-        Err(INVALID.into())
-    }
+    if receipt["ok"] != true || (filtered && human) { return Err(INVALID.into()); }
+    if filtered { return Ok(None); }
+    issue.map(Some).ok_or_else(|| INVALID.to_string())
 }
 
 /// 用户**主动**反馈（技术支持页「一键提交」用）。与自动上报同一条链路（服务端建 Issue），
 /// 但**同步**发送并把成功/失败如实返回给前端（自动上报是 fire-and-forget，反馈要给用户确认）。
 /// `summary`/`detail` 须由调用方**先脱敏**（feedback.rs 负责），本函数只管发。
-pub fn report_feedback(summary: &str, detail: &str, shots: &[String]) -> Result<(), String> {
+pub fn report_feedback(summary: &str, detail: &str, shots: &[String]) -> Result<u64, String> {
     // 标题取**开头**：`truncate` 保的是尾部（对日志正确——报错都在最后），但用户反馈的第一句
     // 开头才是主语，截尾会得到一条「…的时候就没反应了」这种看不出说啥的 Issue 标题。
     let summary = truncate_head(summary, 160);
-    let detail = truncate(detail, 10 * 1024);
-    send("user_feedback", &summary, &detail, shots, false)
+    // 联系方式和用户原话在最前面，不能被后续诊断挤掉。
+    let detail = truncate_head(detail, 10 * 1024);
+    send("user_feedback", &summary, &detail, shots, true)?
+        .ok_or_else(|| "未收到有效的提交回执，请稍后再试".to_string())
 }
 
 /// 安装 panic hook：崩溃也上报（panic=abort 下 hook 仍会先执行）。
@@ -292,7 +311,7 @@ pub fn install_panic_hook() {
         crate::crashlog::record("panic", "应用崩溃", &msg);
         crate::metrics::log_error("panic", None, &crate::feedback::desensitize(&msg));
         // 同步发送（每次连接最多 15 秒），abort 前尽力送出
-        let _ = send_blocking_quick("panic", "应用崩溃", &msg);
+        let _ = send_auto("panic", "应用崩溃", &msg, 2048);
         // 不再调用标准 default hook：它把 panic 信息写 stderr，写失败会**二次 panic**
         // （windows_subsystem=windows 下 stderr 常是已关闭的管道 → os error 232「管道正在被
         // 关闭」，正是 #191 的崩溃根因）。这里自己用忽略错误的写法输出，坏管道时静默跳过，
@@ -300,10 +319,6 @@ pub fn install_panic_hook() {
         use std::io::Write;
         let _ = writeln!(std::io::stderr(), "panic: {msg}");
     }));
-}
-
-fn send_blocking_quick(kind: &str, summary: &str, detail: &str) -> Result<(), String> {
-    send(kind, summary, &truncate(detail, 2048), &[], true)
 }
 
 /// 保**尾部** n 个字符 —— 日志用（报错总在最后）。
@@ -474,6 +489,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn automatic_reports_respect_opt_out_and_scrub_before_truncation() {
+        assert!(auto_fields(Some("1"), "panic", "private", 2048).is_none());
+        for flag in [None, Some("0")] {
+            let raw = concat!("sk-", "abc123 failed");
+            let (title, detail) = auto_fields(flag, "demo@example.com", raw, 11).unwrap();
+            assert!(!title.contains("example.com"));
+            assert_eq!(detail, "*** failed");
+        }
+    }
+
+    #[test]
     fn feedback_curl_posts_once_even_when_the_server_returns_503() {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
@@ -512,7 +538,8 @@ mod tests {
     #[test]
     fn feedback_requires_a_created_issue_and_http_success() {
         let valid = r#"{"ok":true,"issue":7}"#;
-        assert!(check_receipt(&format!("{valid}\r\n201\n"), true).is_ok());
+        assert_eq!(check_receipt(&format!("{valid}\r\n201\n"), true), Ok(Some(7)));
+        assert!(check_receipt("{\"ok\":true,\"issue\":7,\"dedup\":true}\n200", true).is_err());
         for code in [301, 401, 429, 503] {
             assert!(check_receipt(&format!("{valid}\n{code}"), true).is_err());
         }

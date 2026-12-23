@@ -93,6 +93,19 @@ fn scrub_word(word: &str) -> String {
 /// 不引 regex（本项目纯 std），用"按分隔符切词 + 逐词判定"实现；分隔符保留原样，
 /// 只替换词本身，故 URL / 版本号 / 模型 id 这类可读信息不受影响，诊断仍然有用。
 pub fn desensitize(input: &str) -> String {
+    // 带凭据字段的行整体隐藏，覆盖短密码、JWT、Cookie 等无法靠长度或前缀判断的值。
+    let filtered = input.split('\n').map(|line| {
+        let lower = line.to_ascii_lowercase();
+        if ["authorization:", "bearer ", "cookie:", "password=", "password:", "\"password\"",
+            "x-api-key:", "api_key=", "api-key=", "\"api_key\"", "access_token=", "\"token\"", "\"access_token\""]
+            .iter().any(|&field| lower.contains(field))
+        {
+            "***"
+        } else {
+            line
+        }
+    }).collect::<Vec<_>>().join("\n");
+    let input = filtered.as_str();
     // 先做整串替换：本机用户名（路径里最常泄露的真实身份）。
     let user = username();
     let pre = if user.len() >= 2 {
@@ -218,6 +231,14 @@ pub fn collect_diagnostics() -> String {
     s.push_str(&format!("系统: {} / {}\n", std::env::consts::OS, std::env::consts::ARCH));
     s.push_str(&format!("设备Key(前缀): {}\n", crate::device::get_device_key_cached_prefix()));
 
+    // 聊天记录只取原有诊断尾部，优先于可能很长的安装日志，避免提交时被截掉。
+    let tails = crate::ulog::all_tails(2048);
+    if let Some((_, tail)) = tails.iter().find(|(module, _)| module == "chat") {
+        s.push_str("\n-- chat 日志尾部 --\n");
+        s.push_str(tail.trim());
+        s.push('\n');
+    }
+
     // 已装工具（只读探测，与「已装」徽标同口径）。
     let claude = crate::installer::tool_installed("claude");
     let codex = crate::installer::tool_installed("codex");
@@ -341,8 +362,8 @@ pub fn collect_diagnostics() -> String {
     // 它的日志就自动出现在诊断里，不必回头改这里。否则迟早出现「功能加了、日志也写了，
     // 但忘了接进诊断，客户报错照样查不到」——那正是 0.9.78 之前 T-King 的处境。
     // install 已在上面用更大预算单独取过，跳过免得重复占正文额度。
-    for (module, tail) in crate::ulog::all_tails(2048) {
-        if module == "install" {
+    for (module, tail) in tails {
+        if module == "install" || module == "chat" {
             continue;
         }
         s.push_str(&format!("\n-- {} 日志尾部 --\n", friendly_log_name(&module)));
@@ -366,11 +387,7 @@ pub fn collect_diagnostics() -> String {
 
 // ———————————————— 截图（粘贴的图片） ————————————————
 
-/// 用户粘贴的截图落盘目录 `~/.uking/feedback/`。
-///
-/// 为什么不直接把图发出去：上报链路终点是 GitHub Issue，body 有 8000 字上限，base64 图片
-/// 塞不下。所以图**留在本机**，反馈正文里注明「附了 N 张截图 + 路径」，页面给「打开截图
-/// 文件夹」让用户拖进邮件发给作者 —— 零服务端改动，今天就能用。
+/// 用户粘贴的截图落盘目录 `~/.uking/feedback/`。本地路径不随反馈提交。
 pub fn shots_dir() -> PathBuf {
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
@@ -379,7 +396,7 @@ pub fn shots_dir() -> PathBuf {
 }
 
 /// 保存一张粘贴进来的截图。`data_url` 形如 `data:image/png;base64,xxxx`。
-/// 返回落盘的绝对路径（前端展示 + 提交时随正文带上）。
+/// 返回落盘的绝对路径，仅供前端本地展示。
 pub fn save_shot(data_url: &str) -> Result<String, String> {
     let (mime, b64) = data_url
         .strip_prefix("data:")
@@ -455,17 +472,8 @@ pub fn open_shots_dir() -> Result<(), String> {
     open_dir(&dir)
 }
 
-/// 提交用户反馈（同步）：把用户文字（脱敏）+（可选）诊断，走 `report::report_feedback` 上报。
-/// 返回人话结果给前端。`message` 空则拒绝（避免空反馈）。
-/// `shots`：截图在客户机的落盘路径（永远随正文带上，只是文字）。
-/// `shot_data`：**客户明确勾选「同意上传截图」时**前端压好的 JPEG base64；不勾选就是空数组。
-/// 图片上传是可选增强 —— 传失败绝不能影响反馈本身，收到客户的话永远比收到图重要。
-pub fn submit_feedback(
-    message: &str,
-    include_diagnostics: bool,
-    shots: &[String],
-    shot_data: &[String],
-) -> Result<String, String> {
+/// 只有独立选填的回联字段按原样写入正文。标题、日志和自动上报不拼接它。
+fn feedback_text(message: &str, contact: Option<&str>) -> Result<(String, String), String> {
     let msg = message.trim();
     if msg.is_empty() {
         return Err("请先写一句你遇到的问题或建议".into());
@@ -475,26 +483,39 @@ pub fn submit_feedback(
 
     let mut detail = String::new();
     detail.push_str("【用户反馈】\n");
+    if let Some(value) = contact.map(str::trim).filter(|s| !s.is_empty()) {
+        let email = value.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
+                && local.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+                && domain.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        });
+        let wechat = (6..=20).contains(&value.len()) && value.starts_with(|c: char| c.is_ascii_alphabetic())
+            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
+        if value.len() > 254 || looks_like_secret(value) || !(email || wechat) {
+            return Err("请填写有效的邮箱或微信号，也可留空".into());
+        }
+        detail.push_str(&format!("联系方式：{value}\n"));
+    }
     detail.push_str(&clean_msg);
     detail.push('\n');
-    // 截图留在客户机（issue body 塞不下图），这里只记数量+文件名，作者需要时可让客户
-    // 用「打开截图文件夹」发过来。路径过脱敏（中文用户名等）。
-    if !shots.is_empty() {
-        detail.push_str(&format!(
-            "\n【用户附了 {} 张截图（在客户机本地，需要时请向用户索取）】\n",
-            shots.len()
-        ));
-        for s in shots {
-            detail.push_str(&format!("- {}\n", desensitize(s)));
-        }
-    }
+    Ok((summary, detail))
+}
+
+/// `shot_data` 仅包含本次同意上传的 JPEG，不接收本机路径。
+pub fn submit_feedback(
+    message: &str,
+    include_diagnostics: bool,
+    contact: Option<&str>,
+    shot_data: &[String],
+) -> Result<String, String> {
+    let (summary, mut detail) = feedback_text(message, contact)?;
     if include_diagnostics {
         detail.push('\n');
         detail.push_str(&collect_diagnostics());
     }
 
     crate::report::report_feedback(&summary, &detail, shot_data)
-        .map(|_| "反馈已提交，谢谢！我们会尽快查看。".to_string())
+        .map(|issue| issue.to_string())
 }
 
 /// 打开日志所在文件夹（让用户手动把日志附到邮件里）。找不到则打开临时目录兜底。
@@ -535,7 +556,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_explicit_reply_contact_survives_in_feedback_body() {
+        let (title, body) = feedback_text("failed demo@example.com", Some("demo@example.com")).unwrap();
+        assert!(!title.contains("example.com"));
+        assert_eq!(body.matches("demo@example.com").count(), 1);
+        assert!(feedback_text("demo", Some("demo_123")).unwrap().1.contains("demo_123"));
+        assert!(!feedback_text("demo@example.com", None).unwrap().1.contains("example.com"));
+        for invalid in ["demo_user\nextra", concat!("sk-", "abc123"), "user@example.com@other"] {
+            assert!(feedback_text("demo", Some(invalid)).is_err());
+        }
+    }
+
+    #[test]
     fn redacts_secrets_keeps_signal() {
+        assert_eq!(desensitize("HTTP 401\nAuthorization: Bearer demo.demo.demo\nCookie: session=demo\npassword=demo"), "HTTP 401\n***\n***\n***");
         // sk- 设备 Key / new-api token → 抹掉
         let out = desensitize("token=sk-abc123 failed");
         assert!(!out.contains("sk-abc123"), "sk- key should be redacted: {out}");

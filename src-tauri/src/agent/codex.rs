@@ -211,14 +211,18 @@ pub async fn codex_send(
     model: Option<String>,
     system: Option<String>,
     on_event: Channel<Value>,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     let slot = super::try_begin_turn(AGENT, &task_id, turn_id)?;
-    tauri::async_runtime::spawn_blocking(move || run_turn(slot, task_id, prompt, cwd, model, system, on_event))
+    tauri::async_runtime::spawn_blocking(move || {
+        let delivery = super::delivery::TurnDelivery::new(on_event);
+        run_turn(slot, task_id, prompt, cwd, model, system, &delivery)?;
+        Ok(delivery.receipt())
+    })
         .await
         .map_err(|e| format!("codex 任务调度失败: {e}"))?
 }
 
-fn run_turn(slot: super::TurnSlotGuard, task_id: String, prompt: String, cwd: Option<String>, model: Option<String>, system: Option<String>, on_event: Channel<Value>) -> Result<(), String> {
+fn run_turn(slot: super::TurnSlotGuard, task_id: String, prompt: String, cwd: Option<String>, model: Option<String>, system: Option<String>, on_event: &super::delivery::TurnDelivery) -> Result<(), String> {
     // 取上一轮 thread_id（有则 resume 续接）。**从盘上取** —— 关掉 U-King 再打开、
     // 甚至重启电脑，这个会话依旧接着上文说。以前记在进程内存里，界面上会话和聊天记录
     // 都还在、只有模型不知道「刚才」是什么，看起来像 AI 变笨了。见 `threads.rs`。
@@ -245,7 +249,7 @@ fn run_turn(slot: super::TurnSlotGuard, task_id: String, prompt: String, cwd: Op
         other => (other, None),
     };
     if let Some(n) = &thread_note {
-        let _ = on_event.send(serde_json::json!({ "kind": "text_done", "text": n }));
+        on_event.send(serde_json::json!({ "kind": "text_done", "text": n }));
     }
     // 静默账本 —— 和 claude 那条路共用一份实现（理由见 `agent/mod.rs::TurnLog`）。
     let mut tlog = TurnLog::start("chat", "codex", &task_id, model.as_deref(), resume.is_some());
@@ -306,7 +310,7 @@ fn run_turn(slot: super::TurnSlotGuard, task_id: String, prompt: String, cwd: Op
         if let Some(obj) = cmd_ev.as_object_mut() {
             obj.insert("billing".into(), json!(billing));
         }
-        let _ = on_event.send(cmd_ev);
+        on_event.send(cmd_ev);
     }
 
     if let Some(d) = cwd.as_deref().filter(|p| std::path::Path::new(p).is_dir()) {
@@ -320,7 +324,7 @@ fn run_turn(slot: super::TurnSlotGuard, task_id: String, prompt: String, cwd: Op
         format!("启动 codex 失败（是否已安装？）: {e}")
     })? else {
         tlog.finish("interrupted", None);
-        let _ = on_event.send(serde_json::json!({"kind":"done","status":"interrupted"}));
+        on_event.send(serde_json::json!({"kind":"done","status":"interrupted"}));
         return Ok(());
     };
     let pid = child.id();
@@ -360,7 +364,7 @@ fn run_turn(slot: super::TurnSlotGuard, task_id: String, prompt: String, cwd: Op
                     ev.get("kind").and_then(|k| k.as_str()).unwrap_or(""),
                     ev.get("name").and_then(|n| n.as_str()),
                 );
-                let _ = on_event.send(ev);
+                on_event.send(ev);
             }
         }
     }
@@ -393,7 +397,7 @@ fn run_turn(slot: super::TurnSlotGuard, task_id: String, prompt: String, cwd: Op
     }
     // 定性读同一个 done 事件，不另起一套判断（同 claude.rs）。
     tlog.finish_done(&done, code);
-    let _ = on_event.send(done);
+    on_event.send(done);
     Ok(())
 }
 
