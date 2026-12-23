@@ -123,6 +123,17 @@ def capture(clip, out, ids, role):
     return dict(status="needs_review", **card)
 
 
+def decode_delta(a, b):
+    # Same H.264 bytes, x86 Windows vs ARM macOS. swscale differs by up to 2/255.
+    # This applies only to RGB reconstruction. File digests remain exact.
+    require(len(a) == len(b) and a, "参考图与原帧尺寸不一致")
+    if a == b:
+        return 0
+    peak = max(abs(x - y) for x, y in zip(a, b))
+    require(peak <= 2, "参考图与原帧不一致")
+    return peak
+
+
 def verify(clip, out, review):
     raw = (out / "cast.json").read_bytes()
     card = json.loads(raw)
@@ -136,11 +147,11 @@ def verify(clip, out, review):
     )
     paths = [out / (k + ".png") for k in ANGLES]
     require(list(map(sha, paths)) == card["views_sha256"], "参考图缺失、顺序错误或换版")
+    deltas = []
     for n, path in zip(ids, paths):
         ref = ff(clip, ["-vf", f"select=eq(n\\,{n}),format=rgb24", "-f", "rawvideo"])
-        require(
-            ref == ff(path, ["-pix_fmt", "rgb24", "-f", "rawvideo"]),
-            "参考图与原帧不一致",
+        deltas.append(
+            decode_delta(ref, ff(path, ["-pix_fmt", "rgb24", "-f", "rawvideo"]))
         )
     compare(paths)
     require(
@@ -149,7 +160,7 @@ def verify(clip, out, review):
         "核验期间素材发生变化",
     )
     if not review:
-        return dict(status="needs_review", **card)
+        return dict(status="needs_review", decode_peak=deltas, **card)
     record = json.loads(review.read_bytes())
     require(record["card_sha256"] == digest(raw), "旧审片单不能用于当前角色卡")
     text = lambda k: isinstance(k, str) and k.strip()
@@ -162,6 +173,7 @@ def verify(clip, out, review):
     return dict(
         status="blocked" if missing else "approved",
         blocked=missing,
+        decode_peak=deltas,
         card_sha256=digest(raw),
         **card,
     )
