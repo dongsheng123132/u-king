@@ -144,6 +144,7 @@ const UDRAMA: Pack = Pack {
     files: &[
         ("SKILL.md", include_str!("../skills/udrama/SKILL.md")),
         ("MV.md", include_str!("../skills/udrama/MV.md")),
+        ("scripts/cast.py", include_str!("../skills/udrama/scripts/cast.py")),
         ("scripts/mv_check.py", include_str!("../skills/udrama/scripts/mv_check.py")),
     ],
 };
