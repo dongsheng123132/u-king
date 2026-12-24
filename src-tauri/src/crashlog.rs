@@ -64,8 +64,8 @@
 //! 而不是在这里抄第二份。）
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// 日志模块名 → `~/.uking/logs/crash.log`。诊断采集扫目录，写这儿就自动被带上。
 const MODULE: &str = "crash";
@@ -99,23 +99,27 @@ const HEARTBEAT_SECS: u64 = 30;
 /// 正是最该看清的那一类，却偏偏一个数字都给不出。首拍提前到 3 秒，把 0~30 秒这段填上。
 const FIRST_BEAT_SECS: u64 = 3;
 
-/// 上次运行活了多久算「短命」。短命的异常退出 = 启动即崩 / 崩溃循环，是真信号，
-/// 值得占用一次自动上报；跑了很久的多半是关机，只留本地不打扰服务端。
+/// 只按末次心跳筛选自动报告，单次短记录不能证明发生过崩溃或循环。
 const SHORT_RUN_SECS: u64 = 120;
 
-/// 心跳线程只该有一个（`begin_session` 万一被调两次也不重复起线程）。
-static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 心跳检查和写盘必须与退出删标记互斥，否则最后一次心跳会复活已销账的会话。
+struct Session {
+    dir: PathBuf,
+    started: u64,
+    clock: Instant,
+}
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 /// 上次运行没有正常收尾时，[`begin_session`] 交出来的事实。
 ///
-/// 刻意只给**事实**（活了多久、日志尾巴）和一个**判据**（像不像崩溃循环），不给结论：
+/// 刻意只给**事实**（活了多久、日志尾巴）和一个**判据**（是否在上报范围），不给结论：
 /// 「异常退出」这件事我们分不出关机 / 被杀 / 崩溃，编一个结论只会误导下一个排障的人。
 pub struct UncleanExit {
     /// 上次从启动到**末次心跳**活了多少秒。这是**下界**不是精确值：心跳之后到真正死掉
-    /// 那段没人记录（首拍 3 秒、之后 30 秒一拍）。判「像不像崩溃循环」够用了。
+    /// 那段没人记录（首拍 3 秒、之后 30 秒一拍）。
     pub lived_secs: u64,
-    /// 短命 = 值得自动上报。跑得久的多半是关机，只留本地免得淹了 issue 区。
-    pub looks_like_crash_loop: bool,
+    /// 短记录值得自动上报，长记录只留本地。
+    pub short_run: bool,
     /// 一句话摘要（进 Issue 标题）。
     pub summary: String,
     /// crash.log 的尾巴（进 Issue 正文）。
@@ -235,7 +239,8 @@ const PRODUCT_IMAGE_STEMS: &[&str] = &["u-king", "u-king-mini"];
 /// 这个镜像名是不是本产品（忽略 `.exe`、大小写、路径前缀）。
 fn is_product_image(name: &str) -> bool {
     let file = name.rsplit(['\\', '/']).next().unwrap_or(name);
-    let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
+    let stem = file.rsplit_once('.').filter(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+        .map_or(file, |(stem, _)| stem);
     PRODUCT_IMAGE_STEMS.iter().any(|p| p.eq_ignore_ascii_case(stem))
 }
 
@@ -306,10 +311,16 @@ fn record_unclean(dir: &std::path::Path, prev: &serde_json::Value) -> UncleanExi
     let beat = prev.get("beat_at").and_then(|v| v.as_u64()).unwrap_or(started);
     let ver = prev.get("version").and_then(|v| v.as_str()).unwrap_or("?").to_string();
     let pid = prev.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
-    let lived = beat.saturating_sub(started);
+    // 新标记优先用单调时钟。旧标记缺时间、时间倒退时只留本地，不能用 0 秒冒充启动即崩。
+    let elapsed = prev.get("elapsed_secs").and_then(|v| v.as_u64()).or_else(|| {
+        let last = prev.get("beat_at")?.as_u64()?;
+        (started > 0).then_some(last)?.checked_sub(started)
+    });
+    let lived = elapsed.unwrap_or(0);
     // 说「至少」而不是「约」：`lived` = 末次心跳 - 启动，心跳之后到真正死掉那段没人记，
     // 所以它天生是**下界**。写成「约」会让人拿它当精确值去推断，宁可说得保守。
-    let summary = format!("上次运行没有正常退出（至少跑了 {lived} 秒，末次心跳 pid={pid} 版本 {ver}）");
+    let duration = elapsed.map(|s| format!("至少运行 {s} 秒")).unwrap_or_else(|| "时长未知".into());
+    let summary = format!("未找到上次正常退出记录（{duration}，末次心跳 pid={pid} 版本 {ver}）");
 
     push_event(
         dir,
@@ -318,18 +329,17 @@ fn record_unclean(dir: &std::path::Path, prev: &serde_json::Value) -> UncleanExi
         serde_json::json!({
             "prev_started_at": started,
             "prev_last_beat_at": beat,
-            "lived_secs": lived,
+            "lived_secs": elapsed,
             "prev_version": ver,
             "prev_pid": pid,
             // 我们分不出关机/被杀/崩溃，如实标注判据，别让读的人以为这是结论。
-            "note": "没有正常退出：崩溃、被杀软或任务管理器结束、关机/注销都会这样。跑得越短越像崩溃。",
+            "note": "心跳时间是下界。关机、注销、进程被结束或崩溃都可能留下标记。",
         }),
     );
 
     UncleanExit {
         lived_secs: lived,
-        // 短命 = 启动即崩 / 崩溃循环，是真信号；跑了很久的多半是关机，不值得占一次上报。
-        looks_like_crash_loop: lived <= SHORT_RUN_SECS,
+        short_run: elapsed.is_some_and(|s| s <= SHORT_RUN_SECS),
         summary,
         log_tail: crate::ulog::tail_in(dir, MODULE, 4096).unwrap_or_default(),
     }
@@ -341,14 +351,30 @@ fn record_unclean(dir: &std::path::Path, prev: &serde_json::Value) -> UncleanExi
 /// 「上次没干净退出认不认得出来」一个字节都不在动作表里，形状体检（conformance）盖不住它，
 /// 只能靠喂一份陈旧标记进去、断言它被读成什么。
 fn settle_previous(dir: &std::path::Path) -> Option<UncleanExit> {
-    settle_previous_with(dir, &crate::installer::pid_image_name)
+    // 只在首次写本次标记前处理被系统复用的同 PID。平时检查必须继续跳过自己。
+    let own = my_session_path(dir);
+    let recycled = read_json(&own).map(|prev| (own, prev));
+    settle_files(dir, recycled.into_iter().chain(stale_session_files(dir)), &crate::installer::pid_image_name)
 }
 
 /// 同上，但存活探测可注入 —— 「多开不该记成崩溃」这条**只能**这么测：
 /// 真去造一个活着的同名进程既慢又不可靠，而它恰恰是这次修复的全部要点。
+#[cfg(test)]
 fn settle_previous_with(dir: &std::path::Path, probe: &dyn Fn(u32) -> Option<String>) -> Option<UncleanExit> {
+    settle_files(dir, stale_session_files(dir), probe)
+}
+
+fn settle_files(
+    dir: &std::path::Path,
+    files: impl IntoIterator<Item = (PathBuf, serde_json::Value)>,
+    probe: &dyn Fn(u32) -> Option<String>,
+) -> Option<UncleanExit> {
     let mut worst: Option<UncleanExit> = None;
-    for (path, prev) in stale_session_files(dir) {
+    for (path, prev) in files {
+        if prev.get("clean_exit").and_then(|v| v.as_bool()) == Some(true) {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
         let pid = prev.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         if is_live_sibling(&prev, pid, probe) {
             // 另一个实例正跑着。**标记留着别删** —— 那是它的命，得由它自己销账。
@@ -356,9 +382,9 @@ fn settle_previous_with(dir: &std::path::Path, probe: &dyn Fn(u32) -> Option<Str
         }
         let ue = record_unclean(dir, &prev);
         let _ = std::fs::remove_file(&path);
-        // 多份一起结账时，把**最短命**的那条交出去：它最像崩溃循环，最值得占一次上报。
+        // 时长未知的标记不能盖过有完整心跳的短记录。
         worst = match worst {
-            Some(w) if w.lived_secs <= ue.lived_secs => Some(w),
+            Some(w) if w.short_run && (!ue.short_run || w.lived_secs <= ue.lived_secs) => Some(w),
             _ => Some(ue),
         };
     }
@@ -366,7 +392,7 @@ fn settle_previous_with(dir: &std::path::Path, probe: &dyn Fn(u32) -> Option<Str
 }
 
 /// 落一份本次会话的标记（心跳也复用它，只是 `beat_at` 换成当前时刻）。
-fn write_marker(dir: &std::path::Path, started: u64) {
+fn write_marker(dir: &std::path::Path, started: u64, elapsed: u64) {
     write_json(
         &my_session_path(dir),
         &serde_json::json!({
@@ -375,6 +401,7 @@ fn write_marker(dir: &std::path::Path, started: u64) {
             "version": env!("CARGO_PKG_VERSION"),
             "started_at": started,
             "beat_at": now(),
+            "elapsed_secs": elapsed,
         }),
     );
 }
@@ -389,30 +416,41 @@ fn write_marker(dir: &std::path::Path, started: u64) {
 /// **要不要为它上报由调用方决定** —— 本模块只管取证落盘，不认识网络，
 /// 好让「删掉上报」和「删掉取证」互不牵连（模块独立铁律）。
 pub fn begin_session() -> Option<UncleanExit> {
-    if SESSION_ACTIVE.swap(true, Ordering::SeqCst) {
+    let mut active = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if active.is_some() {
         return None;
     }
     let dir = crate::ulog::log_dir();
     let unclean = settle_previous(&dir);
     let started = now();
-    write_marker(&dir, started);
+    let clock = Instant::now();
+    write_marker(&dir, started, 0);
+    *active = Some(Session { dir, started, clock });
+    drop(active);
 
     // —— 心跳 ——
-    // 存在的意义：没有它，异常退出只知道「上次没退干净」，不知道死在什么时候、活了多久，
-    // 而「活了多久」正是区分崩溃循环和关机的唯一依据。
-    std::thread::spawn(move || {
+    // 启动失败不应让取证线程成为崩溃源。
+    if std::thread::Builder::new().spawn(move || {
         let mut wait = FIRST_BEAT_SECS;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(wait));
-            if !SESSION_ACTIVE.load(Ordering::SeqCst) {
+            if !heartbeat(&SESSION, clock) {
                 return;
             }
-            write_marker(&crate::ulog::log_dir(), started);
             wait = HEARTBEAT_SECS;
         }
-    });
+    }).is_err() {
+        crate::ulog::write(MODULE, "[session] 心跳线程启动失败");
+    }
 
     unclean
+}
+
+fn heartbeat(session: &Mutex<Option<Session>>, clock: Instant) -> bool {
+    let active = session.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = active.as_ref().filter(|s| s.clock == clock) else { return false };
+    write_marker(&s.dir, s.started, s.clock.elapsed().as_secs());
+    true
 }
 
 /// 正常收尾：删标记 + 留一行。**幂等**，多调几次没关系。
@@ -421,13 +459,22 @@ pub fn begin_session() -> Option<UncleanExit> {
 /// 托盘退出走 `RunEvent::Exit`，绕过 `prevent_close` 的 `process::exit`（卸载 / 自升级重启）
 /// 得手动调 —— 否则每次自升级都会给自己记一笔假崩溃。
 pub fn end_session() {
-    if !SESSION_ACTIVE.swap(false, Ordering::SeqCst) {
-        return;
-    }
+    finish_session(&SESSION);
+}
+
+fn finish_session(session: &Mutex<Option<Session>>) {
+    let mut active = session.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = active.take() else { return };
     // **只删自己那份。** 老版本删的是全机器共用的那一份 —— 多开时等于替还在跑的兄弟实例
     // 销了账，之后它真崩了盘上一点痕迹都没有（静默漏记，比多记坏得多）。
-    let _ = std::fs::remove_file(my_session_path(&crate::ulog::log_dir()));
-    crate::ulog::write(MODULE, "[exit] 正常退出");
+    let path = my_session_path(&s.dir);
+    if let Err(err) = std::fs::remove_file(&path) {
+        // Windows 上文件可能允许写却不允许删。保留明确的退出凭证，避免下次误报。
+        if err.kind() != std::io::ErrorKind::NotFound {
+            write_json(&path, &serde_json::json!({ "clean_exit": true }));
+        }
+    }
+    crate::ulog::write_in(&s.dir, MODULE, "[exit] 正常退出");
 }
 
 /// 当前会话标记还在不在。`--crash-test` 的判据；也是「begin_session 到底跑没跑」的直接证据。
@@ -569,7 +616,7 @@ mod tests {
     /// 每个用例一个独立临时目录 —— 绝不碰用户真实的 `~/.uking`（宪法第 10 条）。
     /// 不用随机数：进程 id + 递增计数器就够唯一，且可复现。
     fn tmp(tag: &str) -> PathBuf {
-        use std::sync::atomic::AtomicU32;
+        use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::SeqCst);
         let d = std::env::temp_dir().join(format!("uking-crashlog-test-{}-{tag}-{n}", std::process::id()));
@@ -681,7 +728,7 @@ mod tests {
 
         let got = settle_previous_with(&d, &dead).expect("有陈旧标记就必须认出异常退出");
         assert!((11..=13).contains(&got.lived_secs), "活了多久要算对，实际 {}", got.lived_secs);
-        assert!(got.looks_like_crash_loop, "12 秒就死 = 崩溃循环，必须够格上报");
+        assert!(got.short_run, "12 秒的短心跳值得上报");
 
         let v = inspect_in(&d);
         assert_eq!(v["unclean_exits"], 1, "异常退出要进账本：{v}");
@@ -695,7 +742,7 @@ mod tests {
         stale_marker(&d, 3 * 3600, 1);
 
         let got = settle_previous_with(&d, &dead).expect("仍然是异常退出，要留痕");
-        assert!(!got.looks_like_crash_loop, "跑了 3 小时不该被当成崩溃循环");
+        assert!(!got.short_run, "跑了 3 小时只留本地记录");
         assert_eq!(inspect_in(&d)["unclean_exits"], 1, "但账本里一条都不能少");
     }
 
@@ -703,10 +750,56 @@ mod tests {
     #[test]
     fn clean_exit_leaves_nothing_to_settle() {
         let d = tmp("clean");
-        write_marker(&d, now() - 60);
-        let _ = std::fs::remove_file(my_session_path(&d)); // end_session 干的事
+        let clock = Instant::now();
+        let session = Mutex::new(Some(Session { dir: d.clone(), started: now(), clock }));
+        assert!(heartbeat(&session, clock));
+        assert!(my_session_path(&d).exists());
+        finish_session(&session);
+        assert!(!heartbeat(&session, clock), "迟到的心跳不能重新写回已经删除的标记");
+        assert!(!my_session_path(&d).exists());
         assert!(settle_previous_with(&d, &dead).is_none(), "标记被正常清掉后，不许报异常退出");
         assert_eq!(inspect_in(&d)["unclean_exits"], 0);
+    }
+
+    #[test]
+    fn recycled_own_pid_is_settled_once_before_first_heartbeat() {
+        let d = tmp("own-pid");
+        write_marker(&d, now() - 63, 63);
+        let got = settle_previous(&d).unwrap();
+        assert_eq!(got.lived_secs, 63);
+        assert!(got.summary.contains("至少运行 63 秒"));
+        assert!(!got.summary.contains("崩溃循环"));
+        assert!(settle_previous(&d).is_none());
+        assert_eq!(inspect_in(&d)["unclean_exits"], 1);
+    }
+
+    #[test]
+    fn startup_without_a_session_cannot_erase_prior_evidence() {
+        let d = tmp("no-session");
+        write_marker(&d, now() - 33, 33);
+        finish_session(&Mutex::new(None));
+        assert_eq!(settle_previous(&d).unwrap().lived_secs, 33);
+        write_json(&my_session_path(&d), &serde_json::json!({"clean_exit": true}));
+        assert!(settle_previous(&d).is_none(), "正常退出时未删掉的标记不能误报");
+        assert_eq!(inspect_in(&d)["unclean_exits"], 1);
+    }
+
+    #[test]
+    fn bad_clock_does_not_invent_an_instant_crash_or_hide_a_real_short_record() {
+        let d = tmp("clock");
+        let bad = serde_json::json!({"pid": 4321, "started_at": 300, "beat_at": 100});
+        let unknown = record_unclean(&d, &bad);
+        assert!(!unknown.short_run && unknown.summary.contains("时长未知"));
+        assert!(inspect_in(&d)["events"][0]["lived_secs"].is_null());
+        write_marker(&d, now() + 3600, 630);
+        let long = settle_previous(&d).unwrap();
+        assert_eq!(long.lived_secs, 630);
+        assert!(!long.short_run);
+        write_json(&d.join(".session-4321.json"), &bad);
+        stale_marker_pid(&d, 8765, 63, 1);
+        let got = settle_previous_with(&d, &dead).unwrap();
+        assert!(got.short_run);
+        assert_eq!(got.lived_secs, 63);
     }
 
     /// 🔴 **这次修复的主判据**：另一个实例正跑着 ≠ 上次崩了。
@@ -739,7 +832,7 @@ mod tests {
     fn sibling_with_different_image_name_is_still_a_sibling() {
         let d = tmp("sibling-renamed");
         stale_marker_with_app(&d, 4321, 600, 1, "u-king");
-        let other_build = |_pid: u32| Some("U-King.exe".to_string());
+        let other_build = |_pid: u32| Some("U-King.Exe".to_string());
 
         assert!(
             settle_previous_with(&d, &other_build).is_none(),
@@ -761,7 +854,7 @@ mod tests {
         stale_marker_with_app(&d, 4321, 8, 1, "u-king");
         let stranger = |_pid: u32| Some("notepad.exe".to_string());
         let got = settle_previous_with(&d, &stranger).expect("陌生进程占着 pid ≠ 我还活着");
-        assert!(got.looks_like_crash_loop, "8 秒就死，仍是崩溃循环");
+        assert!(got.short_run, "8 秒的短记录仍应上报");
         assert_eq!(inspect_in(&d)["unclean_exits"], 1, "这条真崩溃必须进账本");
     }
 
@@ -772,7 +865,7 @@ mod tests {
         stale_marker_with_app(&d, 4321, 30, 1, "some-other-app");
         let alive = |_pid: u32| Some("u-king-mini.exe".to_string());
         let got = settle_previous_with(&d, &alive).expect("别的产品 ≠ 另一个自己");
-        assert!(got.looks_like_crash_loop, "30 秒就没了，仍是崩溃循环");
+        assert!(got.short_run, "30 秒的短记录仍应上报");
     }
 
     /// 探不出来（`tasklist` 挂了 / 被杀软钩住 / 非 Windows 上没有 ps）时的失败方向：
@@ -794,7 +887,7 @@ mod tests {
         // pid 活着，但跑的是别人（记事本）。
         let stranger = |_pid: u32| Some("notepad.exe".to_string());
         let got = settle_previous_with(&d, &stranger).expect("陌生进程占了这个 pid ≠ 我还活着");
-        assert!(got.looks_like_crash_loop, "8 秒就死，仍然是崩溃循环");
+        assert!(got.short_run, "8 秒的短记录仍应上报");
     }
 
     /// 一实例一份标记：两个实例各自的记录**互不覆盖**，各结各的账。
@@ -809,10 +902,10 @@ mod tests {
 
         let got = settle_previous_with(&d, &dead).expect("两份都没销账，得都记上");
         assert_eq!(inspect_in(&d)["unclean_exits"], 2, "两份标记 = 两条记录，不许合并成一条");
-        assert!(got.looks_like_crash_loop, "交出去的该是最短命那条（最像崩溃循环、最值得上报）");
+        assert!(got.short_run, "交出去的该是短记录");
 
         // 自己那份不该被别人的结账波及。
-        write_marker(&d, now() - 5);
+        write_marker(&d, now() - 5, 5);
         assert!(settle_previous_with(&d, &dead).is_none(), "自己这一轮还活着，不该给自己记异常退出");
         assert!(my_session_path(&d).exists(), "自己的标记不许被自己扫掉");
     }

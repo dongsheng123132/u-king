@@ -39,7 +39,7 @@ import { useComposerMenu } from "./ComposerMenu";
 import { AttachButton, Composer } from "./Composer";
 import { buildSystemPrompt } from "./experts";
 import { deliver, takeHandoff, type Handoff } from "./handoff";
-import { TurnRecovery, finishTurn, invokeTurn, lastUser, latestGap, turnGap, type Stage, type TurnGap } from "./TurnRecovery";
+import { TurnRecovery, ackSavedTurns, finishTurn, invokeTurn, lastUser, latestGap, pendingTurn, recordEvent, turnGap, validStoredGap, type Stage, type TurnEnd, type TurnGap } from "./TurnRecovery";
 import { releaseYield, reportTermWidth } from "../lib/yieldChain";
 import type { ProviderPreset } from "../Wizard";
 import type { DeviceKey } from "../lib/types";
@@ -170,7 +170,7 @@ function withQueue(items: Item[], queue: string[]): Item[] {
 
 function isChatArchive(rows: unknown): rows is Item[] {
   return Array.isArray(rows) && rows.every((it) => {
-    if (it?.type === "text") return (it.role === "user" || it.role === "assistant") && typeof it.content === "string"
+    if (it?.type === "text") return (it.role === "user" || it.role === "assistant") && typeof it.content === "string" && validStoredGap(it.gap)
       && (it.queued === undefined || (it.role === "user" && Array.isArray(it.queued) && it.queued.every((q: unknown) => typeof q === "string")));
     if (it?.type === "tool") return typeof it.name === "string" && typeof it.phase === "string"
       && (it.output == null || typeof it.output === "string");
@@ -225,7 +225,10 @@ async function fetchChatItems(sessionId: string): Promise<{ ok: true; items: Ite
 }
 function saveChatItems(sessionId: string, items: Item[]): Promise<boolean> {
   const trimmed = sanitizeForArchive(items);
-  return enqueueSessionSave(sessionId, trimmed);
+  return enqueueSessionSave(sessionId, trimmed).then(ok => {
+    if (ok) ackSavedTurns(trimmed, sessionId, "chat");
+    return ok;
+  });
 }
 
 export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = "", isActive = true, onKeepAliveChange, onTitle, onInstallClaude, onRecharge, taskName, onStatus, paneMode = "chat" }: { onToast?: (m: string) => void; sessionId?: string; initialWorkspace?: string; isActive?: boolean; /** 当会话存在存活终端、正在运行或有待落盘消息时通知宿主免于 LRU 淘汰 */ onKeepAliveChange?: (pin: boolean) => void; onTitle?: (t: string) => void; onInstallClaude?: () => void; onRecharge?: () => void; taskName?: string;
@@ -344,7 +347,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       const needsWrite = next.length > 0 && (hadLegacy || next !== arr);
       const last = next[lastUser(next)];
       const restored = last?.type === "text" ? last.queued : undefined;
-      if (latestGap(next) || restored?.length) setQueuePaused(true);
+      if ((last?.type === "text" && last.gap) || restored?.length) setQueuePaused(true);
       if (restored?.length) {
         savedQueueRef.current = restored;
         setQueue((waiting) => waiting.length ? [...restored, ...waiting] : restored);
@@ -457,6 +460,12 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   const turnGenRef = useRef(0);
   const activeTurnIdRef = useRef<string | null>(null);
   const stopHintTimer = useRef<number | null>(null);
+  const recovery = !busy && !preparing && hydrated ? latestGap(items) : undefined;
+  const recoveryTail = recovery ? items.slice(lastUser(items) + 1) : [];
+  const restore = useCallback((gap: TurnGap, end: TurnEnd) => {
+    if (inFlightRef.current || isSessionClosing(sessionId)) return;
+    setItems(prev => latestGap(prev) === gap ? finishTurn(prev, turnGap(end, gap.stage ?? "await")) : prev);
+  }, [sessionId]);
   const [model, setModel] = useState(DEFAULT_MODEL);
   /**
    * Claude / Codex 那侧的模型覆盖。**从 `ChatPanel` 提上来的**（2026-08-18）——
@@ -953,14 +962,15 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   }, []);
 
   // 实际发一轮（text 已就绪；仅在历史水合完成后由同步发送槽 submitTurn / 队列出队调用）
-  const runChat = useCallback(async (text: string, dequeue = false) => {
+  const runChat = useCallback(async (text: string, dequeue = false, sent?: () => void) => {
     inFlightRef.current = true;
     setSessionBusy(sessionId, true);
     // 先在同一份存档里把队首转为 pending，并保留队尾。自动出队、手动取回后发送
     // 和普通发送都必须等到这次提交成功，避免强退后把已执行的任务当成待发消息。
     const waiting = latestQueueRef.current;
     const remaining = dequeue ? waiting.slice(1) : waiting;
-    const history: Item[] = [...latestItemsRef.current, { type: "text", role: "user", content: text, gap: { status: "pending" } }];
+    const gap = pendingTurn();
+    const history: Item[] = [...latestItemsRef.current, { type: "text", role: "user", content: text, gap }];
     preparingRef.current = true;
     setPreparing(true);
     const saved = await commitSave(sessionId, withQueue(history, remaining), ++saveEpochRef.current);
@@ -980,7 +990,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     // 幂等初始化；collector 未启动时 span 导出只会 warn，绝不能影响客户这轮对话。
     void initOtel().catch((error) => console.warn("[otel] initialization failed", error));
     const gen = ++turnGenRef.current;
-    const turnId = `${sessionId}-${Date.now()}-${gen}`;
+    const turnId = gap.turnId;
     activeTurnIdRef.current = turnId;
     rememberChatEngine(sessionId, "uking");
     latestItemsRef.current = history;
@@ -1007,18 +1017,22 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       input: text,
       attributes: { "gen_ai.system_prompt.length": systemText.length, "uking.agent": "chat_send" },
     }, async (otel) => {
-    await invokeTurn("chat_send", {
+    const turn = invokeTurn("chat_send", {
       taskId: sessionId, messages: payload, model, apiKey: effectiveKey, baseUrl: effectiveBase,
       workspace: workspace || null, approvalMode: mode, turnId,
     }, (ev) => {
       // 忽略已过期轮次的迟到事件，防止串轮
       if (turnGenRef.current !== gen) return;
+      if (ev.kind !== "done") {
+        const currentStage: Stage = ev.kind === "delta" ? "stream" : ev.kind === "approval" ? "tool"
+          : ev.kind === "tool" ? (ev.phase === "result" || ev.phase === "error" ? "await" : "tool") : stage;
+        stage = currentStage;
+        setItems(prev => recordEvent(prev, currentStage));
+      }
       if (ev.kind === "delta" && ev.text) {
-        stage = "stream";
         otel.firstToken();
         setItems((prev) => { const n = [...prev]; const l = n[n.length - 1]; if (l?.type === "text" && l.role === "assistant") n[n.length - 1] = { ...l, content: l.content + ev.text }; else n.push({ type: "text", role: "assistant", content: ev.text }); return n; });
       } else if (ev.kind === "tool") {
-        stage = ev.phase === "result" || ev.phase === "error" ? "await" : "tool";
         if (ev.phase === "result" || ev.phase === "error") otel.tool(ev.name || "unknown", ev.prompt ?? ev.command, ev.output ?? ev.message);
         setItems((prev) => {
           const n = [...prev];
@@ -1039,7 +1053,6 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
           return n;
         });
       } else if (ev.kind === "approval") {
-        stage = "tool";
         setItems((prev) => [...prev, { type: "approval", id: ev.id, tool: ev.tool, action: ev.action, inputKeys: ev.input_keys, path: ev.path, bytes: ev.bytes, command: ev.command, oldStr: ev.old, newStr: ev.new }]);
       } else if (ev.kind === "usage") {
         const promptTokens = Number(ev.input_tokens);
@@ -1062,6 +1075,8 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         if (ev.status === "error" || ev.status === "incomplete") appendErrorBubble(ev.message || t("对话失败"));
       }
     });
+    sent?.();
+    await turn;
     }).catch((error) => {
       if (turnGenRef.current !== gen) return;
       interruptions.current++;
@@ -1160,7 +1175,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   }, [input, submitTurn, onTitle, onToast, t, takeImages, restoreImages, effectiveKey, activeProvider, sessionId]);
   useEffect(() => {
     // 本轮收尾存档成功才能自动派发。等待期间允许用户移除队列，重开后始终交给用户核对。
-    if (queuePaused || !hydrated || preparing || busy || stopping || describing || !queue.length) return;
+    if (queuePaused || !hydrated || preparing || busy || stopping || describing || !queue.length || recovery) return;
     let active = true;
     void latestSaveRef.current.then((ok) => {
       if (!active || latestQueueRef.current !== queue || !hydratedRef.current || isSessionClosing(sessionId) || inFlightRef.current || stoppingRef.current) return;
@@ -1171,7 +1186,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       void runChat(queue[0], true);
     });
     return () => { active = false; };
-  }, [hydrated, preparing, busy, stopping, describing, queue, queuePaused, runChat, sessionId]);
+  }, [hydrated, preparing, busy, stopping, describing, queue, queuePaused, recovery, runChat, sessionId]);
 
   /**
    * 护照交接的收件：**这个会话是被一张任务护照点名建出来的**，进来先把状态读进去。
@@ -1230,7 +1245,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   // 原来这个无限重试是靠「设备 Key 迟早会到」这个前提成立的，供应商可选之后这个前提没了。
   // 等到超时就说人话，别让人对着一个永远转不完的圈猜。
   useEffect(() => {
-    if (!seed || seed.engine !== "uking") return;
+    if (!seed || seed.engine !== "uking" || !hydrated) return;
     let alive = true;
     let tries = 0;
     const fire = () => {
@@ -1244,13 +1259,13 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         window.setTimeout(fire, 300);
         return;
       }
-      submitTurn(seed.prompt);
-      deliver(sessionId, seed.passportId);
       setSeed(null);
+      if (isSessionClosing(sessionId) || inFlightRef.current || latestItemsRef.current.length || latestQueueRef.current.length) return;
+      void runChat(seed.prompt, false, () => deliver(sessionId, seed.passportId));
     };
     fire();
     return () => { alive = false; };
-  }, [seed, submitTurn, sessionId, effectiveKey, onToast, t]);
+  }, [seed, runChat, hydrated, sessionId, effectiveKey, onToast, t]);
 
   const stop = useCallback(() => {
     if (!inFlightRef.current || stoppingRef.current) return;
@@ -1704,7 +1719,9 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                 </div>
               );
             })}
-            {!busy && !preparing && hydrated && <TurnRecovery gap={latestGap(items)}
+            {!busy && !preparing && hydrated && <TurnRecovery gap={recovery} taskId={sessionId} restore={restore}
+              hasOpenTools={recoveryTail.some(it => it.type === "tool" && it.phase === "unconfirmed")}
+              hasOutput={recoveryTail.some(it => it.type === "tool" || (it.type === "text" && !!it.content.trim() && !it.isError))}
               draft={describing || input || pendingImages.length ? undefined : (text) => {
                 setInput(text);
                 inputRef.current?.focus();

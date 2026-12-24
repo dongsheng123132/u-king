@@ -10,6 +10,7 @@ pub(super) struct TurnDelivery {
     failed: Cell<bool>,
     done: RefCell<Option<Value>>,
     final_text: RefCell<Option<String>>,
+    key: Option<super::turn_store::Key>,
 }
 
 impl TurnDelivery {
@@ -20,7 +21,14 @@ impl TurnDelivery {
             failed: Cell::new(false),
             done: RefCell::new(None),
             final_text: RefCell::new(None),
+            key: None,
         }
+    }
+
+    pub(super) fn tracked(channel: Channel<Value>, engine: &str, task: &str, turn: Option<&str>) -> Self {
+        let mut delivery = Self::new(channel);
+        delivery.key = turn.and_then(|id| super::turn_store::Key::new(engine, task, id));
+        delivery
     }
 
     pub(super) fn send(&self, event: Value) {
@@ -28,6 +36,10 @@ impl TurnDelivery {
             return;
         }
         if event["kind"] == "done" {
+            // 先提交本机回执，再让界面收到 done。即使窗口此时关闭也能核对同一轮。
+            if let Some(key) = &self.key {
+                key.persist(self.events.get(), &event, self.final_text.borrow().as_deref());
+            }
             self.done.replace(Some(event.clone()));
         } else {
             self.events.set(self.events.get() + 1);

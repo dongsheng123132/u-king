@@ -436,6 +436,10 @@ pub fn chat_session_purge(session_id: String) -> Result<(), String> {
         manifest.sessions.retain(|s| s.session_id != session_id);
         if manifest.sessions.len() != before {
             write_archived_manifest(&archived, &manifest)?;
+            // 旧版本可能同时留下同名活跃存档。只清除确属已删除会话的临时回执。
+            if matches!(open_file(&chats, &name), Ok(None)) {
+                crate::agent::turn_store::clear_archived_session(&session_id);
+            }
         }
         Ok(())
     };

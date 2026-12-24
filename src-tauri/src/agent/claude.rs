@@ -106,9 +106,9 @@ pub async fn claude_send(
     on_event: Channel<Value>,
 ) -> Result<Value, String> {
     // 在阻塞线程里跑，避免卡 async runtime
+    let delivery = super::delivery::TurnDelivery::tracked(on_event, AGENT, &task_id, turn_id.as_deref());
     let slot = super::try_begin_turn(AGENT, &task_id, turn_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let delivery = super::delivery::TurnDelivery::new(on_event);
         run_turn(slot, task_id, prompt, cwd, model, system, &delivery)?;
         Ok(delivery.receipt())
     })
@@ -651,6 +651,7 @@ pub fn claude_interrupt(task_id: String, turn_id: Option<String>) -> Result<(), 
 #[tauri::command]
 pub fn claude_reset(task_id: String) -> Result<(), String> {
     super::threads::forget(AGENT, &task_id);
+    super::turn_store::clear(AGENT, &task_id);
     Ok(())
 }
 

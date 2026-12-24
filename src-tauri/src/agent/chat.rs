@@ -463,7 +463,7 @@ pub async fn chat_send(
     turn_id: Option<String>,
     on_event: Channel<Value>,
 ) -> Result<Value, String> {
-    let delivery = super::delivery::TurnDelivery::new(on_event);
+    let delivery = super::delivery::TurnDelivery::tracked(on_event, "chat", &task_id, turn_id.as_deref());
     // Register the turn synchronously before spawn_blocking so an immediate chat_interrupt
     // can never slip ahead of registration and be dropped.
     let run = match ChatRun::begin(&task_id, turn_id)? {
@@ -687,22 +687,48 @@ fn stream_once(msgs: &Value, tools: &Value, model: &str, api_key: &str, endpoint
     let err_store = err_buf.clone();
     let err_h = stderr.map(|se| std::thread::spawn(move || { for line in BufReader::new(se).lines().map_while(Result::ok) { if let Ok(mut g) = err_store.lock() { g.push_str(&line); g.push('\n'); } } }));
     let mut api_err: Option<String> = None;
+    let mut ended = false;
+    let mut finish = None;
+    let mut has_text = false;
     let mut tools_acc: Vec<ToolCallAcc> = Vec::new();
     let mut tool_bytes = 0usize;
     if let Some(so) = stdout {
-        for line in BufReader::new(so).lines().map_while(Result::ok) {
+        for line in BufReader::new(so).lines() {
+            let Ok(line) = line else {
+                api_err = Some("回复数据读取失败，请先核对已收到的内容。".into());
+                break;
+            };
             let line = line.trim();
             let Some(data) = line.strip_prefix("data:") else {
                 if line.contains("\"error\"") { if let Ok(v) = serde_json::from_str::<Value>(line) { if let Some(m) = v.pointer("/error/message").and_then(|m| m.as_str()) { api_err = Some(redact_secret(m, api_key)); } } }
                 continue;
             };
             let data = data.trim();
-            if data == "[DONE]" { break; }
-            let Ok(v) = serde_json::from_str::<Value>(data) else { continue; };
+            if data == "[DONE]" { ended = true; break; }
+            if data.is_empty() {continue;}
+            let Ok(v) = serde_json::from_str::<Value>(data) else {
+                api_err = Some("回复数据不完整，请先核对已收到的内容。".into());
+                continue;
+            };
             if let Some(m) = v.pointer("/error/message").and_then(|m| m.as_str()) { api_err = Some(redact_secret(m, api_key)); continue; }
+            if !v["error"].is_null() { api_err = Some("模型服务返回错误。".into()); continue; }
+            if let Some(reason) = v.pointer("/choices/0/finish_reason").filter(|r| !r.is_null()) {
+                let reason = reason.as_str().unwrap_or("");
+                if finish.as_deref().is_some_and(|prev| prev != reason) {
+                    api_err = Some("模型返回的结束状态互相冲突。".into());
+                }
+                finish = Some(reason.to_owned());
+            }
             let delta = v.pointer("/choices/0/delta");
-            if let Some(txt) = delta.and_then(|d| d.pointer("/content")).and_then(|c| c.as_str()) { if !txt.is_empty() { emit(json!({ "kind": "delta", "text": txt })); } }
-            if let Some(tcs) = delta.and_then(|d| d.get("tool_calls")).and_then(|t| t.as_array()) {
+            if let Some(txt) = delta.and_then(|d| d.pointer("/content")).and_then(|c| c.as_str()) {
+                has_text |= !txt.trim().is_empty();
+                if !txt.is_empty() { emit(json!({ "kind": "delta", "text": txt })); }
+            }
+            if let Some(batch) = delta.and_then(|d| d.get("tool_calls")).filter(|v| !v.is_null()) {
+                let Some(tcs) = batch.as_array() else {
+                    api_err = Some("工具请求格式有误，已暂停执行。".into());
+                    continue;
+                };
                 tool_bytes = tool_bytes.saturating_add(data.len());
                 if tool_bytes > 8 * 1024 * 1024 {
                     api_err = Some("本轮工具数据过大，请分批处理。".into());
@@ -718,22 +744,47 @@ fn stream_once(msgs: &Value, tools: &Value, model: &str, api_key: &str, endpoint
                     let idx = idx as usize;
                     while tools_acc.len() <= idx { tools_acc.push(ToolCallAcc::default()); }
                     let slot = &mut tools_acc[idx];
-                    if let Some(id) = tc.get("id").and_then(|i| i.as_str()) { if !id.is_empty() { slot.id = id.to_string(); } }
-                    if let Some(name) = tc.pointer("/function/name").and_then(|n| n.as_str()) { if !name.is_empty() { slot.name = name.to_string(); } }
+                    let id = tc["id"].as_str().unwrap_or("");
+                    let name = tc["function"]["name"].as_str().unwrap_or("");
+                    if (!id.is_empty() && !slot.id.is_empty() && id != slot.id)
+                        || (!name.is_empty() && !slot.name.is_empty() && name != slot.name)
+                        || !tc.is_object() || tc.pointer("/function/arguments").is_some_and(|a| !a.is_null() && !a.is_string()) {
+                        api_err = Some("工具请求分段不一致，已暂停执行。".into());
+                        break;
+                    }
+                    if !id.is_empty() { slot.id = id.to_string(); }
+                    if !name.is_empty() { slot.name = name.to_string(); }
                     if let Some(a) = tc.pointer("/function/arguments").and_then(|a| a.as_str()) { slot.args.push_str(a); }
                 }
             }
         }
     }
     if let Some(h) = err_h { let _ = h.join(); }
-    if let Some(mut ch) = run.update(|state| state.curl.take()).flatten() { let _ = ch.wait(); }
+    let transport_ok = run.update(|state| state.curl.take()).flatten()
+        .and_then(|mut ch| ch.wait().ok()).is_some_and(|s| s.success());
     if api_err.is_none() {
         let error = err_buf.lock().map(|g| g.trim().to_string()).unwrap_or_default();
         if !error.is_empty() {
             api_err = Some(redact_secret(&error, api_key));
         }
     }
-    Ok((tools_acc.into_iter().filter(|t| !t.name.is_empty()).collect(), api_err))
+    let finished = match finish.as_deref() {
+        Some("stop") => tools_acc.is_empty(),
+        Some("tool_calls") => !tools_acc.is_empty(),
+        None => ended,
+        _ => false,
+    };
+    // A clean EOF can still be a truncated SSE response. Never execute a partial batch.
+    if !transport_ok || !finished || (!has_text && tools_acc.is_empty()) {
+        api_err.get_or_insert_with(|| "未收到完整回复，请先核对已有内容和文件。".into());
+    }
+    let mut ids = std::collections::HashSet::new();
+    if tools_acc.iter().any(|t| t.id.trim().is_empty() || !ids.insert(&t.id) || t.name.trim().is_empty()
+        || !serde_json::from_str::<Value>(&t.args).is_ok_and(|v| v.is_object())) {
+        api_err.get_or_insert_with(|| "工具请求不完整，已暂停执行，请先核对已有结果。".into());
+    }
+    if api_err.is_some() { tools_acc.clear(); }
+    Ok((tools_acc, api_err))
 }
 
 // Keep the selected root open while a tool runs, including while it waits for approval.
@@ -1810,6 +1861,29 @@ mod tests {
     }
 
     use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn rejects_truncated_empty_or_malformed_streams_before_tool_dispatch() {
+        let text = r#"data: {"choices":[{"delta":{"content":"partial"}}]}"#;
+        let tool = r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"demo","function":{"name":"demo","arguments":"{}"}}]}}]}"#;
+        for (i, data) in [text.to_string(), tool.to_string(), "data: [DONE]".into(),
+            format!("{text}\n\ndata: {{\"choices\":[{{\"finish_reason\":\"length\"}}]}}\n\ndata: [DONE]"),
+            format!("{tool}\n\ndata: {{\n\ndata: [DONE]"),
+            format!("{}\n\ndata: [DONE]",tool.replace("{}","{")),
+            format!("{tool}\n\n{}\n\ndata: [DONE]",tool.replace("demo","other").replace("{}","")),
+        ].into_iter().enumerate() {
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint=format!("http://{}/chat",listener.local_addr().unwrap());
+            let server=std::thread::spawn(move || {
+                let (mut socket,_)=demo_request(&listener).unwrap();
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{data}\n\n").unwrap();
+            });
+            let BeginRun::Started(run)=ChatRun::begin(&format!("demo-truncated-{i}"),None).unwrap() else {panic!()};
+            let (calls,error)=stream_once(&json!([]), &json!([]),"demo","demo-secret",&endpoint,&run,&|_|{}).unwrap();
+            server.join().unwrap();
+            assert!(calls.is_empty() && error.is_some(),"case {i}");
+        }
+    }
 
     /// 只认「curl 在 recv 阶段被 RST」这一类：退出码 56 + `Recv failure` + `reset`。
     ///

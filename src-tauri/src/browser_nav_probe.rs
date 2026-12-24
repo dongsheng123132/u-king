@@ -27,7 +27,7 @@
 //! - ❌ 验不到：前端那三个按钮有没有正确接到 `browser_nav`（那是 `invoke` 的接线，
 //!   得在真界面上点）。所以 P0 #5 只清掉了硬的那半边，剩下的接线仍需人点一次 —— 别声称全做完了。
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -40,33 +40,42 @@ pub struct Hits {
 
 /// 起一个只服务两个页面的本地 HTTP 服务，返回 (端口, 命中计数)。
 ///
-/// 纯 std、单线程顺序处理够用（这条跑道一次就几个请求）。端口交给系统分配（`:0`），
-/// 免得跟客户机上任何东西撞port。
+/// 允许预连接和实际请求并行。测试进程只需要少数连接，限制总数和等待时间。
 pub fn serve() -> std::io::Result<(u16, Arc<Hits>)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let hits = Arc::new(Hits { a: AtomicU32::new(0), b: AtomicU32::new(0) });
     let h = hits.clone();
     std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let _ = handle(stream, &h);
+        for stream in listener.incoming().take(64).flatten() {
+            let counters = h.clone();
+            std::thread::spawn(move || { let _ = handle(stream, &counters); });
         }
     });
     Ok((port, hits))
 }
 
 fn handle(mut s: TcpStream, hits: &Hits) -> std::io::Result<()> {
-    let mut buf = [0u8; 1024];
-    let n = s.read(&mut buf)?;
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let path = req.split_whitespace().nth(1).unwrap_or("/");
-    let (title, body) = if path.starts_with("/b") {
-        hits.b.fetch_add(1, Ordering::Relaxed);
-        ("B", "<h1>page B</h1>")
-    } else {
-        hits.a.fetch_add(1, Ordering::Relaxed);
-        ("A", "<h1>page A</h1>")
+    s.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+    s.set_write_timeout(Some(std::time::Duration::from_secs(2)))?;
+    // WebView2 的请求头可超过一包。读完整个头再关闭，避免未读数据触发 TCP reset。
+    let mut reader = BufReader::new((&s).take(32 * 1024));
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let page = match line.split_ascii_whitespace().take(2).collect::<Vec<_>>().as_slice() {
+        ["GET", "/a"] => Some(("A", "<h1>page A</h1>", &hits.a)),
+        ["GET", "/b"] => Some(("B", "<h1>page B</h1>", &hits.b)),
+        _ => None,
     };
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 { return Ok(()); }
+        if line == "\r\n" || line == "\n" { break; }
+    }
+    let Some((title, body, counter)) = page else {
+        return s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
     // no-store：不然 reload 可能命中缓存，服务端收不到第二次请求 —— 那会让
     // 「刷新到底有没有真的发生」这条断言变成假红（跑道骗人比功能坏更贵）。
     let html = format!("<!doctype html><meta charset=utf-8><title>{title}</title>{body}");
@@ -80,12 +89,12 @@ fn handle(mut s: TcpStream, hits: &Hits) -> std::io::Result<()> {
 
 /// 轮询等 `url()` 变成期望值。webview 的导航是异步的，**必须轮询等**，
 /// 写死 `sleep(500ms)` 那种在冷机 / 忙机上必翻车（这个坑本仓库连摔过三次）。
-pub fn wait_url<F: Fn() -> String>(get: F, want_contains: &str, timeout_ms: u64) -> Option<String> {
+pub fn wait_url<F: Fn() -> String>(get: F, expected: &str, timeout_ms: u64) -> Option<String> {
     let step = 50;
     let mut waited = 0;
     loop {
         let u = get();
-        if u.contains(want_contains) {
+        if u == expected {
             return Some(u);
         }
         if waited >= timeout_ms {
@@ -120,14 +129,17 @@ mod tests {
     #[test]
     fn local_pages_are_served_and_counted() {
         let (port, hits) = serve().expect("起不来本地服务");
+        let _idle = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let get = |p: &str| {
             let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            s.write_all(format!("GET {p} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+            write!(s, "GET {p} HTTP/1.1\r\nHost: x\r\nX-Demo: {}\r\n\r\n", "x".repeat(4096)).unwrap();
             let mut out = String::new();
             let _ = s.read_to_string(&mut out);
             out
         };
         assert!(get("/a").contains("page A"));
+        assert!(get("/favicon.ico").contains("404"));
         assert!(get("/b").contains("page B"));
         assert!(get("/b").contains("page B"));
         assert_eq!(hits.a.load(Ordering::Relaxed), 1);
@@ -142,7 +154,8 @@ mod tests {
         assert!(wait_url(|| "about:blank".into(), "never", 120).is_none());
         assert!(!wait_count(|| 0, 1, 120));
         // 已经满足时必须立刻返回，不能白等一个超时
-        assert!(wait_url(|| "http://x/a".into(), "/a", 5_000).is_some());
+        assert!(wait_url(|| "http://x/a".into(), "http://x/a", 5_000).is_some());
+        assert!(wait_url(|| "http://x/ab".into(), "http://x/a", 0).is_none());
         assert!(wait_count(|| 3, 1, 5_000));
     }
 }

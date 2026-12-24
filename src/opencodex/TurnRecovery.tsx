@@ -1,30 +1,56 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useI18n } from "../i18n";
 
 export type Stage = "startup" | "tool" | "await" | "stream";
+type Engine = "claude" | "codex" | "chat";
+const liveGap = Symbol("already reported");
 
-// 只在本地用户消息上标记本轮是否收齐。重开时 pending 表示没有收到结束确认，
-// 不能据此断定工具没执行，也不能把同一条任务再发给模型。
+// pending 只表明未收齐，不能据此断定工具没执行，也不能重发同一条任务。
 export type TurnGap = {
   status: "pending" | "timeout" | "interrupted" | "incomplete";
   stage?: Stage;
   seconds?: number;
+  turnId?: string;
+  received?: number;
+  expected?: number;
+  // 已知缺段或两路结论冲突。再次读取同一份回执不能补齐缺少的事件。
+  uncertain?: boolean;
+  [liveGap]?: boolean;
 };
 
-export function turnGap(event: { status?: string; stall_secs?: number }, stage: Stage): TurnGap | undefined {
+export function validStoredGap(gap?: TurnGap) {
+  return gap === undefined || (!!gap && ["pending", "timeout", "interrupted", "incomplete"].includes(gap.status)
+    && (gap.stage === undefined || ["startup", "tool", "await", "stream"].includes(gap.stage))
+    && (gap.seconds === undefined || validCount(gap.seconds))
+    && (gap.received === undefined || validCount(gap.received))
+    && (gap.expected === undefined || validCount(gap.expected))
+    && (gap.uncertain === undefined || typeof gap.uncertain === "boolean")
+    && (gap.turnId === undefined || (typeof gap.turnId === "string" && !!gap.turnId && gap.turnId.length <= 512)));
+}
+
+export function pendingTurn() {
+  const turnId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return { status: "pending" as const, turnId, received: 0 };
+}
+
+export type TurnEnd = { kind: string; status?: string; message?: string; stall_secs?: number; received?: number; expected?: number; uncertain?: boolean; finalText?: string };
+export function turnGap(event: TurnEnd, stage: Stage): TurnGap | undefined {
   switch (event.status) {
     case "ok": return undefined;
-    case "timeout": return { status: "timeout", stage, seconds: event.stall_secs };
+    case "timeout": return { status: "timeout", stage, seconds: validCount(event.stall_secs) ? event.stall_secs : undefined };
     case "interrupted":
     case "cancelled": return { status: "interrupted" };
     case "error":
     case "incomplete": return { status: "incomplete" };
-    default: return { status: "pending", stage };
+    default: return { status: "pending", stage, received: event.received, expected: validCount(event.expected) ? event.expected : undefined,
+      uncertain: event.uncertain, [liveGap]: true };
   }
 }
 
-type Row = { role?: string; gap?: TurnGap } | { kind: string } | { type: string };
+// 完整收尾后只在内存快照上带回执引用。Symbol 不写入 JSON，也不进模型上下文。
+const ack = Symbol("turn saved");
+type Row = { role?: string; gap?: TurnGap; [ack]?: { turnId: string } } | { kind: string } | { type: string };
 
 export function lastUser(items: Row[]) {
   for (let i = items.length - 1; i >= 0; i--) {
@@ -47,116 +73,191 @@ export function latestGap(items: Row[]) {
   return row.gap;
 }
 
-export function finishTurn<T extends Row>(items: T[], gap?: TurnGap): T[] {
+// 与显示数据在同一条 React 更新队列里推进，不能用稍后才读出的 ref 给旧存档补计数。
+export function recordEvent<T extends Row>(items: T[], stage: Stage): T[] {
   const i = lastUser(items);
-  if (i < 0) return items;
+  const row = items[i];
+  if (!row || !("gap" in row) || row.gap?.status !== "pending") return items;
   const next = [...items];
-  next[i] = { ...items[i], gap };
+  next[i] = { ...row, gap: { ...row.gap, stage, received: (row.gap.received ?? 0) + 1 } };
   return next;
 }
 
-type Receipt = { events: number; done: { kind: string; status?: string } | null; finalText?: string };
+export function finishTurn<T extends Row>(items: T[], gap?: TurnGap): T[] {
+  const i = lastUser(items);
+  const row = items[i];
+  if (!row || !("gap" in row)) return items;
+  const turnId = row.gap?.turnId;
+  const next = [...items];
+  next[i] = { ...row, gap: gap?.status === "pending" ? { ...gap, turnId } : gap,
+    [ack]: !gap && turnId ? { turnId } : undefined };
+  return next;
+}
+
+const acknowledged = new WeakSet<object>();
+export function ackSavedTurns(items: Row[], taskId: string, engine: Engine) {
+  for (const item of items) {
+    if (!(ack in item) || !item[ack] || acknowledged.has(item[ack])) continue;
+    const token = item[ack];
+    acknowledged.add(token);
+    void invoke<boolean>("agent_turn_ack", { taskId, engine, turnId: token.turnId })
+      .then(ok => { if (ok === false) acknowledged.delete(token); })
+      .catch(() => acknowledged.delete(token));
+  }
+}
+
+type Receipt = { events: number; done: TurnEnd | null; finalText?: string };
 type DeliveryIssue = "restored_pending" | "missing_done" | "missing_events" | "unknown_status" | "recovered_done" | "timeout" | "incomplete";
 
 // 只发枚举和计数。后端统一落本地日志，并执行自动上报开关与节流。
-function reportDelivery(command: string, reason: DeliveryIssue, received = 0, expected?: number) {
+function reportDelivery(command: string, reason: DeliveryIssue, received?: number, expected?: number) {
   const engine = command === "claude_send" ? "claude" : command === "codex_send" ? "codex" : "native";
   void invoke("report_bug", {
     kind: "turn_delivery",
     summary: `turn ${engine} ${reason}`,
-    detail: `received=${received} expected=${Number.isSafeInteger(expected) ? expected : "unknown"}`,
+    detail: `received=${validCount(received) ? received : "unknown"} expected=${validCount(expected) ? expected : "unknown"}`,
   }).catch(() => {});
 }
 
-// Channel 和命令可能乱序。先等发送槽释放，再用同一次调用的回执补齐结束事件。
-// 旧版本返回空值时保持兼容。回复有缺段时不能仅凭 ok 放行后续排队操作。
+function validCount(n: unknown): n is number {
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+}
+function failure(end?: TurnEnd | null) {
+  return end?.kind === "done" && ["error", "timeout", "interrupted", "cancelled", "incomplete"].includes(end.status ?? "");
+}
+function resultText(command: string, receipt?: Receipt | null) {
+  return command === "claude_send" && receipt?.done?.kind === "done" && receipt.done.status === "ok" &&
+    typeof receipt.finalText === "string" && receipt.finalText.trim() ? receipt.finalText : undefined;
+}
+
+// Channel 和命令可能乱序。先等发送槽释放，再等齐本次回执里的非 done 事件。
 export async function invokeTurn(
   command: string,
   args: Record<string, unknown>,
   receive: (event: any) => void,
 ) {
   const channel = new Channel<any>();
-  let end: any;
+  let end: TurnEnd | undefined;
   let received = 0;
   let receipt: Receipt | null = null;
   let wake: (() => void) | undefined;
+  let closed = false;
+  let conflict = false;
+  let output = false;
+  const tools = new Set<string>();
   channel.onmessage = (event) => {
-    if (end) return;
+    if (closed) return;
     if (event?.kind === "done") {
-      end = event;
-      wake?.();
-    } else {
+      if (end && end.status !== event.status) conflict = true;
+      if (!end || failure(event)) end = event;
+    } else if (typeof event?.kind === "string") {
       received++;
+      if (["text", "text_done", "delta"].includes(event.kind)) {
+        if (typeof event.text !== "string") { conflict = true; return; }
+        if (event.text.trim()) output = true;
+      }
+      if (event.kind === "tool_start" || event.kind === "tool_input") tools.add(event.id);
+      if (event.kind === "tool_end") { tools.delete(event.id); output = true; }
+      if (event.kind === "tool") {
+        if (event.phase === "start") tools.add(event.name);
+        if (event.phase === "result" || event.phase === "error") { tools.delete(event.name); output = true; }
+      }
       receive(event);
-    }
+    } else conflict = true;
+    wake?.();
   };
   try {
     receipt = await invoke<Receipt | null>(command, { ...args, onEvent: channel });
-    if (!end) {
+    const ready = () => !!end && (!validCount(receipt?.events) || received >= receipt.events);
+    if (!ready()) {
       await new Promise<void>((resolve) => {
         const timer = window.setTimeout(resolve, 1000);
-        wake = () => { window.clearTimeout(timer); resolve(); };
+        wake = () => { if (ready()) { window.clearTimeout(timer); resolve(); } };
       });
     }
   } catch (err) {
-    end ??= { kind: "done", status: "error", message: String(err) };
+    if (!failure(end)) end = { kind: "done", status: "error", message: String(err) };
   }
+  closed = true;
   const expected = receipt?.events;
-  const hasCount = typeof expected === "number" && Number.isSafeInteger(expected) && expected >= 0;
   const fallback = receipt?.done;
+  const missing = validCount(expected) && expected !== received;
+  // 旧版空返回仍支持 Channel；带回执时两路必须一致，失败始终优先。
+  conflict ||= receipt != null && (!validCount(expected) || fallback?.kind !== "done" || (!!end && fallback.status !== end.status));
+  const outcome = failure(end) ? end : failure(fallback) ? fallback : end ?? fallback;
+  const finalText = !conflict ? resultText(command, receipt) : undefined;
   let reason: DeliveryIssue | undefined;
-  if (hasCount && expected !== received) {
-    reason = "missing_events";
-    // 明确的失败或中断仍要告诉用户。缺少正文时避免把成功回执当成完整结果。
-    const outcome = end ?? fallback;
-    if (outcome?.kind === "done" && ["error", "timeout", "interrupted", "cancelled", "incomplete"].includes(outcome.status)) {
-      end = outcome;
-    } else {
-      // The local result may contain the answer, but it cannot prove all tool events arrived.
-      const finalText = command === "claude_send" && fallback?.status === "ok" &&
-        outcome?.status === "ok" && typeof receipt?.finalText === "string" ? receipt.finalText : undefined;
-      end = { kind: "done", status: "unconfirmed", finalText };
-    }
-  } else if (!end && hasCount && fallback?.kind === "done") {
-    end = fallback;
-    reason = "recovered_done";
-  }
-  if (!end) {
-    reason = "missing_done";
-    end = { kind: "done", status: "unconfirmed" };
-  } else if (!reason && (end.status === "timeout" || end.status === "incomplete")) {
-    reason = end.status;
-  } else if (reason !== "missing_events" && !["ok", "error", "timeout", "interrupted", "cancelled", "incomplete"].includes(end.status)) {
-    reason = "unknown_status";
-  }
+  if (missing) reason = "missing_events";
+  else if (!outcome) reason = "missing_done";
+  else if (conflict || (outcome.status !== "ok" && !failure(outcome))) reason = "unknown_status";
+  else if (outcome.status === "ok" && (tools.size || (!output && !finalText))) reason = "incomplete";
+  else if (!end) reason = "recovered_done";
+  else if (outcome.status === "timeout" || outcome.status === "incomplete") reason = outcome.status;
   if (reason) reportDelivery(command, reason, received, expected);
-  receive(end);
+  if (failure(outcome)) receive(outcome);
+  else if (reason && reason !== "recovered_done") {
+    receive({ kind: "done", status: "unconfirmed", received, expected, finalText,
+      uncertain: missing || conflict || reason === "incomplete" || reason === "unknown_status" });
+  } else receive({ ...outcome, finalText });
   window.dispatchEvent(new Event("uking:reply-finished"));
 }
 
-// 同一条未确认的归档消息在重渲染和再次挂载时只记录一次。
 const reportedPending = new WeakSet<TurnGap>();
 
-/** 仅填入可编辑的核对或续做草稿，不附加原任务、命令或图片，不触发发送。 */
-export function TurnRecovery({ gap, draft, engine = "chat" }: { gap?: TurnGap; draft?: (text: string) => void; engine?: string }) {
+/** 只读本地回执。核对和续做按钮只填写可编辑的草稿，不附加原任务、命令或图片。 */
+export function TurnRecovery({ gap, draft, engine = "chat", taskId, restore, hasOutput, hasOpenTools }: {
+  gap?: TurnGap; draft?: (text: string) => void; engine?: Engine; taskId: string;
+  restore: (gap: TurnGap, end: TurnEnd) => void; hasOutput: boolean; hasOpenTools: boolean;
+}) {
   const { t } = useI18n();
+  const [attempt, setAttempt] = useState(0);
+  const [checking, setChecking] = useState(false);
+  const canCheck = gap?.status === "pending" && !!gap.turnId && !gap.uncertain;
   useEffect(() => {
-    if (gap?.status === "pending" && !gap.stage && !reportedPending.has(gap)) {
+    if (gap?.status !== "pending" || gap.uncertain) return;
+    const command = `${engine}_send`;
+    const report = () => {
+      if (gap[liveGap] || reportedPending.has(gap)) return;
       reportedPending.add(gap);
-      reportDelivery(`${engine}_send`, "restored_pending");
-    }
-  }, [gap, engine]);
+      reportDelivery(command, "restored_pending", gap.received, gap.expected);
+    };
+    if (!gap.turnId) { if (!gap.stage) report(); return; }
+    let alive = true;
+    setChecking(true);
+    void invoke<Receipt | null>("agent_turn_receipt", { taskId, engine, turnId: gap.turnId }).catch(() => null).then((r) => {
+      if (!alive) return;
+      setChecking(false);
+      if (!r || !validCount(r.events) || r.done?.kind !== "done" || (!failure(r.done) && r.done.status !== "ok")) {
+        report();
+        return;
+      }
+      const finalText = resultText(command, r);
+      const complete = r.events === gap.received && !hasOpenTools && (hasOutput || !!finalText);
+      const end = failure(r.done) || complete ? { ...r.done, finalText }
+        : { kind: "done", status: "unconfirmed", received: gap.received, expected: r.events, uncertain: true, finalText };
+      if (!complete && !failure(r.done)) {
+        reportDelivery(command, gap.received === r.events ? "incomplete" : "missing_events", gap.received, r.events);
+      }
+      restore(gap, end);
+    });
+    return () => { alive = false; };
+  }, [gap, engine, taskId, restore, attempt, hasOutput, hasOpenTools]);
   if (!gap) return null;
   const label = gap.status === "timeout"
     ? gap.stage === "startup" ? t("上轮在启动时超时")
       : gap.stage === "tool" ? t("上轮在使用工具时超时")
       : gap.stage === "stream" ? t("上轮在输出途中超时") : t("上轮在等待回复时超时")
     : gap.status === "interrupted" ? t("上轮已中断")
-    : gap.status === "incomplete" ? t("上轮未完成") : t("尚未收到上轮结束的确认");
+    : gap.status === "incomplete" ? t("上轮未完成")
+    : gap.uncertain ? t("上轮记录不完整，结果待核对") : t("尚未收到上轮结束的确认");
   return (
     <div data-testid="turn-recovery" role="status" className="rounded-lg border border-warning-500/25 bg-warning-500/[0.06] px-3 py-2 text-[12px] text-ink-2">
       <div className="flex flex-wrap items-center justify-between gap-1">
         <strong className="font-medium text-ink-1">{label}</strong>
+        {canCheck && <button type="button" data-testid="check-receipt" disabled={checking}
+          className="font-medium text-accent hover:underline" onClick={() => setAttempt(n => n + 1)}>
+          {checking ? t("正在核对本地回执…") : t("再次核对本地回执")}
+        </button>}
         {draft && (
           <div className="flex flex-wrap gap-3">
             <button type="button" data-testid="draft-progress-check" className="font-medium text-accent hover:underline"

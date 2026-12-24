@@ -258,26 +258,32 @@ impl ProtocolState {
     }
 
     fn on_result(&mut self, v: &Value) -> Vec<Value> {
+        // Older CLI builds omit one of the two fields. An unknown or contradictory
+        // outcome must never turn into success just because the process exited 0.
+        let success = match (v.get("subtype"), v.get("is_error")) {
+            (Some(s), flag) if s == "success" => flag.is_none_or(|f| f == false),
+            (None, Some(flag)) => flag == false,
+            _ => false,
+        };
         if self.got_result_event {
+            self.failed |= !success;
             return vec![];
         }
         self.got_result_event = true;
-        // 失败正文留一份给收尾用。判据是 `is_error:true` **或** subtype 带 error ——
-        // 两个都看是因为不同 claude 版本填的字段不一样，只认一个会在升级后静默失效。
-        let is_error = v.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false)
-            || v.get("subtype")
-                .and_then(|s| s.as_str())
-                .is_some_and(|s| s.contains("error"));
-        if is_error {
+        if !success {
             self.failed = true;
-            let text = v
-                .get("result")
-                .and_then(|x| x.as_str())
-                .or_else(|| v.get("error").and_then(|x| x.as_str()))
-                .unwrap_or("")
-                .trim();
-            if !text.is_empty() {
-                self.result_error = Some(text.to_string());
+            if v["is_error"] != true && !v["subtype"].as_str().is_some_and(|s| s.contains("error")) {
+                self.result_error = Some("无法确认本轮结束状态，请先核对已有内容。".into());
+            } else {
+                let text = v
+                    .get("result")
+                    .and_then(|x| x.as_str())
+                    .or_else(|| v.get("error").and_then(|x| x.as_str()))
+                    .unwrap_or("")
+                    .trim();
+                if !text.is_empty() {
+                    self.result_error = Some(text.to_string());
+                }
             }
         }
         let usage = v.get("usage");
@@ -355,6 +361,19 @@ mod tests {
         assert_eq!(evs[0]["input_tokens"], 10);
         // 重复 result 不再发
         assert!(st.map_event(&r).is_empty());
+    }
+
+    #[test]
+    fn missing_or_conflicting_results_do_not_confirm_completion() {
+        for event in [json!({"type":"result"}), json!({"type":"result","subtype":"unknown","is_error":false}),
+            json!({"type":"result","subtype":"success","is_error":true})] {
+            for prior in [true, false] {
+                let mut state = ProtocolState::new(false);
+                if prior { state.map_event(&json!({"type":"result","subtype":"success"})); }
+                state.map_event(&event);
+                assert!(!state.completed());
+            }
+        }
     }
 
     #[test]
