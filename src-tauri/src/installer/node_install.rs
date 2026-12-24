@@ -116,20 +116,31 @@ fn sources(skill: &super::Skill, url: &str, dir: &str, sha: &str) -> Result<Vec<
     {
         return Err("安装清单中的 Node 版本、目录或 HTTPS 地址无效".into());
     }
-    let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
+    // 备用地址跟随清单中的目标包，不能把 Windows 包拼成 macOS 的压缩格式。
+    let extension = if dir.starts_with(&format!("node-{version}-win-")) {
+        "zip"
+    } else {
+        "tar.gz"
+    };
     let package = format!("{dir}.{extension}");
     let mut urls = vec![url.to_owned()];
+    let mut add = |candidate: String| {
+        if !urls.contains(&candidate) {
+            urls.push(candidate);
+        }
+    };
+    // 通用备份目录未必已同步新版 Node，先尝试有版本目录的国内镜像。
+    add(format!(
+        "https://mirrors.aliyun.com/nodejs-release/{version}/{package}"
+    ));
     if let Some(base) = skill
         .mirror_fallback
         .as_ref()
         .filter(|s| s.starts_with("https://"))
     {
-        urls.push(format!("{}/{package}", base.trim_end_matches('/')));
+        add(format!("{}/{package}", base.trim_end_matches('/')));
     }
-    let official = format!("https://nodejs.org/dist/{version}/{package}");
-    if !urls.contains(&official) {
-        urls.push(official);
-    }
+    add(format!("https://nodejs.org/dist/{version}/{package}"));
     Ok(urls)
 }
 
@@ -536,6 +547,30 @@ mod tests {
             &format!("{}/..", node.dir_name),
         ] {
             assert!(sources(&skill, &node.url, dir, &node.sha256).is_err());
+        }
+    }
+
+    #[test]
+    fn versioned_mirror_matches_all_three_embedded_packages() {
+        let skill = super::super::parse_embedded_skill(super::super::EMBEDDED_SKILL).unwrap();
+        let n = &skill.node;
+        for (url, dir, sha) in [
+            (&n.url, &n.dir_name, &n.sha256),
+            (&n.url_mac_arm64, &n.dir_name_mac_arm64, &n.sha256_mac_arm64),
+            (&n.url_mac_x64, &n.dir_name_mac_x64, &n.sha256_mac_x64),
+        ] {
+            let package = url.rsplit('/').next().unwrap();
+            let mirror = format!(
+                "https://mirrors.aliyun.com/nodejs-release/{}/{package}",
+                n.version
+            );
+            let official = format!("https://nodejs.org/dist/{}/{package}", n.version);
+            let urls = sources(&skill, url, dir, sha).unwrap();
+            assert_eq!(&urls[0], url);
+            assert_eq!(urls[1], mirror);
+            assert_eq!(urls.last(), Some(&official));
+            let repeated = sources(&skill, &mirror, dir, sha).unwrap();
+            assert_eq!(repeated.iter().filter(|s| *s == &mirror).count(), 1);
         }
     }
 
