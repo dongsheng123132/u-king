@@ -11,7 +11,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { Bot, FileEdit, Terminal as TermIcon, Eye, Globe, Wrench, RotateCcw, AlertTriangle, Copy, Check, X, ChevronDown, ChevronRight, Info, Play, Loader2, FolderOpen, Cpu, File as FileIcon, Sparkles } from "lucide-react";
 import { resolvePath } from "../term/fileLinks";
 import { panelChatKey } from "../session";
-import { TurnRecovery, finishTurn, invokeTurn, lastUser, latestGap, turnGap, type TurnGap, type Stage } from "../TurnRecovery";
+import { TurnRecovery, ackSavedTurns, finishTurn, invokeTurn, lastUser, latestGap, pendingTurn, recordEvent, turnGap, validStoredGap, type TurnEnd, type TurnGap, type Stage } from "../TurnRecovery";
 import { DiffView } from "./DiffView";
 import { copyToClipboard } from "../../lib/clipboard";
 import { useDropZone, pathsToText } from "../../lib/fileDrop";
@@ -66,7 +66,7 @@ function loadChatItems(key: string): Item[] | null {
     const raw = localStorage.getItem(panelChatKey(key));
     const arr = raw === null ? [] : JSON.parse(raw);
     if (!Array.isArray(arr) || !arr.every((it) => {
-      if (it?.kind === "text") return (it.role === "user" || it.role === "assistant") && typeof it.text === "string";
+      if (it?.kind === "text") return (it.role === "user" || it.role === "assistant") && typeof it.text === "string" && validStoredGap(it.gap);
       if (it?.kind === "tool") return typeof it.name === "string" && (it.output == null || typeof it.output === "string");
       return it?.kind === "usage" && typeof it.inTok === "number" && typeof it.outTok === "number";
     })) return null;
@@ -168,6 +168,23 @@ type ToolItem = {
 type TextItem = { kind: "text"; gap?: TurnGap; role: "user" | "assistant"; text: string; detail?: string; needRecharge?: boolean };
 type UsageItem = { kind: "usage"; inTok: number; outTok: number; cacheRead: number; cacheWrite: number; costUsd: number; ms: number };
 type Item = TextItem | ToolItem | UsageItem;
+
+function completePanelTurn(items: Item[], gap: TurnGap | undefined, text?: string): Item[] {
+  const next = finishTurn(closeUnconfirmedTools(items), gap);
+  if (!text?.trim()) return next;
+  // result 可能只有命令回执能拿到。跳过用量尾注，在同一轮里补全尾段并去重。
+  const start = lastUser(next);
+  if (start < 0) return next;
+  let i = next.length - 1;
+  while (i > start && next[i].kind === "usage") i--;
+  const last = next[i];
+  if (last?.kind === "text" && last.role === "assistant" && text.startsWith(last.text)) {
+    next[i] = { ...last, text };
+  } else if (!next.slice(start + 1).some(it => it.kind === "text" && it.text.trim() === text.trim())) {
+    next.splice(i + 1, 0, { kind: "text", role: "assistant", text });
+  }
+  return next;
+}
 
 /**
  * 工具名 → 人话。小白在对话里看到的一屏 `Bash` / `Glob` / `Grep` 是天书，
@@ -488,13 +505,24 @@ export function ChatPanel({
     unreadable.current = stored === null;
     return stored ?? [];
   });
+  const currentItems = useRef(items);
+  currentItems.current = items;
   const savedItemsRef = useRef(items);
   const [saveFailed, setSaveFailed] = useState(unreadable.current);
+  const [sendBlocked, setSendBlocked] = useState(false);
+  const persist = useCallback((snapshot: Item[]) => {
+    const saved = !unreadable.current && saveChatItems(taskId, snapshot);
+    if (saved) {
+      savedItemsRef.current = snapshot;
+      ackSavedTurns(snapshot, taskId, agent);
+    }
+    setSaveFailed(!saved);
+    return saved;
+  }, [taskId, agent]);
   useEffect(() => {
     if (unreadable.current || items === savedItemsRef.current) return;
-    savedItemsRef.current = items;
-    setSaveFailed(!saveChatItems(taskId, items));
-  }, [taskId, items]);
+    persist(items);
+  }, [persist, items]);
   // 单条移除（报错/无用消息可单独关，不必清空整段——治「报错只能靠刷新/清空消除」）
   const removeItem = useCallback((i: number) => setItems((prev) => prev.filter((_, j) => j !== i)), []);
   const [input, setInput] = useState(() => getSessionUiState(taskId).panelDraft ?? "");
@@ -696,6 +724,12 @@ export function ChatPanel({
 
   const recovery = useMemo(() => busy ? undefined : latestGap(items), [busy, items]);
   const showSpent = useMemo(() => spentTok > 0 && items.filter((it) => it.kind === "usage").length >= 2, [items, spentTok]);
+  const tail = useMemo(() => recovery ? items.slice(lastUser(items) + 1) : [], [items, recovery]);
+  const restore = useCallback((gap: TurnGap, end: TurnEnd) => {
+    if (inFlightRef.current || isClosingRef.current?.()) return;
+    setItems(prev => latestGap(prev) === gap
+      ? completePanelTurn(prev, turnGap(end, gap.stage ?? "startup"), end.finalText) : prev);
+  }, []);
   useEffect(() => {
     if (active && recovery) scrollToEnd();
   }, [active, recovery, scrollToEnd]);
@@ -717,6 +751,10 @@ export function ChatPanel({
       } else if (kind === "session") {
         streaming.current = false;
         stage.current = "await";
+      }
+      if (kind !== "done") {
+        const currentStage = stage.current;
+        setItems(prev => recordEvent(prev, currentStage));
       }
       const evBilling: BillingSource | null =
         ev?.billing === "xiapan" || ev?.billing === "official" || ev?.billing === "other" || ev?.billing === "unknown"
@@ -743,8 +781,7 @@ export function ChatPanel({
         setItems((prev) => {
           const last = prev[prev.length - 1];
           if (append && last?.kind === "text" && last.role === "assistant") {
-            const text = kind === "text" ? last.text + ev.text
-              : ev.text?.startsWith(last.text) ? ev.text : last.text;
+            const text = kind === "text" ? last.text + ev.text : ev.text || last.text;
             return [...prev.slice(0, -1), { ...last, text }];
           }
           return ev.text ? [...prev, { kind: "text", role: "assistant", text: ev.text }] : prev;
@@ -773,18 +810,7 @@ export function ChatPanel({
         setSpentTok((v) => v + inTok + outTok + cr + cw);
       } else if (kind === "done") {
         const gap = turnGap(ev, stage.current);
-        setItems((prev) => {
-          const next = finishTurn(closeUnconfirmedTools(prev), gap);
-          const text = ev.finalText;
-          if (ev.status !== "unconfirmed" || typeof text !== "string" || !text.trim()) return next;
-          const last = next[next.length - 1];
-          if (last?.kind === "text" && last.role === "assistant" && text.startsWith(last.text)) {
-            return [...next.slice(0, -1), { ...last, text }];
-          }
-          const start = lastUser(next);
-          if (start < 0 || next.slice(start + 1).some(it => it.kind === "text" && it.text.trim() === text.trim())) return next;
-          return [...next, { kind: "text", role: "assistant", text }];
-        });
+        setItems((prev) => completePanelTurn(prev, gap, ev.finalText));
         streaming.current = false;
         inFlightRef.current = false;
         stopping.current = false;
@@ -832,13 +858,22 @@ export function ChatPanel({
    * 抽出来而不是复制一份：复制的那份迟早跟这份漂开，而漂开的那次正好是出事那次。
    */
   const runTurn = useCallback(async (text: string) => {
-    if (!text || inFlightRef.current || describingCountRef.current > 0 || isClosingRef.current?.()) return;
+    if (!text || inFlightRef.current || describingCountRef.current > 0 || isClosingRef.current?.()) return false;
+    const gap = pendingTurn();
+    const turnId = gap.turnId;
+    // 必须在 CLI 开始操作之前写入可核对的轮次。无法写入时保留旧存档和草稿。
+    const history: Item[] = [...currentItems.current, { kind: "text", role: "user", text, gap }];
+    if (!persist(history)) {
+      setSendBlocked(true);
+      return false;
+    }
+    setSendBlocked(false);
     inFlightRef.current = true;
-    const turnId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
     activeTurn.current = turnId;
     turnBillingRef.current = "unknown";
     onBusyChangeRef.current?.(true);
-    setItems((prev) => [...prev, { kind: "text", role: "user", text, gap: { status: "pending" } }]);
+    currentItems.current = history;
+    setItems(history);
     setBusy(true);
     onStatus?.("running");
     startedAt.current = Date.now();
@@ -851,7 +886,8 @@ export function ChatPanel({
     scrollToEnd();
     const sendModel = modelPicker ? modelPicker.value : model;
     await invokeTurn(`${agent}_send`, { taskId, turnId, prompt: text, cwd, model: sendModel || null, system: system ?? null }, applyEvent);
-  }, [taskId, cwd, applyEvent, scrollToEnd, agent, system, model, modelPicker, onStatus]);
+    return true;
+  }, [taskId, cwd, applyEvent, scrollToEnd, agent, system, model, modelPicker, onStatus, persist]);
 
   const send = useCallback(async () => {
     if (isClosingRef.current?.()) return;
@@ -893,8 +929,9 @@ export function ChatPanel({
       }
     }
     if (isClosingRef.current?.()) return;
-    if (!items.some((item) => item.kind === "text" && item.role === "user")) onFirstPrompt?.(text);
-    await runTurn(prepared);
+    const sent = runTurn(prepared);
+    if (inFlightRef.current && !items.some((item) => item.kind === "text" && item.role === "user")) onFirstPrompt?.(text);
+    if (!await sent) restoreImages(text, images);
   }, [input, items, onFirstPrompt, runTurn, takeImages, restoreImages, t]);
 
   /**
@@ -909,7 +946,12 @@ export function ChatPanel({
     const text = seedPrompt?.trim();
     if (!text || seedSent.current === text) return;
     seedSent.current = text;
-    void runTurn(text).then(() => onSeedSent?.());
+    // 重挂载或未确认的历史不能触发重放，也不能在发送失败时签收。
+    if (currentItems.current.length) return;
+    void runTurn(text).then(sent => {
+      if (sent) onSeedSent?.();
+      else setInput(draft => draft || text);
+    });
   }, [seedPrompt, runTurn, onSeedSent]);
 
   const interrupt = useCallback(() => {
@@ -1059,7 +1101,9 @@ export function ChatPanel({
             </div>
           )}
           {historyRows}
-          <TurnRecovery gap={recovery} engine={agent}
+          <TurnRecovery gap={recovery} engine={agent} taskId={taskId} restore={restore}
+            hasOpenTools={tail.some(it => it.kind === "tool" && !!it.unconfirmed)}
+            hasOutput={tail.some(it => it.kind === "tool" || (it.kind === "text" && !!it.text.trim() && !it.detail))}
             draft={describing || input || pendingImages.length ? undefined : (text) => {
               setInput(text);
               inputRef.current?.focus();
@@ -1068,7 +1112,9 @@ export function ChatPanel({
       </div>
       {saveFailed && (
         <div role="alert" className="px-4 text-[12px] text-warning-700 dark:text-warning-400">
-          {t("未能保存这次对话，请在关闭前复制需要的内容。")}
+          {sendBlocked ? t("未能保存本轮请求，尚未发送。请先复制草稿并检查本地存储。") : t("未能保存这次对话，请在关闭前复制需要的内容。")}
+          {!unreadable.current && !sendBlocked && !busy && <button type="button" className="ml-2 text-accent hover:underline"
+            onClick={() => persist(items)}>{t("重新保存对话")}</button>}
         </div>
       )}
 

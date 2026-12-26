@@ -176,6 +176,10 @@ pub fn set_readonly(on: bool) {
     READONLY.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub(super) fn readonly() -> bool {
+    READONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn flush(f: &File) {
     // 🔴 **并行调试实例只读**（见 `instance.rs`）。两个 U-King 并行跑时各有一份 `cache()`，
     // 都往同一个 `agent-threads.json` 落盘 = 最后写入者获胜（宪法 16 禁的那条）。
@@ -286,6 +290,20 @@ fn remember_into(
         }
     }
     true
+}
+
+/// 磁盘记录失效只淘汰旧映射，不能当作用户清空会话，否则新一轮的线程和回执也会被丢弃。
+pub(super) fn discard_missing(agent: &str, task_id: &str, id: &str) {
+    let Ok(mut f) = cache().lock() else { return };
+    if discard_missing_in(&mut f, agent, task_id, id) {
+        flush(&f);
+    }
+}
+
+fn discard_missing_in(f: &mut File, agent: &str, task_id: &str, id: &str) -> bool {
+    let Some(entries) = f.agents.get_mut(agent) else { return false };
+    if !entries.get(task_id).is_some_and(|entry| entry.id == id) { return false; }
+    entries.remove(task_id).is_some()
 }
 
 /// 忘掉这个会话的上下文（「新对话」按钮）。下一轮从零开始。
@@ -573,6 +591,16 @@ mod reset_epoch_tests {
     /// `~/.uking/agent-threads.json`。）
     fn fresh() -> File {
         File::default()
+    }
+
+    #[test]
+    fn missing_thread_does_not_invalidate_replacement_or_remove_a_newer_thread() {
+        let mut f = fresh();
+        assert!(remember_into(&mut f, "codex", "demo", "old", None, Some(0)));
+        assert!(discard_missing_in(&mut f, "codex", "demo", "old"));
+        assert!(remember_into(&mut f, "codex", "demo", "new", None, Some(0)));
+        assert!(!discard_missing_in(&mut f, "codex", "demo", "old"));
+        assert_eq!(f.agents["codex"]["demo"].id, "new");
     }
 
     /// 「清空对话」必须能被**正在跑的那一轮**看见：开轮时取快照，收尾时再取后如果变了，

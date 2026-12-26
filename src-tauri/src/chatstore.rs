@@ -420,8 +420,7 @@ pub fn chat_archived_list() -> Vec<ArchivedSessionInfo> {
     manifest.sessions
 }
 
-#[tauri::command]
-pub fn chat_session_purge(session_id: String) -> Result<(), String> {
+pub(crate) fn purge_archived_session(session_id: String, on_purged: impl FnOnce(&str)) -> Result<(), String> {
     let purge = || -> io::Result<()> {
         let name = filename(&session_id)?;
         let Some((_guard, chats)) = lock_chats_existing()? else {
@@ -436,6 +435,10 @@ pub fn chat_session_purge(session_id: String) -> Result<(), String> {
         manifest.sessions.retain(|s| s.session_id != session_id);
         if manifest.sessions.len() != before {
             write_archived_manifest(&archived, &manifest)?;
+            // 旧版本可能同时留下同名活跃存档。只清除确属已删除会话的临时回执。
+            if matches!(open_file(&chats, &name), Ok(None)) {
+                on_purged(&session_id);
+            }
         }
         Ok(())
     };
@@ -445,6 +448,7 @@ pub fn chat_session_purge(session_id: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat_session_purge;
 
     #[test]
     fn archive_path_rejects_traversal_and_weird_ids() {

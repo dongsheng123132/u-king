@@ -212,9 +212,9 @@ pub async fn codex_send(
     system: Option<String>,
     on_event: Channel<Value>,
 ) -> Result<Value, String> {
+    let delivery = super::delivery::TurnDelivery::tracked(on_event, AGENT, &task_id, turn_id.as_deref());
     let slot = super::try_begin_turn(AGENT, &task_id, turn_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let delivery = super::delivery::TurnDelivery::new(on_event);
         run_turn(slot, task_id, prompt, cwd, model, system, &delivery)?;
         Ok(delivery.receipt())
     })
@@ -240,7 +240,7 @@ fn run_turn(slot: super::TurnSlotGuard, task_id: String, prompt: String, cwd: Op
         Some(tid) if codex_sessions_root().is_dir() && !codex_thread_on_disk(&tid) => {
             // 记录已不在盘上 = 这个 tid 永远续不回来了，忘掉它（claude 侧不 forget，
             // 因为那边的 sid「换回原目录还能接上」；这边不 forget 的话每一轮都重复报）。
-            super::threads::forget(AGENT, &task_id);
+            super::threads::discard_missing(AGENT, &task_id, &tid);
             (
                 None,
                 Some("上一轮的会话记录找不到了（多半是清理过 Codex 的历史）—— 这一轮从头开始。".to_string()),
@@ -451,6 +451,7 @@ pub fn codex_interrupt(task_id: String, turn_id: Option<String>) -> Result<(), S
 #[tauri::command]
 pub fn codex_reset(task_id: String) -> Result<(), String> {
     super::threads::forget(AGENT, &task_id);
+    super::turn_store::clear(AGENT, &task_id);
     Ok(())
 }
 

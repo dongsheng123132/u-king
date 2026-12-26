@@ -103,8 +103,7 @@ pub struct NodeSpec {
     pub url_mac_x64: String,
     #[serde(default)]
     pub dir_name_mac_x64: String,
-    /// 各平台包的 SHA-256（小写十六进制）。留空 = 只按最小字节兜底、不校验哈希，
-    /// 老清单无此字段照常解析（向后兼容）。防代理缓存返回损坏/错误页导致解压出垃圾。
+    /// 老清单无此字段仍能解析，实际下载 Node 时必须有合法 SHA-256。
     #[serde(default)]
     pub sha256: String,
     #[serde(default)]
@@ -2786,7 +2785,7 @@ pub fn take_update_flag() -> bool {
 
 fn fetch_remote_skill() -> Option<Skill> {
     for url in SKILL_URLS {
-        if let Ok(out) = curl(&["-sL", "-m", "6", url]) {
+        if let Ok(out) = node_install::https_get(url, None, "6") {
             if let Ok(s) = serde_json::from_str::<Skill>(&out) {
                 return Some(s);
             }
@@ -5984,26 +5983,7 @@ if($entries -contains $sys){'PATH_OK'} else { try { [Environment]::SetEnvironmen
     }
 }
 
-/// 便携 Node 装完自检（与 python_smoke_ok 同款理念）：真跑 node -v + npm -v。
-/// 截断的 .zip 会让 node.exe 不完整（跑不起来）或 node_modules/npm 缺（node 过、npm 挂），
-/// 「文件存在」检查会误放行，等装 claude/codex 时才崩 —— 这里当场发现 → 上层清理重装。
-/// 只测我们自己的便携 Node（portable_node_dir），绝不碰用户系统 Node。
-fn node_smoke_ok() -> Result<(), String> {
-    let Some(dir) = portable_node_dir() else {
-        return Err("未找到便携 node".into());
-    };
-    match run_capture("node --version", Some(&dir)) {
-        Ok((0, _)) => {}
-        Ok((_c, out)) => return Err(format!("node 自检未过（解压不完整）：{}", tail(&out, 200))),
-        Err(e) => return Err(format!("无法运行 node 自检：{e}")),
-    }
-    // 装 claude/codex 全靠 npm；node_modules/npm 被截断时 node -v 过但 npm 挂 → 提前拦下。
-    match run_capture("npm --version", Some(&dir)) {
-        Ok((0, _)) => Ok(()),
-        Ok((_c, out)) => Err(format!("npm 自检未过（解压不完整）：{}", tail(&out, 200))),
-        Err(e) => Err(format!("无法运行 npm 自检：{e}")),
-    }
-}
+mod node_install;
 
 pub fn ensure_node(skill: &Skill, on_log: &(dyn Fn(&str, &str) + Send + Sync)) -> Result<(), String> {
     ensure_node_min(skill, None, on_log)
@@ -6065,260 +6045,56 @@ pub fn install_env_tools(progress: &(dyn Fn(&str) + Send + Sync)) -> Result<EnvT
     Ok(EnvToolsResult { node, git, pwsh, command_guard })
 }
 
-/// 停掉「可执行文件落在 `dir` 底下」的所有进程，返回停掉的个数（Windows 专用；其他平台恒 0）。
-///
-/// 为什么需要：便携 Node 重装要先清掉旧 `~/.uking/runtime/node`，而客户机上常有进程正从那个目录
-/// 跑着（claude.exe / node.exe / gateway，或被杀软占着）——文件被占，`remove_dir_all` 删不干净，
-/// 后面 rename 就报「目录不是空的 (os error 145)」，且每轮重来都撞同一堵墙（issue r164 连续 3 轮）。
-/// 这些进程本来就是从「即将被替换的旧目录」里跑的，不停掉旧目录永远清不掉。
-///
-/// 实现同 `uninstall.rs` 的延迟脚本与 claude-code 清单 repair 第一步：`Get-CimInstance Win32_Process`
-/// 按 ExecutablePath 前缀匹配。两处刻意的差异：
-/// - 路径经**环境变量** `UKING_KILL_ROOT` 传给 PowerShell，不拼进命令字符串（中文用户名 / 引号 /
-///   单引号都不必转义，脚本本身只含单引号）；
-/// - 前缀带结尾分隔符，`...\runtime\node` 不会误伤同级的 `...\runtime\node-v22.x-win-x64`；
-///   并跳过 U-King 自己（env `UKING_KILL_SELF` = 本进程 pid）与 PowerShell 自身，防自杀。
-///
-/// 必须有超时（15s）：CIM 查询被杀软/WMI 拖住时不许卡住装机主流程，超时按 0 处理（尽力而为）。
-#[cfg(windows)]
-fn stop_processes_under(dir: &Path, on_log: &(dyn Fn(&str, &str) + Send + Sync)) -> usize {
-    const SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'; \
-        $r=$env:UKING_KILL_ROOT.TrimEnd('\\')+'\\'; \
-        $me=[int]$env:UKING_KILL_SELF; \
-        $n=0; \
-        $ps=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ProcessId -ne $me -and $_.ProcessId -ne $PID -and $_.ExecutablePath.StartsWith($r,[StringComparison]::OrdinalIgnoreCase) }); \
-        foreach ($p in $ps) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; $n++ } catch {} }; \
-        Write-Output $n";
-    let mut c = base_command("powershell");
-    c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT])
-        .env("UKING_KILL_ROOT", dir.as_os_str())
-        .env("UKING_KILL_SELF", std::process::id().to_string())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let Some(out) = output_with_timeout(c, 15) else {
-        on_log("out", "查找占用旧 Node 目录的进程超时或失败，已跳过");
-        return 0;
+fn node_ready(skill: &Skill, min: Option<&str>, on_log: &(dyn Fn(&str, &str) + Send + Sync)) -> bool {
+    let root = uking_home().join("runtime/node");
+    let portable = portable_node_dir().is_some();
+    let version = if portable {
+        match node_install::probe(&root) {
+            Ok(v) => v,
+            Err(e) => {
+                on_log("out", &format!("便携 Node 自检未过，准备在独立目录修复：{e}"));
+                return false;
+            }
+        }
+    } else {
+        let Ok((0, v)) = run_capture("node --version", None) else { return false };
+        if !matches!(run_capture("npm --version", None), Ok((0, _))) {
+            on_log("out", "系统 Node 缺少可用的 npm，准备安装便携版（不改动系统 Node）…");
+            return false;
+        }
+        v
     };
-    let n = decode_console(&out.stdout)
-        .lines()
-        .rev()
-        .find_map(|l| l.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    if n > 0 {
-        on_log("out", &format!("已停止 {n} 个从旧 Node 目录运行的进程（它们占着文件，旧目录清不掉）"));
+    let current = version.trim().trim_start_matches('v');
+    if (portable && semver_gt(skill.node.version.trim_start_matches('v'), current))
+        || min.is_some_and(|m| semver_gt(m.trim_start_matches('v'), current))
+    {
+        on_log("out", &format!("当前 Node.js v{current} 版本过旧，准备安装便携版…"));
+        return false;
     }
-    n
+    on_log("out", &format!("Node.js 已就绪：v{current}"));
+    true
 }
 
-/// 非 Windows：没有「exe 被占着删不掉」这回事，恒 0（签名与 Windows 版一致，调用点不必 cfg）。
-#[cfg(not(windows))]
-fn stop_processes_under(_dir: &Path, _on_log: &(dyn Fn(&str, &str) + Send + Sync)) -> usize {
-    0
-}
-
-/// `ensure_node` 加一条「这个工具跑得起来所需的最低版本」。
-/// `min` 为 None 时行为与老 `ensure_node` 逐字节一致。
+/// 不改系统 Node。锁内复查旧版本，避免另一个进程刚完成安装又被覆盖。
 pub fn ensure_node_min(
     skill: &Skill,
     min: Option<&str>,
     on_log: &(dyn Fn(&str, &str) + Send + Sync),
 ) -> Result<(), String> {
-    let portable_dir = portable_node_dir();
-    if let Ok((0, v)) = run_capture("node --version", portable_dir.as_deref()) {
-        let required = skill.node.version.trim_start_matches('v');
-        let current = v.trim().trim_start_matches('v');
-        // 现有 Node（系统的或便携的）够不够这个工具跑：不够就往下走去装便携版。
-        // **不动用户自己的 Node**，只是自己带一份并前置进 PATH —— 同中文路径下自带 Python 的做法。
-        let too_old_for_tool = min
-            .map(|m| semver_gt(m.trim_start_matches('v'), current))
-            .unwrap_or(false);
-        if too_old_for_tool {
-            on_log(
-                "out",
-                &format!(
-                    "当前 Node.js {} 低于本工具要求的 v{}，改用 U-King 自带的便携版（不改动你自己的 Node）…",
-                    v.trim(),
-                    min.unwrap_or("").trim_start_matches('v')
-                ),
-            );
-        }
-        // 只在「已就绪的是我们自己管理的便携版」且版本低于清单当前要求时才强制升级重装：
-        // 清单后来把 node.version 提高了（如某工具改吃 22.19+），但老客户机上更早批次装的
-        // 便携 Node 永远不会被重新检查版本，导致「Node 已就绪」判断永远通过、装出来的工具
-        // 一验证就报 "Node.js vX+ is required"（issue #75 实锤）。系统级 Node（非我们装的）
-        // 版本旧不在此列——那是用户自己的环境，我们没有理由去覆盖它。
-        let stale_portable = portable_dir.is_some() && semver_gt(required, current);
-        if !stale_portable && !too_old_for_tool {
-            // 我们自己的便携 Node：顺带自检，半损坏（上次截断解压）就落到下面清理重装，顺手治老机器。
-            // 系统 Node（portable_dir 为空）只信不碰：不自检、不重装。
-            if portable_dir.is_some() {
-                match node_smoke_ok() {
-                    Ok(()) => {
-                        on_log("out", &format!("Node.js 已就绪（自检通过）：{}", v.trim()));
-                        return Ok(());
-                    }
-                    Err(e) => on_log(
-                        "out",
-                        &format!("便携 Node 已存在但自检未过（疑似上次解压损坏），清理后重装：{e}"),
-                    ),
-                }
-            } else {
-                // 系统 Node 只信不碰（不自检、不重装）——但「node 在」不等于「npm 在」：
-                // 客户机上 Node 装得残缺（只有 node.exe、npm 被删/没进 PATH）时，这里若直接报就绪，
-                // 后面 `npm install` 整条挂成「'npm' 不是内部或外部命令」（issue r174：
-                // 日志先打「Node.js 已就绪：v24.19.0」紧跟着 npm is not recognized）。
-                // 所以就绪要验 npm 真能跑；不能跑就落到下面的便携版下载安装（不改动用户自己的 Node，
-                // 与 too_old_for_tool 同款走法：便携版目录前置进 PATH，npm 从它那里来）。
-                let npm_problem = match run_capture("npm --version", None) {
-                    Ok((0, _)) => None,
-                    Ok((code, out)) => Some(format!("退出码 {code}：{}", tail(&out, 120))),
-                    Err(e) => Some(tail(&e, 120)),
-                };
-                match npm_problem {
-                    None => {
-                        on_log("out", &format!("Node.js 已就绪：{}", v.trim()));
-                        return Ok(());
-                    }
-                    Some(why) => on_log(
-                        "out",
-                        &format!(
-                            "系统 Node.js {} 缺少可用的 npm（{why}），改用 U-King 自带的便携版（不改动你自己的 Node）…",
-                            v.trim()
-                        ),
-                    ),
-                }
-            }
-        } else {
-            on_log("out", &format!("便携 Node.js 版本过旧（{} < 需要 {}），重新下载新版…", v.trim(), skill.node.version));
-        }
-    } else {
-        on_log("out", "未检测到 Node.js，开始下载便携版（npmmirror 国内源）…");
-    }
-    // 工具最低版本高于清单提供的运行时，重装同一个旧包不可能修好。
-    // 必须在下载/停止进程/替换目录之前失败，保留当前已装环境。
-    validate_node_runtime_min(&skill.node.version, min)?;
     let runtime = uking_home().join("runtime");
-    std::fs::create_dir_all(&runtime).map_err(|e| format!("创建 runtime 目录失败: {e}"))?;
-
-    let (url, dir_name, sha) = skill.node.for_platform()?;
-    let pkg = std::env::temp_dir().join(if cfg!(windows) { "uking-node.zip" } else { "uking-node.tar.gz" });
-    let pkg_s = pkg.display().to_string();
-
-    // 与 ensure_python 同款自愈循环：最多 3 轮 下载(带 cache-bust 绕坏缓存) → 清残留 → 解压
-    // → 整理目录(rename 抗杀软锁) → 装完自检；任一步坏就整轮重来。
-    const MAX_ATTEMPTS: u32 = 3;
-    let mut last = String::new();
-    let mut installed_bin: Option<PathBuf> = None;
-    for attempt in 1..=MAX_ATTEMPTS {
-        let cache_bust = attempt - 1; // 首轮 0（正常下载），后续轮换 query 串绕开代理坏缓存
-        if attempt > 1 {
-            on_log(
-                "out",
-                &format!("便携 Node 未就绪，第 {attempt}/{MAX_ATTEMPTS} 轮重新下载解压（绕开代理缓存）…"),
-            );
-        }
-        // 便携 Node 实际 ~28MB(win)/40MB(mac)；5MB 兜底挡代理错误页/半包（清单没配 sha256 时也生效）。
-        if let Err(e) =
-            download_with_fallback(url, &pkg_s, &skill.mirror_fallback, sha, 5_000_000, cache_bust, on_log)
-        {
-            last = format!("下载 Node 失败: {e}");
-            on_log("out", &last);
-            continue;
-        }
-        on_log("out", "下载完成，解压中…");
-        // 同 Python：记下校验通过那一刻的大小，好把「下载坏了」和「杀软动了手」分开。
-        let verified_len = std::fs::metadata(&pkg).map(|m| m.len()).unwrap_or(0);
-        // 清掉上一轮可能残留的半截解压目录（node-vX-...），避免与本轮解压叠加脏文件。
-        clear_dir_before_extract(&runtime.join(dir_name), on_log);
-        if let Err(e) = extract_archive(&pkg_s, &runtime) {
-            last = match archive_tampered_after_verify(&pkg, verified_len) {
-                Some(verdict) => format!("{verdict}（解压器原始报错：{e}）"),
-                None => e,
-            };
-            on_log("out", &format!("解压未成功，将重试：{last}"));
-            continue;
-        }
-        // node-v22.x-<platform> → node（固定目录名，PATH 永久有效）。刚解压的文件常被杀软实时扫描
-        // 瞬时锁住，remove_dir_all/rename 一次性失败会报「目录不是空的 (os error 145)」（issue #50）；退避重试。
-        let extracted = runtime.join(dir_name);
-        let target = runtime.join("node");
-        // 旧 node 目录必须先清掉，否则 rename 落在「目标非空」上报 145（issue r164 连续 3 轮）。
-        // 老代码这里 `let _ = remove_dir_all` 把删除失败吞了、只重试 3 秒，最后只剩一句
-        // 「目录不是空的」——真因（旧目录有文件被占）一个字也没进日志。改成：
-        // ① 复用 clear_dir_before_extract（删不掉会改名挪到 node.broken.N）；
-        // ② 仍在 → 说明有进程占着旧目录里的文件（典型是从那里跑着的 claude.exe/node.exe，
-        //    或杀软正在扫），停掉它们再清一次。这步不改「重装便携 Node 会清掉旧目录」的语义，
-        //    只是让它清得掉、清不掉时说清为什么。
-        if target.exists() {
-            clear_dir_before_extract(&target, on_log);
-            if target.exists() {
-                if stop_processes_under(&target, on_log) > 0 {
-                    // 进程刚被终止，句柄释放有个极短的滞后
-                    std::thread::sleep(std::time::Duration::from_millis(800));
-                }
-                clear_dir_before_extract(&target, on_log);
-            }
-        }
-        // rename 退避：300→3000ms 递增、总计 ~15s（老的 10×300ms 只有 3s，顶不住杀软长扫描）。
-        // 每轮先看旧目录是不是又冒出来了（占着它的进程可能又写了文件）→ 再清一次；
-        // 清不掉就**不去 rename**（目标非空必失败，报出来的「目录不是空的」是误导），
-        // 直接记「旧目录清不掉：{真实错误}」。两类失败原因分开写进 last，最终 Err 与日志里能看到真因。
-        const RENAME_BACKOFF_MS: [u64; 9] = [300, 600, 900, 1200, 1500, 2000, 2500, 3000, 3000];
-        let mut rename_err: Option<String> = None;
-        for a2 in 0..=RENAME_BACKOFF_MS.len() {
-            let mut this_err: Option<String> = None;
-            if target.exists() {
-                // 这里只做一次轻量删除（不用 clear_dir_before_extract：它内部自带 ~5s 退避，
-                // 套在 10 轮循环里会把总时长放大到分钟级），退避由外层这个循环统一负责。
-                if let Err(e) = std::fs::remove_dir_all(&target) {
-                    if target.exists() {
-                        this_err = Some(format!("旧目录清不掉：{e}"));
-                    }
-                }
-            }
-            if this_err.is_none() {
-                match std::fs::rename(&extracted, &target) {
-                    Ok(()) => {
-                        rename_err = None;
-                        break;
-                    }
-                    Err(e) => this_err = Some(format!("改名失败：{e}")),
-                }
-            }
-            rename_err = this_err;
-            if let Some(ms) = RENAME_BACKOFF_MS.get(a2) {
-                std::thread::sleep(std::time::Duration::from_millis(*ms));
-            }
-        }
-        if let Some(e) = rename_err {
-            last = format!("整理 Node 目录失败: {e}");
-            on_log("out", &last);
-            continue;
-        }
-        let _ = std::fs::remove_file(&pkg);
-        // 装完自检：截断的 zip 让 node/npm 跑不起来时当场拦下 → 清理重装。
-        match node_smoke_ok() {
-            Ok(()) => {
-                installed_bin = Some(portable_node_dir().unwrap_or(target));
-                break;
-            }
-            Err(e) => {
-                last = e;
-                on_log("out", &format!("便携 Node 自检未过，将清理重装：{last}"));
-                clear_dir_before_extract(&runtime.join("node"), on_log);
-            }
-        }
+    // 纯系统 Node 无需创建运行目录。已有安装锁时必须等待切换结束，不能误判中间态。
+    let system_checked = !runtime.join("node").exists() && !runtime.join(".node-install.lock").exists();
+    if system_checked && node_ready(skill, min, on_log) {
+        return Ok(());
     }
-    let Some(bin_dir) = installed_bin else {
-        let _ = std::fs::remove_file(&pkg);
-        return Err(format!(
-            "便携 Node 装好后自检始终未过（已重试 {MAX_ATTEMPTS} 轮）：{last}。多为下载被代理缓存损坏或本机 Windows 组件异常，请换网络/关代理后重试"
-        ));
-    };
-
-    // 持久化 PATH（Windows 写 HKCU；macOS 追加 ~/.zshrc），新开终端即可直接用
-    add_user_path(&bin_dir)?;
+    std::fs::create_dir_all(&runtime).map_err(|e| format!("创建 runtime 目录失败: {e}"))?;
+    let _node_install = node_install::acquire(&runtime)?;
+    if (!system_checked || runtime.join("node").exists()) && node_ready(skill, min, on_log) {
+        return Ok(());
+    }
+    // 只在确认现有环境不能满足要求后再判断清单，避免误拒已装的更新版本。
+    validate_node_runtime_min(&skill.node.version, min)?;
+    let bin_dir = node_install::install(&runtime, skill, on_log)?;
     // 当前进程 PATH 立刻前置，好让紧随其后的「重新体检」/验证子进程看到新 Node（不必等重启）。
     prepend_process_path(std::slice::from_ref(&bin_dir));
     on_log(
@@ -6503,13 +6279,14 @@ fn extract_archive(pkg: &str, dest: &Path) -> Result<(), String> {
         };
     }
     // ③ .zip（便携 Node）：tar.exe 失败才回退 PowerShell Expand-Archive，
-    //    且先强制 TLS1.2/1.3 再解，避免老 PowerShell 默认 TLS1.0 的连带报错。
+    //    路径可能含单引号，非终止错误也必须让 PowerShell 返回失败。
     let ps = format!(
-        "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \
-         Expand-Archive -Force -LiteralPath '{pkg}' -DestinationPath '{dest_s}'"
+        "$ErrorActionPreference='Stop'; Expand-Archive -Force -LiteralPath '{}' -DestinationPath '{}'",
+        ps_escape(pkg), ps_escape(&dest_s)
     );
     let (c2, o2) =
-        run_capture_raw("powershell", &["-NoProfile", "-NonInteractive", "-Command", &ps], None)?;
+        run_capture_raw("powershell", &["-NoProfile", "-NonInteractive", "-Command", &ps], None)
+            .map_err(|e| format!("解压失败：系统 tar（{tar_err}）；PowerShell（{e}）"))?;
     if c2 == 0 {
         return Ok(());
     }
@@ -7510,9 +7287,9 @@ fn add_user_path(dir: &Path) -> Result<(), String> {
         return Ok(()); // 沙箱：该装的照装，就是不碰真实用户 PATH
     }
     // 用 PowerShell API，避免 setx 1024 字符截断
-    let d = dir.display().to_string();
+    let d = ps_escape(&dir.display().to_string());
     let ps = format!(
-        r#"$p=[Environment]::GetEnvironmentVariable('Path','User'); if(($p -split ';') -notcontains '{d}'){{ [Environment]::SetEnvironmentVariable('Path', ($p.TrimEnd(';') + ';{d}'), 'User') }}"#
+        r#"$ErrorActionPreference='Stop'; $p=[string][Environment]::GetEnvironmentVariable('Path','User'); if(($p -split ';') -notcontains '{d}'){{ $p=$p.TrimEnd(';'); if($p){{ $p+=';' }}; [Environment]::SetEnvironmentVariable('Path', ($p + '{d}'), 'User') }}"#
     );
     let (code, out) = run_capture_raw("powershell", &["-NoProfile", "-NonInteractive", "-Command", &ps], None)?;
     if code == 0 {
@@ -10877,71 +10654,6 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // stop_processes_under（Windows 真进程，沙箱在临时目录）
-    // ------------------------------------------------------------------
-
-    /// 把系统 `ping.exe` 复制到「含中文和空格」的临时目录里各起一个长跑进程：
-    /// 目标目录下的被停掉、**同级前缀相近的兄弟目录**（`node` vs `node-v22`）里的毫发无伤。
-    /// 这同时验证了「路径经环境变量传给 PowerShell」在中文/空格路径下是通的。
-    #[test]
-    #[cfg(windows)]
-    fn stop_processes_under_kills_only_processes_inside_dir() {
-        let root = std::env::temp_dir().join(format!("uking 杀进程 测试 {}", std::process::id()));
-        let target = root.join("node");
-        let sibling = root.join("node-v22.x-win-x64"); // 前缀含 target 全名，必须不被误伤
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::create_dir_all(&sibling).unwrap();
-        let ping_src = std::path::PathBuf::from(system_tool("ping"));
-        let spawn_from = |dir: &Path| -> std::process::Child {
-            let exe = dir.join("ping.exe");
-            std::fs::copy(&ping_src, &exe).expect("复制 ping.exe 失败");
-            std::process::Command::new(&exe)
-                .args(["-n", "60", "127.0.0.1"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .stdin(std::process::Stdio::null())
-                .spawn()
-                .expect("启动复制出的 ping.exe 失败")
-        };
-        let mut victim = spawn_from(&target);
-        let mut bystander = spawn_from(&sibling);
-        std::thread::sleep(std::time::Duration::from_millis(500));
-
-        let logs = std::sync::Mutex::new(Vec::<String>::new());
-        let n = stop_processes_under(&target, &|_, m| logs.lock().unwrap().push(m.to_string()));
-
-        // 给 Windows 一点时间回收句柄再判
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let victim_gone = victim.try_wait().map(|s| s.is_some()).unwrap_or(false);
-        let bystander_alive = bystander.try_wait().map(|s| s.is_none()).unwrap_or(false);
-        let _ = victim.kill();
-        let _ = bystander.kill();
-        let _ = victim.wait();
-        let _ = bystander.wait();
-        let _ = std::fs::remove_dir_all(&root);
-
-        assert_eq!(n, 1, "应恰好停掉 1 个进程，日志：{:?}", logs.lock().unwrap());
-        assert!(victim_gone, "目标目录下的进程应已被停掉");
-        assert!(bystander_alive, "兄弟目录 node-v22.x-win-x64 下的进程不该被误杀");
-        assert!(
-            logs.lock().unwrap().iter().any(|m| m.contains("已停止 1 个从旧 Node 目录运行的进程")),
-            "应写一行日志说明停了什么：{:?}",
-            logs.lock().unwrap()
-        );
-    }
-
-    /// 目录下没有任何进程 → 返回 0、不写日志（不制造噪音）。
-    #[test]
-    fn stop_processes_under_returns_zero_when_nothing_runs_there() {
-        let root = std::env::temp_dir().join(format!("uking-noproc-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let logs = std::sync::Mutex::new(Vec::<String>::new());
-        let n = stop_processes_under(&root, &|_, m| logs.lock().unwrap().push(m.to_string()));
-        let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(n, 0);
-        assert!(logs.lock().unwrap().iter().all(|m| !m.contains("已停止")), "{:?}", logs.lock().unwrap());
-    }
-
     /// 用 2026-07-30 干净机上 `reg query` 的**实测原文**当夹具（原在 podapp.rs，随 `reg_value`
     /// 一起下沉到公共层）。这段里 `InstallLocation` 带引号 —— 就是「装好了却报没装」的那颗雷。
     #[test]

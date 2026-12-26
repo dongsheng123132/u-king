@@ -119,6 +119,37 @@ struct InstallProgress {
 // ============================================================
 
 #[tauri::command]
+fn chat_session_purge(session_id: String) -> Result<(), String> {
+    chatstore::purge_archived_session(session_id, agent::turn_store::clear_archived_session)
+}
+
+#[test]
+fn archive_preserves_receipts_until_permanent_deletion() {
+    let _sb = testsandbox::enter("demo-receipt-purge", &[".uking"]);
+    let demo = "sess-demo";
+    let keys = [
+        ("chat", demo),
+        ("claude", "sess-demo-claude"),
+        ("codex", "sess-demo-codex"),
+        ("claude", "sess-other-claude"),
+    ];
+    for (engine, task) in keys {
+        agent::turn_store::seed_demo_receipt(engine, task);
+    }
+    let exists = |&(engine, task): &(&str, &str)| {
+        tauri::async_runtime::block_on(agent::turn_store::agent_turn_receipt(
+            engine.into(), task.into(), "demo-turn".into(),
+        )).is_some()
+    };
+    chatstore::chat_archive_replace(demo.into(), vec![serde_json::json!({"text":"demo"})]).unwrap();
+    chatstore::chat_session_archive(demo.into(), "demo".into(), None).unwrap();
+    assert!(keys.iter().all(exists));
+    chat_session_purge(demo.into()).unwrap();
+    assert!(!keys[..3].iter().any(exists));
+    assert!(exists(&keys[3]));
+}
+
+#[tauri::command]
 fn get_env() -> AppEnv {
     AppEnv {
         running_from_local: install::running_from_install_dir(),
@@ -5348,7 +5379,7 @@ async fn open_recharge(app: AppHandle, url: String) -> Result<(), String> {
         return Ok(());
     }
     let parsed = url.parse().map_err(|_| "充值地址解析失败".to_string())?;
-    WebviewWindowBuilder::new(&app, "recharge", WebviewUrl::External(parsed))
+    child_webview(&app, "recharge", WebviewUrl::External(parsed))
         .title("U-King · 充值")
         .inner_size(560.0, 760.0)
         .center()
@@ -5356,6 +5387,19 @@ async fn open_recharge(app: AppHandle, url: String) -> Result<(), String> {
         .build()
         .map_err(|e| format!("打开充值窗口失败: {e}"))?;
     Ok(())
+}
+
+// 共用数据目录的 WebView2 必须使用一致的浏览器参数，包含构建时覆盖项。
+fn child_webview<'a>(app: &'a AppHandle, label: &str, url: WebviewUrl) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
+    let builder = WebviewWindowBuilder::new(app, label, url);
+    #[cfg(windows)]
+    if let Some(args) = app.config().app.windows.iter()
+        .find(|window| window.label == "main")
+        .and_then(|window| window.additional_browser_args.as_deref())
+    {
+        return builder.additional_browser_args(args);
+    }
+    builder
 }
 
 /// 本机某个端口上有没有服务在听（给「预览网页」用；测试报告 #015）。
@@ -5404,7 +5448,7 @@ async fn open_browser(app: AppHandle, url: String, label: String) -> Result<(), 
         return Ok(());
     }
     let parsed = url.parse().map_err(|_| "地址解析失败".to_string())?;
-    WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(parsed))
+    child_webview(&app, &label, WebviewUrl::External(parsed))
         .title("U-King · 浏览器")
         .inner_size(1000.0, 720.0)
         .center()
@@ -5507,12 +5551,22 @@ fn run_browser_nav_probe(app: &AppHandle) -> i32 {
     let url_b = format!("http://127.0.0.1:{port}/b");
 
     // 隐藏窗口：`visible(false)`。这条跑道从头到尾不该在屏幕上出现任何东西。
-    let win = match tauri::WebviewWindowBuilder::new(
+    let loaded = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let page = loaded.clone();
+    let win = match child_webview(
         app,
         label,
         tauri::WebviewUrl::External(url_a.parse().expect("测试 URL 不合法")),
     )
     .title("uking nav probe")
+    .on_page_load(move |_, payload| {
+        if let Ok(mut current) = page.lock() {
+            *current = match payload.event() {
+                tauri::webview::PageLoadEvent::Finished => payload.url().to_string(),
+                _ => String::new(),
+            };
+        }
+    })
     .visible(false)
     .build()
     {
@@ -5523,18 +5577,24 @@ fn run_browser_nav_probe(app: &AppHandle) -> i32 {
         }
     };
     let cur = || win.url().map(|u| u.to_string()).unwrap_or_default();
+    let ready = || {
+        let url = cur();
+        if loaded.lock().is_ok_and(|page| *page == url) { url } else { String::new() }
+    };
 
     // ① 先到 A
-    if browser_nav_probe::wait_url(cur, "/a", 15_000).is_none() {
+    if browser_nav_probe::wait_url(ready, &url_a, 15_000).is_none() || hits.a.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         problems.push(format!("页面没能加载到 A（{url_a}）—— 后面的断言全无意义"));
-        println!("{}", serde_json::json!({ "ok": false, "problems": problems }));
+        println!("{}", serde_json::json!({ "ok": false, "problems": problems,
+            "window":app.get_webview_window(label).is_some(), "url_matches":cur()==url_a,
+            "hits_a":hits.a.load(std::sync::atomic::Ordering::Relaxed) }));
         return 1;
     }
     steps.push(serde_json::json!({ "step": "load A", "url": cur() }));
 
     // ② A → B：走 `open_browser` 复用窗口时**同一行** `window.location.href=`
     let _ = win.eval(&format!("window.location.href={url_b:?}"));
-    if browser_nav_probe::wait_url(cur, "/b", 10_000).is_none() {
+    if browser_nav_probe::wait_url(ready, &url_b, 10_000).is_none() || hits.b.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         problems.push("导航到 B 失败 —— eval 根本没作用到页面上".into());
     }
     steps.push(serde_json::json!({ "step": "goto B", "url": cur() }));
@@ -5548,7 +5608,7 @@ fn run_browser_nav_probe(app: &AppHandle) -> i32 {
     if let Err(e) = nav("back") {
         problems.push(format!("browser_nav(back) 直接报错: {e}"));
     }
-    match browser_nav_probe::wait_url(cur, "/a", 10_000) {
+    match browser_nav_probe::wait_url(ready, &url_a, 10_000) {
         Some(u) => steps.push(serde_json::json!({ "step": "back", "url": u })),
         None => problems.push(format!("点了后退但地址没回到 A（现在是 {}）—— 那个窗口仍旧是条单行道", cur())),
     }
@@ -5557,7 +5617,7 @@ fn run_browser_nav_probe(app: &AppHandle) -> i32 {
     if let Err(e) = nav("forward") {
         problems.push(format!("browser_nav(forward) 直接报错: {e}"));
     }
-    match browser_nav_probe::wait_url(cur, "/b", 10_000) {
+    match browser_nav_probe::wait_url(ready, &url_b, 10_000) {
         Some(u) => steps.push(serde_json::json!({ "step": "forward", "url": u })),
         None => problems.push(format!("点了前进但地址没回到 B（现在是 {}）", cur())),
     }
@@ -7000,19 +7060,9 @@ async fn open_terminal_window(app: AppHandle, cwd: Option<String>, cmd: Option<S
     } else {
         format!("{} · U-CLI", dir.rsplit(['\\', '/']).next().unwrap_or(&dir))
     };
-    let builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+    let builder = child_webview(&app, &label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(960.0, 640.0);
-    // WebView2 windows sharing a data directory must use the same browser arguments.
-    // Read the main window config so build-time overrides apply to terminals too.
-    #[cfg(windows)]
-    let builder = match app.config().app.windows.iter()
-        .find(|window| window.label == "main")
-        .and_then(|window| window.additional_browser_args.as_deref())
-    {
-        Some(args) => builder.additional_browser_args(args),
-        None => builder,
-    };
     builder
         .build()
         .map_err(|e| format!("拉出终端窗口失败: {e}"))?;
@@ -8234,23 +8284,25 @@ pub fn run() {
     actions::set_record(journal::record_action);
     actions::set_source("gui");
 
-    // ★ WebView2 自检。**必须在 Builder 之前**，理由见 webview2.rs 顶部：没装 WebView2 时
-    // `setup` 根本轮不到执行（卡在创建窗口），把检查写进 setup 等于没写。走到这里说明
-    // 所有无头 CLI 分支都已 exit，是真要开界面了 —— 无头自检/CI 不会被这段拦住。
-    // 已装时零开销（一次目录 stat）；没装时用原生 MessageBox 说话（不经过正坏着的 WebView）。
-    if matches!(webview2::ensure(), webview2::Outcome::Declined | webview2::Outcome::Failed) {
-        // 已经弹框讲清原委并开了下载页。此时**必须退出**：再往下走就是那具
-        // 「进程在、任务栏有、界面没有、定时任务也不跑」的空壳，客户只会觉得双击没反应。
-        return;
-    }
-
-    let builder = tauri::Builder::default();
-
     // ★ 浏览器导航无头取证模式（`--browser-nav-test`，需求榜 P0 #5）。
     // 它需要真的事件循环和真的 WebView2，所以不能像别的无头模式那样在 run() 顶部就退出，
     // 只能走完整的 builder —— 但**必须跳过单实例插件**：否则用户那个 U-King 开着时，
     // 这个进程会被弹回去、顺手把他的窗口顶到前面，那正是最不该发生的事。
     let nav_probe = args.iter().any(|a| a == "--browser-nav-test");
+
+    // Wry 在构建运行时缓存 WebView2 是否可用，安装必须早于 build。探针用 Wry 自己的
+    // 判断，避免注册表有残留时仍进入它的缺运行库弹窗。
+    #[cfg(windows)]
+    if nav_probe {
+        if tauri::webview_version().is_err() {
+            ulog::write("startup", "WebView2 unavailable for navigation probe");
+            std::process::exit(1);
+        }
+    } else if matches!(webview2::ensure(), webview2::Outcome::Declined | webview2::Outcome::Failed) {
+        std::process::exit(1);
+    }
+
+    let builder = tauri::Builder::default();
 
     // ★ `--allow-multi-instance`：**并行调试实例**。默认永远不开，客户机上不存在这条路。
     //
@@ -8324,6 +8376,13 @@ pub fn run() {
         let _ = app.emit("uking:reopen", ());
     })) };
 
+    let context = tauri::generate_context!();
+    #[cfg(windows)]
+    let (context, main_window) = {
+        let mut context = context;
+        let main = startup::defer_main(&mut context.config_mut().app.windows);
+        (context, main)
+    };
     let app = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
@@ -8432,7 +8491,10 @@ pub fn run() {
             if cfg!(feature = "demo-uninstaller") {
                 return Ok(());
             }
-            tray::install(app.handle())?;
+            // 托盘不可用时仍保留主窗口。不要把错误交回 Tauri setup（会 panic）。
+            if let Err(err) = tray::install(app.handle()) {
+                ulog::write("startup", &format!("tray unavailable: {}", feedback::desensitize(&err.to_string())));
+            }
             // 崩溃取证开一次会话：结上次的账（没正常退出的话留证据）+ 落本次标记 + 起心跳。
             // **必须在这儿而不是 run() 顶上** —— 无头模式（--selfcheck / action run / mcp serve）
             // 都在 tauri::Builder 之前就 exit 了，放上面会让运维远程跑一条 `action run`
@@ -8469,12 +8531,11 @@ pub fn run() {
             // （这跟 08-23 那版 leader.rs 被把关打回的第一条是同一个坑：拿自己的镜像名判别人。）
             if !is_sidecar {
                 if let Some(prev) = crashlog::begin_session() {
-                    // 上报只挑短命的那种（启动即崩 / 崩溃循环）：跑了几小时的异常退出多半是关机，
-                    // 全报会把 issue 区淹掉，反而让真信号沉底。本地留痕则一条不落。
-                    if prev.looks_like_crash_loop {
+                    // 3、33、63 秒都是心跳采样点，不能当作退出时刻，更不能单凭一条就断言循环。
+                    if prev.short_run {
                         report::report_bug(
                             "unclean_exit",
-                            &format!("疑似崩溃循环：上次只跑了 {} 秒就异常退出", prev.lived_secs),
+                            &format!("未找到正常退出记录：上次至少运行 {} 秒", prev.lived_secs),
                             &format!("{}\n\n--- crash.log ---\n{}", prev.summary, prev.log_tail),
                         );
                     }
@@ -8597,7 +8658,9 @@ pub fn run() {
         // 子窗口（充值 / 浏览器面板）照常关闭，否则会被一并拦住。
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if !cfg!(feature = "demo-uninstaller") && window.label() == "main" {
+                if !cfg!(feature = "demo-uninstaller") && window.label() == "main"
+                    && window.app_handle().tray_by_id("uking-tray").is_some()
+                {
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -8737,9 +8800,11 @@ pub fn run() {
             chatstore::chat_session_archive,
             chatstore::chat_session_restore,
             chatstore::chat_archived_list,
-            chatstore::chat_session_purge,
+            chat_session_purge,
             tasks::reorder_tasks,
             agent::claude::claude_send,
+            agent::turn_store::agent_turn_receipt,
+            agent::turn_store::agent_turn_ack,
             agent::claude::claude_interrupt,
             agent::claude::claude_reset,
             agent::codex::codex_send,
@@ -8798,20 +8863,32 @@ pub fn run() {
         // 用 build + run 而不是直接 run，只为了拿到 `RunEvent::Exit`：
         // 崩溃取证靠「会话标记还在不在」判断上次是不是异常退出，所以**正常退出必须销账**，
         // 否则每次托盘退出都会给自己记一笔假崩溃，真信号立刻被噪音埋掉。
-        .build(tauri::generate_context!())
-        .expect("启动 U-King 失败");
-
-    // build 已初始化单实例插件。Ready 会在应用 setup 之前为主窗口创建 WebView2 目录；
-    // 等进 setup 才处理权限错误，Tauri 已经 panic 了。
+        .build(context);
+    #[cfg(not(windows))]
+    let app = app.expect("启动 U-King 失败");
     #[cfg(windows)]
-    if app.config().app.windows.iter().any(|w| w.create && w.label == "main" && w.data_directory.is_none()) {
-        if let Ok(dir) = app.path().app_local_data_dir() {
-            if !startup::prepare_webview_dir(&dir, |err| {
-                ulog::write("startup", &format!("WebView2 data directory: {:?} os={:?}", err.kind(), err.raw_os_error()));
-                !nav_probe && startup::ask_retry(&dir, err)
-            }) {
-                std::process::exit(1);
-            }
+    let app = app.unwrap_or_else(|err| {
+        ulog::write("startup", &format!("app build: {}", feedback::desensitize(&err.to_string())));
+        if !nav_probe {
+            startup::show_error(None, &err, false);
+        }
+        std::process::exit(1);
+    });
+
+    // 单实例插件已在 build 内完成交棒。用 &app 在 run 前同步创建，直接拿到运行时错误；
+    // Ready 的默认构建失败会 panic，而 Wry 的 AppHandle 路径可能只打印错误并返回空壳。
+    #[cfg(windows)]
+    if let Some(main) = main_window {
+        let dir = if main.data_directory.is_none() { app.path().app_local_data_dir().ok() } else { None };
+        if !startup::open_main(
+            dir.as_deref(),
+            || WebviewWindowBuilder::from_config(&app, &main)?.build().map(|_| ()),
+            |err| {
+                ulog::write("startup", &format!("main window: {}", feedback::desensitize(&err.to_string())));
+                !nav_probe && startup::show_error(dir.as_deref(), err, true)
+            },
+        ) {
+            std::process::exit(1);
         }
     }
 
@@ -8827,10 +8904,7 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 // 主进程退出前清掉所有 PTY 会话，不留孤儿 pwsh（见 term.rs cleanup_all）
                 term::cleanup_all();
-                // 这里**刻意不给调试实例加门**：`end_session` 自己就只删 `.session-<pid>.json`
-                // （只删自己那份），且开头 `SESSION_ACTIVE.swap(false)` 为 false 时直接返回 ——
-                // 调试实例没开过会话，这一句本来就是空操作。加一道门只会是**带着解释的死代码**，
-                // 而一句听着有道理的假解释比没注释更坏（08-24 revert 就是栽在这上面）。
+                // 没开过会话的调试实例不会动任何标记。
                 crashlog::end_session();
                 // --crash-test 的判据落在这儿：销账必须真的把标记删掉。
                 if std::env::args().any(|a| a == "--crash-test") {
