@@ -6,7 +6,8 @@
 //!   `message.usage.{input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens}`，
 //!   行上还有 `timestamp`（UTC ISO）和 `cwd`（哪个项目）。
 //!   🔴 **一行 ≠ 一次调用**：回复里每个 content block 各写一行（一段文本 + 三个 tool_use = 四行），
-//!   而**每一行都带着整个请求的那份 usage**。必须按 `requestId` 去重，逐行相加就是按 block 数
+//!   而**每一行都带着整个请求的那份 usage**。优先按 `requestId` 去重，缺失时核对同一会话的
+//!   回复编号、模型和用量。逐行相加就是按 block 数
 //!   重复计费 —— 本机 7 天实测 30,613 行只对应 16,273 次真实调用，**虚高 1.84 倍**。
 //!   （这个错从水电表第一天起就在，2026-08-16 加逐条流水时才露馅：聚合只给总数，
 //!   看不出里面有重复。见 `Scan::seen_requests`。）
@@ -191,8 +192,53 @@ struct Scan {
     /// ★ 教训：一个只给总数的指标，连"它自己算错了"都表现不出来。
     ///
     /// 按 requestId 去重（Anthropic 分配，全局唯一，两次真实调用不可能撞）。
-    /// 没有这个字段的行（老版本 Claude Code，实测占 9%）照计 —— 宁可少去重，不能误杀真实调用。
     seen_requests: std::collections::HashSet<String>,
+    /// 部分兼容接口缺少请求编号，或仅部分内容块有编号。值表示是否已见到带请求编号的块。
+    claude_replies: HashMap<ClaudeReply, bool>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct ClaudeReply {
+    session: String,
+    message: String,
+    model: String,
+    tokens: [u64; 4],
+}
+
+fn log_id(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|id| !id.is_empty())
+}
+
+impl Scan {
+    fn first_claude_charge(&mut self, row: &Value, path: &Path, model: &str, tokens: [u64; 4]) -> bool {
+        let request = log_id(&row["requestId"]);
+        if let Some(id) = request {
+            if !self.seen_requests.insert(id.to_owned()) {
+                return false;
+            }
+        }
+        let Some(message) = log_id(&row["message"]["id"]) else {
+            // 无法识别回复时，不能只凭时间或相同 token 数合并。
+            return true;
+        };
+        let reply = ClaudeReply {
+            session: log_id(&row["sessionId"]).map(str::to_owned)
+                .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+            message: message.to_owned(),
+            model: model.to_owned(),
+            tokens,
+        };
+        match self.claude_replies.entry(reply) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(request.is_some());
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                // 第一条有请求编号的记录可以补齐先前的无编号记录。之后不同的请求编号各算一次。
+                request.is_some() && entry.insert(true)
+            }
+        }
+    }
 }
 
 /// 读本地日志，聚合最近 `days` 天的按（工具, 模型）用量。
@@ -375,12 +421,8 @@ fn scan_claude(dir: &Path, cutoff: &Option<SystemTime>, from_date: &str, scan: &
             if input + output + cache_read + cache_creation == 0 {
                 return;
             }
-            // 🔴 同一次 API 调用被拆成多行、每行都带整份 usage —— 只认第一行（见 `seen_requests`）。
-            // 没有 requestId 的老行照计：宁可少去重，不能把真实调用误杀成重复。
-            if let Some(rid) = j.get("requestId").and_then(|v| v.as_str()) {
-                if !scan.seen_requests.insert(rid.to_string()) {
-                    return;
-                }
+            if !scan.first_claude_charge(&j, path, model, [input, output, cache_read, cache_creation]) {
+                return;
             }
             let project = j.get("cwd").and_then(|c| c.as_str()).unwrap_or("").to_string();
             let e = scan
@@ -1003,6 +1045,39 @@ mod tests {
 
         let out: u64 = scan.buckets.values().map(|a| a.output).sum();
         assert_eq!(out, 50 + 70 + 90, "重复行的 token 不许再加一遍");
+    }
+
+    #[test]
+    fn claude_message_fallback_is_scoped_and_preserves_distinct_calls() {
+        let dir = std::env::temp_dir().join(format!("uking-demo-blocks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |session: &str, req: Option<&str>, id: Option<&str>, tokens: u64| {
+            serde_json::json!({
+                "type":"assistant", "timestamp":"2026-01-01T12:00:00Z",
+                "sessionId":session, "requestId":req,
+                "message":{"id":id, "model":"demo", "usage":{"output_tokens":tokens}}
+            }).to_string()
+        };
+        let block = line("s1", None, Some("msg-a"), 10);
+        let rows = [
+            block.clone(), block, line("s1", Some(" "), Some("msg-a"), 10),
+            line("s2", None, Some("msg-a"), 10), // 同编号，另一个会话
+            line("s1", None, Some("msg-b"), 10), // 同用量，另一条回复
+            line("s1", None, Some("msg-b"), 20), // 编号被复用且用量不同
+            line("s1", None, None, 30), line("s1", None, Some(""), 30),
+            line("s1", None, Some("msg-c"), 40),
+            line("s1", Some("req-1"), Some("msg-c"), 40),
+            line("s1", Some("req-2"), Some("msg-c"), 40),
+            line("s1", Some("req-3"), Some("msg-d"), 50),
+            line("s1", None, Some("msg-d"), 50),
+        ];
+        std::fs::write(dir.join("demo.jsonl"), rows.join("\n")).unwrap();
+        let mut scan = Scan::default();
+        scan_claude(&dir, &None, "1970-01-01", &mut scan, 1000);
+        std::fs::remove_file(dir.join("demo.jsonl")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(scan.buckets.values().map(|a| a.count).sum::<u64>(), 9);
+        assert_eq!(scan.buckets.values().map(|a| a.output).sum::<u64>(), 240);
     }
 
     fn item(tool: &str, model: &str, cny: f64, input: u64, output: u64) -> LocalUsageItem {
