@@ -574,9 +574,15 @@ pub struct VersionNote {
     pub notes: String,
 }
 
-/// 「自动升级失败」本地账本。放 exe 同目录（和暂存文件同一处），跟着这份安装走：
-/// 换机器 / 重装后自然清零，不会把别的机器的失败带过来。
+/// Mac 的应用包受签名保护，失败记录不能写进 Contents/MacOS。
 const UPDATE_HEALTH: &str = ".uking-update-health.json";
+
+fn update_health_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    { Some(uking_home()) }
+    #[cfg(not(target_os = "macos"))]
+    { Some(std::env::current_exe().ok()?.parent()?.to_path_buf()) }
+}
 
 /// 记一次自动升级失败。**同一目标版本累加**；换了目标版本从头计数
 ///（新版可能恰好修了上个版本升不动的原因，不该继承旧账）。
@@ -585,9 +591,10 @@ const UPDATE_HEALTH: &str = ".uking-update-health.json";
 /// 写着「一键升级」—— 于是「点升级 → 失败 → 关掉 → 再看到横幅 → 再点」无限循环，
 /// 这正是「老是有新版本，就是升不上去」的体感来源。失败要留痕，UI 才能换条路走。
 pub fn record_update_failure(target: &str, reason: &str) {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let Some(dir) = exe.parent() else { return };
-    let n = record_update_failure_in(dir, target, reason);
+    let Some(dir) = update_health_dir() else { return };
+    #[cfg(target_os = "macos")]
+    let _ = std::fs::create_dir_all(&dir);
+    let n = record_update_failure_in(&dir, target, reason);
     crate::ulog::write("update", &format!("自动升级到 {target} 失败第 {n} 次：{reason}"));
 }
 
@@ -608,17 +615,19 @@ fn record_update_failure_in(dir: &Path, target: &str, reason: &str) -> u64 {
     } else {
         1
     };
-    let _ = std::fs::write(
-        &path,
-        serde_json::json!({ "target": target, "failed": n, "reason": reason }).to_string(),
-    );
+    let data = serde_json::json!({ "target": target, "failed": n, "reason": reason }).to_string();
+    #[cfg(target_os = "macos")]
+    if let Some(parent) = mac_update_parent(&path) {
+        let _ = parent.write_file(std::ffi::OsStr::new(UPDATE_HEALTH), data.as_bytes(), false, || Ok(()));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = std::fs::write(path, data);
     n
 }
 
 /// 升成功了就把账本抹掉（下次再有新版又是干净的一次机会）。
 pub fn clear_update_failures() {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let Some(dir) = exe.parent() else { return };
+    let Some(dir) = update_health_dir() else { return };
     let _ = std::fs::remove_file(dir.join(UPDATE_HEALTH));
 }
 
@@ -654,9 +663,8 @@ fn take_update_pending(dir: &Path) -> Option<String> {
 
 /// 读账本：`(失败次数, 原因)`，只在 `target` 与传入版本一致时算数。
 fn update_failures_for(target: &str) -> (u32, String) {
-    let Ok(exe) = std::env::current_exe() else { return (0, String::new()) };
-    let Some(dir) = exe.parent() else { return (0, String::new()) };
-    update_failures_in(dir, target)
+    let Some(dir) = update_health_dir() else { return (0, String::new()) };
+    update_failures_in(&dir, target)
 }
 
 /// [`update_failures_for`] 的纯目录版。
@@ -1668,8 +1676,30 @@ fn mac_update_preflight(
 }
 
 #[cfg(target_os = "macos")]
+fn lock_mac_update(app: &Path) -> Result<std::fs::File, String> {
+    let parent = mac_update_parent(app).ok_or(MAC_MANUAL_UPDATE)?;
+    let name = mac_update_state(app, ".lock");
+    let lock = parent.open_lock_file(name.file_name().ok_or(MAC_MANUAL_UPDATE)?)
+        .map_err(|_| MAC_MANUAL_UPDATE)?;
+    let busy = "正在完成上一次升级，请等新版启动后再试";
+    lock.try_lock().map_err(|_| busy)?;
+    // An older installer may still be waiting for this process to confirm startup.
+    // Its script has no lock. Only respect recent markers, so a crash cannot lock us out forever.
+    let ready = mac_update_state(app, ".ready");
+    if let Ok(file) = parent.open_file(ready.file_name().ok_or(MAC_MANUAL_UPDATE)?) {
+        let meta = file.metadata().map_err(|_| MAC_MANUAL_UPDATE)?;
+        if !mac_update_marker_owned(&meta) { return Err(MAC_MANUAL_UPDATE.into()); }
+        if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_none_or(|t| t.as_secs() < 240) {
+            return Err(busy.into());
+        }
+    }
+    Ok(lock)
+}
+
+#[cfg(target_os = "macos")]
 fn spawn_mac_swap(
     app: &Path, root: &Path, staged_app: &Path, target: &str, mode: MacUpdateMode,
+    lock: std::fs::File,
 ) -> Result<(), String> {
     use std::process::Stdio;
     let (file, operation) = mode.script();
@@ -1680,7 +1710,8 @@ fn spawn_mac_swap(
         .arg(app).arg(staged_app).arg(target).arg(mac_update_state(app, ""))
         // The script probes the verified staged executable. No production helper override.
         .args(["/usr/bin/open", "60", "150", "", operation])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        // Pass the locked descriptor to the script across app exit, exchange and confirmation.
+        .stdin(Stdio::from(lock)).stdout(Stdio::null()).stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("启动 Mac 升级脚本失败：{e}"))?;
     std::thread::spawn(move || { let mut child = child; let _ = child.wait(); });
@@ -2502,6 +2533,62 @@ exec "{}" "$@"
     }
 
     #[test]
+    fn mac_update_lock_survives_handoff_and_releases_after_exit() {
+        crate::testsandbox::with_sandbox("mac-lock-handoff", &["U King.app"], |root| {
+            let app = root.join("U King.app");
+            let lock = lock_mac_update(&app).unwrap();
+            assert!(lock_mac_update(&app).is_err());
+            let mut script = std::process::Command::new("/bin/bash")
+                .args(["-c", "sleep 1"]).stdin(std::process::Stdio::from(lock))
+                .spawn().unwrap();
+            assert!(lock_mac_update(&app).is_err());
+            assert!(script.wait().unwrap().success());
+            drop(lock_mac_update(&app).unwrap());
+            assert!(write_mac_update_state_marker(&app, ".ready", "1.4.16", ".U-King.update.42.123"));
+            assert!(lock_mac_update(&app).is_err(), "respect an older script awaiting confirmation");
+            assert!(remove_mac_update_state_marker(&app, ".ready"));
+            drop(lock_mac_update(&app).unwrap());
+        });
+    }
+
+    #[test]
+    fn mac_update_failure_ledger_stays_outside_signed_bundle() {
+        let sb = crate::testsandbox::enter("mac-update-ledger", &[".uking"]);
+        assert_eq!(update_health_dir().unwrap(), sb.root().join(".uking"));
+        record_update_failure("1.4.16", "demo");
+        assert_eq!(update_failures_for("1.4.16"), (1, "demo".to_string()));
+        clear_update_failures();
+        assert_eq!(update_failures_for("1.4.16").0, 0);
+    }
+
+    #[test]
+    fn mac_stale_timeout_must_not_replace_a_newer_installation() {
+        crate::testsandbox::with_sandbox("mac-swap-stale", &["U King.app"], |root| {
+            let app = root.join("U King.app");
+            std::fs::write(app.join("edition"), "old").unwrap();
+            let stage = mac_stage_root(root).unwrap();
+            fixture_bundle(&stage.join("staged.app"), "new", "exit 0");
+            let mut exited = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+            exited.wait().unwrap();
+            // Another attempt has taken ownership. A timeout is no longer permission to roll back.
+            let out = output_with_timeout(scripted_swap(&app, &stage, exited.id(), r#"
+if [ "$(cat "$2/edition")" = new ]; then
+  printf '1.4.16\n.U-King.update.42.123\n' > "${2%/*}/.${2##*/}.uking-update.ready"
+  printf '%s' newer > "$2/edition"
+else
+  touch "$2/relaunched"
+fi
+exit 0"#), 20).unwrap();
+            assert_eq!(std::fs::read_to_string(app.join("edition")).unwrap(), "newer");
+            assert!(!app.join("relaunched").exists());
+            assert!(!mac_update_state(&app, ".failed").exists());
+            assert!(std::fs::read_to_string(mac_update_state(&app, ".ready")).unwrap().contains(".42.123"));
+            assert!(stage.join("previous.app").is_dir());
+            assert!(!out.status.success());
+        });
+    }
+
+    #[test]
     fn mac_swap_kills_stuck_new_process_before_relaunching_previous_bundle() {
         crate::testsandbox::with_sandbox("mac-update-kill-before-rollback", &["U King.app"], |root| {
             let app = root.join("U King.app");
@@ -2606,6 +2693,7 @@ pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_count: Option<usize
     }
     let fail = |e: &String| record_update_failure(&info.latest, e);
     let (app, parent) = mac_app_bundle().inspect_err(fail)?;
+    let lock = lock_mac_update(&app)?;
     let root = mac_stage_root(&parent).inspect_err(fail)?;
     let result = (|| {
         let mode = mac_update_preflight(&app, &root, crate::fs::confined::Directory::supports_bundle_exchange)?;
@@ -2615,7 +2703,7 @@ pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_count: Option<usize
         reject_new_terminal_sessions(ack_terminal_count)?;
         progress("swap", 0);
         let snapshot_written = crate::term::snapshot_sessions(&uking_home().join("term-snapshot.json"));
-        let applied = spawn_mac_swap(&app, &root, &staged_app, &info.latest, mode);
+        let applied = spawn_mac_swap(&app, &root, &staged_app, &info.latest, mode, lock);
         if applied.is_ok() {
             keep_terminal_update_until_exit_or_unfreeze(&mut terminal_update);
         } else if snapshot_written {

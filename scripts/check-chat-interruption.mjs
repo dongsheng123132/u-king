@@ -24,7 +24,7 @@ async function open(engine, options = {}, page) {
     if (url.hostname !== "fixture.invalid" || !file.startsWith(dist + path.sep)) return route.abort();
     return route.fulfill({ path: file });
   });
-  await page.addInitScript(({ engine, missing, broken, archive }) => {
+  await page.addInitScript(({ engine, missing, broken, archive, hasUpdate }) => {
     const task = { id: "demo", name: "demo", dir: "D:/demo", tool: engine, order: 1,
       status: "idle", kind: "tool", last_opened_at: Date.now(), created_at: Date.now() };
     localStorage.setItem("uking.lang", "zh");
@@ -108,7 +108,9 @@ async function open(engine, options = {}, page) {
           case "detect_stack": return { claude: { found: !missing }, codex: { found: true } };
           case "get_device_key": return { key: "sk-demo", charged: true };
           case "get_setup_state": return { step: "done" };
-          case "check_update": return { has_update: false };
+          case "check_update": return hasUpdate
+            ? { checked_ok: true, has_update: true, current: "1.0.0", latest: "1.0.1", notes: "demo" }
+            : { has_update: false };
           case "action_run": return { ok: true, data: { handoffs: [] } };
           case "install_tool": window.installs++; return;
           case "action_parity_call":
@@ -523,7 +525,48 @@ async function checkBilling() {
   console.log("passed billed totals, unavailable period and late local estimate");
 }
 
+async function checkUpdateHandoff() {
+  const page = await open("claude", { hasUpdate: true });
+  const button = page.getByTestId("sidebar-update");
+  await button.waitFor();
+  await page.evaluate(() => {
+    const api = window.__TAURI_INTERNALS__;
+    const previous = api.invoke;
+    window.checks = window.updates = 0;
+    api.invoke = async (cmd, args) => {
+      if (cmd === "term_active_count") {
+        window.checks++;
+        return new Promise(resolve => { window.allow = () => resolve(0); });
+      }
+      if (cmd === "plugin:event|listen" && args.event === "uking:update_progress" && window.checks === 1) {
+        throw new Error("demo listener unavailable");
+      }
+      if (cmd === "self_update") {
+        window.updates++;
+        if (window.updates === 1) throw new Error("demo busy");
+        return;
+      }
+      return previous(cmd, args);
+    };
+  });
+  for (let i = 1; i <= 3; i++) {
+    await button.evaluate(el => { el.click(); el.click(); });
+    await page.getByRole("status").filter({ hasText: "检查中" }).waitFor();
+    assert.equal(await button.isDisabled(), true);
+    assert.equal(await page.evaluate(() => window.checks), i);
+    await page.evaluate(() => window.allow());
+    if (i < 3) await page.waitForFunction(() => !document.querySelector('[data-testid="sidebar-update"]').disabled);
+    assert.equal(await page.evaluate(() => window.updates), i - 1);
+  }
+  await page.getByRole("status").filter({ hasText: "100%" }).waitFor();
+  assert.equal(await button.isDisabled(), true);
+  assert.deepEqual(errors, []);
+  await page.close();
+  console.log("passed update double click, listener failure, retry and restart handoff");
+}
+
 try {
+  await checkUpdateHandoff();
   await checkDraftPerformance("claude", 242);
   await checkDraftPerformance("claude", 1000);
   await checkDraftPerformance("codex", 242);

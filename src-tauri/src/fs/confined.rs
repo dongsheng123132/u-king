@@ -166,7 +166,7 @@ mod platform {
             Ok(file)
         }
 
-        pub(super) fn open_lock_file(&self, name: &OsStr) -> io::Result<File> {
+        pub(crate) fn open_lock_file(&self, name: &OsStr) -> io::Result<File> {
             use std::os::unix::fs::MetadataExt;
             unsafe extern "C" { fn geteuid() -> u32; }
 

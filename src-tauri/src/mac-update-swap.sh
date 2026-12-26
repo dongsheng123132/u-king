@@ -104,9 +104,10 @@ failed() {
 
 # An early permission failure must not execute a helper from an unsafe stage.
 trusted_stage=0
+superseded=0
 finish() {
   local status=$?
-  if [ "$status" -ne 0 ]; then
+  if [ "$status" -ne 0 ] && [ "$superseded" -eq 0 ]; then
     if [ ! -e "$APP" ] && [ "$trusted_stage" -eq 1 ] && [ "$MODE" = journaled-rename ]; then
       run_marker_helper run_bounded "$NEW" recover-missing "$ROOT" || log "could not restore previous bundle"
     fi
@@ -155,6 +156,35 @@ try_move() {
 }
 
 launch_attempted=0
+installed_id=
+
+# An older script may have survived another installation. Never clean up or
+# relaunch a bundle now owned by somebody else, even when its version matches.
+require_ownership() {
+  local ready="$STATE.ready" current
+  if [ -n "$installed_id" ] && [ ! -L "$APP" ] &&
+     [ "$(/usr/bin/stat -f '%d:%i' "$APP")" = "$installed_id" ] &&
+     [ -f "$ready" ] && private_log_or_missing "$ready" &&
+     [ "$(/usr/bin/stat -f '%z' "$ready")" -le 4096 ] &&
+     current=$(/bin/cat "$ready") && [ "$current" = "$(printf '%s\n%s' "$TARGET" "$TOKEN")" ]; then
+    return 0
+  fi
+  superseded=1
+  log "installation or update token changed; leaving application and backup intact"
+  exit 1
+}
+
+complete_if_confirmed() {
+  if run_marker_helper run_bounded_quiet "$NEW" check-confirmed "$APP" "$TARGET" "$TOKEN"; then
+    require_ownership
+    log "first start confirmed"
+    clear_ready
+    if ! run_bounded 150 /bin/rm -rf "$ROOT"; then
+      log "could not finish cleaning update staging directory"
+    fi
+    exit 0
+  fi
+}
 
 updated_pids() {
   local ps_out uid process executable
@@ -191,6 +221,11 @@ stop_updated_processes() {
 
 rollback() {
   local stopped_ok=1
+  if [ "$launch_attempted" -eq 1 ]; then
+    require_ownership
+    complete_if_confirmed
+    require_ownership
+  fi
   failed "$1"
   if ! probe_marker_helper "$APP"; then
     if probe_marker_helper "$BAK"; then
@@ -270,6 +305,8 @@ if ! mark_state .ready "$TOKEN"; then
   rollback "could not write update confirmation marker"
   exit 1
 fi
+installed_id=$(/usr/bin/stat -f '%d:%i' "$APP")
+require_ownership
 log "launching new bundle"
 launch_attempted=1
 if ! run_bounded 75 "$OPEN" -n "$APP"; then
@@ -279,14 +316,7 @@ fi
 log "new bundle launch accepted; awaiting first-start confirmation"
 ticks=0
 while [ "$ticks" -lt "$CONFIRM_TICKS" ]; do
-  if run_marker_helper run_bounded_quiet "$APP" check-confirmed "$APP" "$TARGET" "$TOKEN"; then
-    log "first start confirmed"
-    clear_ready
-    if ! run_bounded 150 /bin/rm -rf "$ROOT"; then
-      log "could not finish cleaning update staging directory"
-    fi
-    exit 0
-  fi
+  complete_if_confirmed
   ticks=$((ticks + 1))
   sleep 0.2
 done

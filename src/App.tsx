@@ -574,11 +574,10 @@ export function App() {
     return ok ? count : null;
   };
 
-  // 应用内一键升级：后台下新版 → 替换当前 app/exe → 自动重启。其它平台回退开下载页。
-  const doSelfUpdate = async () => {
-    if (updating) return;
-    // 曾经这里是 `if (updating || !update) return` —— update 还没拉到时点按钮**什么都不发生**，
-    // 连一句提示都没有，用户只能反复点。没拿到版本信息就如实说，别装作没点过。
+  // 侧栏、横幅和体检卡共用一个入口。终端检查也会异步，不能等它返回后才防重复点击。
+  const updateInFlight = useRef(false);
+  const runUpdate = async (action: "upgrade" | "reinstall") => {
+    if (updateInFlight.current) return;
     if (!update) {
       flash(tr("还没拿到服务器版本信息（可能网络不通），请稍等几秒再试"));
       return;
@@ -587,67 +586,51 @@ export function App() {
       openUrl(update.download_url).catch(() => {});
       return;
     }
-    const ackTerminalCount = await confirmTerminalShutdown("upgrade");
-    if (ackTerminalCount == null) return;
+    updateInFlight.current = true;
     setUpdating(true);
-    setUpdatePct(0);
-    flash(tr("正在下载新版…"));
-    // 监听后端下载/替换进度（uking:update_progress），把百分比显示到横幅按钮上，下载不再像「卡住」
-    const un = await listen<{ phase: string; percent: number }>("uking:update_progress", (e) => {
-      if (e.payload.phase === "download") setUpdatePct(e.payload.percent);
-      else if (e.payload.phase === "swap") setUpdatePct(100);
-    });
+    let unlisten: (() => void) | undefined;
+    let restarting = false;
+    let installing = false;
     try {
-      await invoke("self_update", { ackTerminalCount });
-      un();
+      const ackTerminalCount = await confirmTerminalShutdown(action);
+      if (ackTerminalCount == null) return;
+      setUpdatePct(0);
+      flash(action === "upgrade" ? tr("正在下载新版…") : tr("正在下载官网安装包…"));
+      unlisten = await listen<{ phase: string; percent: number }>("uking:update_progress", (e) => {
+        if (e.payload.phase === "download") setUpdatePct(e.payload.percent);
+        else if (e.payload.phase === "swap") setUpdatePct(100);
+      });
+      if (action === "upgrade") {
+        await invoke("self_update", { ackTerminalCount });
+        flash(tr("新版已下载完成，正在自动替换并重启 —— 窗口会消失几秒，请稍候，会自动打开新版（无需重新安装）"));
+      } else {
+        installing = true;
+        const path = await invoke<string>("reinstall_latest", { ackTerminalCount });
+        flash(tr("安装包已下载到 {p}，正在打开安装程序 —— U-King 会先退出，一路「下一步」装完会自动打开新版（配置和对话不会丢）", { p: path }));
+      }
+      // 后台脚本已接手，在旧窗口真正退出之前也不能再次提交。
+      restarting = true;
       setUpdatePct(100);
-      // 进程 ~0.8s 后退出，替换脚本覆盖旧 exe 并拉起新版。明确告知会闪一下、且无需重装。
-      flash(tr("新版已下载完成，正在自动替换并重启 —— 窗口会消失几秒，请稍候，会自动打开新版（无需重新安装）"));
     } catch (e) {
-      un();
-      setUpdating(false);
-      setUpdatePct(null);
-      // ★ 失败后**重新拉一次 check_update**：后端刚把这次失败记进本地账本，重拉才能让
-      // 侧栏那个按钮当场从「一键升级」改口成「下载安装包重装」。不重拉的话，界面会继续
-      // 劝用户走同一条已经走不通的路 —— 这正是「老是有新版本、就是升不上去」的循环。
-      void recheck();
-      // 依旧【不】自动打开下载页/自动下安装包：重装是用户的决定，我们只把路指出来。
-      flash(tr("自动升级未成功：") + String(e) + tr(" —— 左下角按钮已切换成「下载安装包重装」，点它即可（配置和对话不会丢）。"));
+      if (installing) {
+        flash(tr("安装包下载失败：") + String(e) + tr(" —— 已为你打开官网下载页，手动下载安装即可"));
+        openUrl(update.installer_url || update.download_url || "https://u-claw.org.cn/uking/").catch(() => {});
+      } else {
+        void recheck();
+        // 检查中断、上个升级还在收尾等情况都不会触发重装，避免误报已切换按钮。
+        flash(tr("自动升级未成功：") + String(e));
+      }
+    } finally {
+      if (!restarting) {
+        updateInFlight.current = false;
+        setUpdating(false);
+        setUpdatePct(null);
+      }
+      unlisten?.();
     }
   };
-
-  // 自动升级走不通时的兜底：下载官网安装包 → 打开它 → U-King 退出让它覆盖安装。
-  // 这条路和自动替换**不共用任何机制**：安装程序自己有权限模型和杀软信任度，
-  // 不依赖我们那段替换脚本，所以自动替换失败的机器上它通常照样能装上。
-  const doReinstall = async () => {
-    if (updating) return;
-    const ackTerminalCount = await confirmTerminalShutdown("reinstall");
-    if (ackTerminalCount == null) return;
-    setUpdating(true);
-    setUpdatePct(0);
-    flash(tr("正在下载官网安装包…"));
-    const un = await listen<{ phase: string; percent: number }>("uking:update_progress", (e) => {
-      if (e.payload.phase === "download") setUpdatePct(e.payload.percent);
-    });
-    try {
-      const path = await invoke<string>("reinstall_latest", { ackTerminalCount });
-      un();
-      setUpdatePct(100);
-      flash(
-        tr("安装包已下载到 {p}，正在打开安装程序 —— U-King 会先退出，一路「下一步」装完会自动打开新版（配置和对话不会丢）", {
-          p: path,
-        }),
-      );
-    } catch (e) {
-      un();
-      setUpdating(false);
-      setUpdatePct(null);
-      // 连安装包都下不下来（多半是这台机器上不了网/被拦），那就只剩「自己去官网下」这一条路，
-      // 直接把下载页开出来 —— 到这一步再让用户自己找网址就太不像话了。
-      flash(tr("安装包下载失败：") + String(e) + tr(" —— 已为你打开官网下载页，手动下载安装即可"));
-      openUrl(update?.installer_url || update?.download_url || "https://u-claw.org.cn/uking/").catch(() => {});
-    }
-  };
+  const doSelfUpdate = () => runUpdate("upgrade");
+  const doReinstall = () => runUpdate("reinstall");
 
   // 仅启动 ClawX，失败也**不**回退安装 —— 给「检测到已装 / 刚装完」的路径用，
   // 杜绝「检测说装了、但 find_clawx_exe 找不到」时 launch⇄install 来回弹的死循环。

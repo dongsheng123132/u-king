@@ -174,9 +174,7 @@ export function Sidebar({
   updating,
   checking,
   onRecheck,
-  // updatePct 曾给「升级中 {pct}%」横幅用；2026-09-01 升级入口弱化成迷你图标后
-  // 进度数字没有落脚点，保留 prop 但显式弃用（App.tsx 仍传，别删签名——下次做悬浮进度还能用）。
-  /* updatePct, */
+  updatePct,
   updateFailed = 0,
   updateFailReason,
   onReinstall,
@@ -230,6 +228,7 @@ export function Sidebar({
   showTerminal?: boolean;
 }) {
   const { t, lang, setLang } = useI18n();
+  const progressLabel = updatePct == null ? t("检查中…") : t("升级中 {pct}%", { pct: updatePct });
   // 2026-10-21 收起：页脚不再占两行放 GitHub / 提交 PR（用户口径「东西太多」）。
   // 恢复：把这两条放回数组，并还原 import 的 CodeXml / GitPullRequest。
   const contributionLinks: { id: string; label: string; title: string; icon: typeof CodeXml; onOpen?: () => void }[] = [];
@@ -371,12 +370,12 @@ export function Sidebar({
         <div className="pb-3 flex flex-col items-center gap-1 w-full">
           {(hasUpdate || checkedOk === false) && (
             <button
-              onClick={hasUpdate ? (updateFailed > 0 ? onReinstall : onUpdate) : onRecheck}
+              data-testid="sidebar-update" onClick={hasUpdate ? (updateFailed > 0 ? onReinstall : onUpdate) : onRecheck}
               disabled={hasUpdate ? updating : checking}
               title={
                 hasUpdate
                   ? updating
-                    ? t("正在升级…")
+                    ? progressLabel
                     : updateFailed > 0
                       ? t("自动升级失败过 {n} 次 —— 点此下载官网安装包覆盖安装", { n: updateFailed })
                       : t("有新版 v{ver}，点此升级", { ver: latestVersion ?? "" })
@@ -579,12 +578,12 @@ export function Sidebar({
               替换脚本被拦）几乎都不是暂时性的，同一条路重试只是重复同一次失败，
               而客户的体感就是「老是有新版本，就是升不上去」。 */}
           <button
-            onClick={hasUpdate ? (updateFailed > 0 ? onReinstall : onUpdate) : onRecheck}
+            data-testid="sidebar-update" onClick={hasUpdate ? (updateFailed > 0 ? onReinstall : onUpdate) : onRecheck}
             disabled={hasUpdate ? updating : checking}
             title={
               hasUpdate
                 ? updating
-                  ? t("正在升级…")
+                  ? progressLabel
                   : updateFailed > 0
                     ? t("自动升级失败过 {n} 次，改用官网安装包覆盖安装（配置不会丢）", { n: updateFailed })
                     : t("升级到 v{ver}", { ver: latestVersion ?? "" })
@@ -604,6 +603,9 @@ export function Sidebar({
             <ArrowUpCircle size={15} className={cn("shrink-0", hasUpdate && updating && "animate-pulse")} />
             {hasUpdate && <span className={cn("absolute right-0.5 top-0.5 w-1.5 h-1.5 rounded-full", updateFailed > 0 ? "bg-amber-500" : "bg-accent")} />}
           </button>
+          {hasUpdate && updating && (
+            <span role="status" className="text-[11px] text-accent tabular-nums">{progressLabel}</span>
+          )}
           {hasUpdate && updateFailed > 0 && !updating && (
             <button
               onClick={onReinstall}
