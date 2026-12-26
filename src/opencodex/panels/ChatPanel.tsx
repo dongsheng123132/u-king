@@ -694,7 +694,8 @@ export function ChatPanel({
     });
   }, []);
 
-  const recovery = busy ? undefined : latestGap(items);
+  const recovery = useMemo(() => busy ? undefined : latestGap(items), [busy, items]);
+  const showSpent = useMemo(() => spentTok > 0 && items.filter((it) => it.kind === "usage").length >= 2, [items, spentTok]);
   useEffect(() => {
     if (active && recovery) scrollToEnd();
   }, [active, recovery, scrollToEnd]);
@@ -941,6 +942,19 @@ export function ChatPanel({
     commands: useMemo(() => [{ label: "清空对话", hint: "这个会话从头开始", run: reset }], [reset]),
   });
 
+  // 草稿和输入法预编辑会频繁更新。历史、操作权限或回调变化时才重建消息和文件卡片。
+  const historyRows = useMemo(() => <>{items.map((it, i) =>
+    /* A3：本轮文件汇总放在消耗尾注上方，只在 usage 节点前插一次（2026-09-06 Astra UI 规格） */
+    it.kind === "usage" ? (
+      <div key={i}>
+        <TurnFiles files={collectTurnFiles(items, i, cwd)} onPreview={onPreview} />
+        <Bubble item={it} onDismiss={busy ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
+      </div>
+    ) : (
+      <Bubble key={i} cwd={cwd} item={it} onDismiss={busy ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
+    ),
+  )}</>, [items, cwd, busy, removeItem, onPreview, onRunInTerminal, onRecharge]);
+
   const notReadyMsg = t("未检测到 {agent}，可先检查安装情况。", { agent: agent === "codex" ? "Codex" : "Claude Code" });
 
   return (
@@ -1044,17 +1058,7 @@ export function ChatPanel({
               </div>
             </div>
           )}
-          {items.map((it, i) =>
-            /* A3：本轮文件汇总放在消耗尾注上方，只在 usage 节点前插一次（2026-09-06 Astra UI 规格） */
-            it.kind === "usage" ? (
-              <div key={i}>
-                <TurnFiles files={collectTurnFiles(items, i, cwd)} onPreview={onPreview} />
-                <Bubble item={it} onDismiss={busy ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
-              </div>
-            ) : (
-              <Bubble key={i} cwd={cwd} item={it} onDismiss={busy ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
-            ),
-          )}
+          {historyRows}
           <TurnRecovery gap={recovery} engine={agent}
             draft={describing || input || pendingImages.length ? undefined : (text) => {
               setInput(text);
@@ -1116,7 +1120,7 @@ export function ChatPanel({
 
       {/* 输入区 —— 居中、贴底清爽输入框（消除多余分割线和单轮重复 Token 展示） */}
       <div className={cn("shrink-0", short ? "px-2 pb-2 pt-1" : "px-3 pb-3 pt-1")}>
-        {spentTok > 0 && items.filter((it) => it.kind === "usage").length >= 2 && (
+        {showSpent && (
           <div className="max-w-2xl mx-auto mb-1 text-right text-[11px] text-ink-4 font-mono tabular-nums">
             {t("本会话累计 {n} tokens", { n: fmtTok(spentTok) })}
           </div>

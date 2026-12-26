@@ -1,12 +1,7 @@
-//! 用量趋势 —— 把每次查到的虾盘云余额/累计消耗存成本地快照，算每日消耗曲线。
-//!
-//! 虾盘云 API 只能查到「总充值额 hard_limit」和「累计消耗 total_usage」两个瞬时值，
-//! 查不到按天的明细。所以我们每次查余额时存一条快照到 `~/.uking/usage-history.json`，
-//! 相邻快照的 total_usage 之差 = 这段时间的消耗，按自然日聚合就得到「每日消耗」柱图。
-//!
-//! 纯 std + serde_json，无第三方依赖。日期用 `date` 命令取（跨平台都有），
-//! 避免引 chrono。
+//! 本机余额快照只反映同一钱包、同一自然日内观测到的增量。
+//! 跨日区间无法归属到某一天。完整的区间扣费由服务端账单提供。
 
+use crate::util::{local_date_time, local_today, shift_date};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -18,9 +13,12 @@ struct Snapshot {
     date: String,
     /// 本地时间戳（HH:MM，仅展示用）
     time: String,
-    /// 累计消耗（虾盘云 total_usage，单位 USD×100）
+    /// 累计消耗（虾盘云 total_usage，单位为分）
     total_usage: f64,
-    /// 总充值额（hard_limit_usd）
+    /// 旧快照没有钱包标识，保留在原文件中，不与新钱包的用量混算。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    wallet: String,
+    /// 当时的剩余余额，不参与消耗计算。
     hard_limit: f64,
 }
 
@@ -30,15 +28,17 @@ pub struct DailyUsage {
     pub date: String,
     /// 当日消耗的 token 数（已按 ¥1=50万 token 换算）
     pub tokens: i64,
+    /// 至少两个可比较的快照才有可展示的增量。
+    pub observed_cny: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UsageTrend {
     /// 最近 N 天（升序），缺的天补 0
     pub daily: Vec<DailyUsage>,
-    /// 今日消耗 token
+    /// 今日同日快照增量
     pub today_tokens: i64,
-    /// 最近 7 天合计
+    /// 最近 7 个自然日的同日快照增量合计
     pub week_tokens: i64,
     /// 快照数量（数据是否充足的提示）
     pub samples: usize,
@@ -51,150 +51,109 @@ fn history_path() -> PathBuf {
         .or_else(|| std::env::var("USERPROFILE").ok())
         .or_else(|| std::env::var("HOME").ok())
         .unwrap_or_else(|| ".".into());
-    PathBuf::from(home).join(".uking").join("usage-history.json")
+    PathBuf::from(home)
+        .join(".uking")
+        .join("usage-history.json")
 }
 
-fn load() -> Vec<Snapshot> {
+fn load() -> Option<Vec<Snapshot>> {
     // 过滤掉日期非法的坏快照（pc-*** 客户机 1600+ 条 `Get-Date`/`-Format` 假数据）：
     // 坏数据不展示、不参与趋势计算 —— 否则会画出一条假的「持续扣费」曲线。
-    std::fs::read_to_string(history_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<Snapshot>>(&s).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|s| is_valid_date(&s.date))
-        .collect()
+    let raw = match std::fs::read(history_path()) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut snaps = serde_json::from_slice::<Vec<Snapshot>>(&raw).ok()?;
+    snaps.retain(|s| is_valid_date(&s.date));
+    Some(snaps)
 }
 
-fn save(snaps: &[Snapshot]) {
-    let p = history_path();
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(&p, serde_json::to_string_pretty(snaps).unwrap_or_default());
-}
-
-/// 本地日期 + 时间（用系统 date，跨平台）。
-fn now_date_time() -> (String, String) {
-    let out = run_date();
-    let s = out.trim();
-    // 期望 "2026-06-12 15:30"。先校验日期部分，防止 PowerShell 把命令文本回显
-    // 出来时（pc-*** 实锤：cmd /C 引号嵌套在部分 Windows 上输出的是命令本身，
-    // `Get-Date`/`-Format` 被当数据写进了 usage-history.json）把垃圾写进历史文件。
-    let mut it = s.split_whitespace();
-    let d = it.next().unwrap_or("").to_string();
-    if !is_valid_date(&d) {
-        return (String::new(), String::new());
-    }
-    let t = it.next().unwrap_or("").to_string();
-    (d, t)
-}
-
-/// 形如 `2026-06-12` 的合法日期（长度 10、数字/连字符、以 20 开头）。
-/// 坏数据（命令文本、乱码）一律判非法，不进历史文件、不参与趋势计算。
 fn is_valid_date(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 10
-        && s.starts_with("20")
-        && (0..10).all(|i| b[i].is_ascii_digit() || b[i] == b'-')
+    s.len() == 10 && s.starts_with("20") && s.is_ascii() && shift_date(s, 0) == s
 }
 
-#[cfg(windows)]
-fn run_date() -> String {
-    use std::os::windows::process::CommandExt;
-    // 直接调 powershell，每个参数独立传 —— 不再包一层 `cmd /C "......"`：
-    // 那个引号嵌套在部分 Windows 上会把命令文本回显到 stdout（pc-*** 实锤），
-    // 直接调没有嵌套，Rust 会为每个 arg 正确引用。
-    std::process::Command::new(crate::installer::system_tool("powershell"))
-        .args(["-NoProfile", "-NonInteractive", "-Command", "Get-Date -Format 'yyyy-MM-dd HH:mm'"])
-        .creation_flags(0x0800_0000)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default()
+fn wallet_tag(key: &str) -> String {
+    blake3::hash(key.as_bytes()).to_hex()[..32].to_owned()
 }
 
-#[cfg(not(windows))]
-fn run_date() -> String {
-    std::process::Command::new("date")
-        .args(["+%Y-%m-%d %H:%M"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default()
-}
-
-/// 记一条快照（查余额成功时调用）。同一天保留首尾即可，但简单起见全存、按容量裁剪。
-pub fn record(total_usage: f64, hard_limit: f64) {
-    let (date, time) = now_date_time();
-    if date.is_empty() {
+/// 多个余额查询可能并行结束。串行读改写，避免丢掉同一天的首个快照。
+pub fn record(key: &str, total_usage: f64, hard_limit: f64) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if key.is_empty() || !total_usage.is_finite() || total_usage < 0.0 || !hard_limit.is_finite() {
         return;
     }
-    let mut snaps = load();
+    let Ok(_guard) = LOCK.lock() else { return };
+    let (date, time) = local_date_time();
+    let Some(mut snaps) = load() else { return };
     snaps.push(Snapshot {
         date,
         time,
+        wallet: wallet_tag(key),
         total_usage,
         hard_limit,
     });
-    // 最多留 2000 条（够算几个月趋势）
-    let len = snaps.len();
-    if len > 2000 {
-        snaps.drain(0..len - 2000);
+    let start = snaps.len().saturating_sub(2000);
+    if let Ok(data) = serde_json::to_vec_pretty(&snaps[start..]) {
+        let _ = crate::fs::atomic::atomic_write_owner_only(&history_path(), &data);
     }
-    save(&snaps);
 }
 
-/// 算最近 `days` 天的每日消耗趋势。
-pub fn trend(days: usize) -> UsageTrend {
-    let snaps = load();
-    let samples = snaps.len();
+pub fn trend(days: usize, key: &str) -> UsageTrend {
+    trend_at(
+        &load().unwrap_or_default(),
+        days,
+        &local_today(),
+        &wallet_tag(key),
+    )
+}
 
-    // 每天取「最后一条」的 total_usage 作为当天结束值
-    let mut last_of_day: BTreeMap<String, f64> = BTreeMap::new();
-    for s in &snaps {
-        last_of_day.insert(s.date.clone(), s.total_usage);
+fn trend_at(snaps: &[Snapshot], days: usize, today: &str, wallet: &str) -> UsageTrend {
+    let days = days.min(366);
+    let mut ranges = BTreeMap::new();
+    let mut samples = 0;
+    for s in snaps {
+        if wallet.is_empty() || s.wallet != wallet || s.date.as_str() > today || s.total_usage < 0.0
+        {
+            continue;
+        }
+        samples += 1;
+        ranges
+            .entry(s.date.as_str())
+            .or_insert_with(Vec::new)
+            .push(s.total_usage);
     }
 
-    // total_usage 单位 USD×100；消耗(USD) = Δ/100；token = USD × 500000
-    // 当日消耗 = 当天末值 - 前一天末值
-    let dates: Vec<String> = last_of_day.keys().cloned().collect();
-    let mut daily_map: BTreeMap<String, i64> = BTreeMap::new();
-    for (i, d) in dates.iter().enumerate() {
-        let cur = last_of_day[d];
-        let prev = if i == 0 {
-            // 首日没有前值，用当天最早一条做基线（同日内的增量）
-            snaps
-                .iter()
-                .find(|s| &s.date == d)
-                .map(|s| s.total_usage)
-                .unwrap_or(cur)
-        } else {
-            last_of_day[&dates[i - 1]]
-        };
-        let delta_usd = (cur - prev).max(0.0) / 100.0;
-        let tokens = (delta_usd * 500_000.0).round() as i64;
-        daily_map.insert(d.clone(), tokens);
+    let mut daily = Vec::with_capacity(days);
+    let mut today_tokens = 0;
+    let mut week_tokens = 0i64;
+    for age in (0..days.max(7)).rev() {
+        let date = shift_date(today, -(age as i64));
+        // 计数器回退或响应乱序时，当天基线不可信，不能把随后反弹算成消费。
+        let delta = ranges.get(date.as_str()).and_then(|values| {
+            if values.len() < 2 || !values.is_sorted() {
+                return None;
+            }
+            Some(values.last()? - values.first()?)
+        });
+        // 累计用量单位为分，按 1 元 = 500,000 额度单位换算。
+        let tokens = (delta.unwrap_or_default() * 5_000.0).round() as i64;
+        if age == 0 {
+            today_tokens = tokens;
+        }
+        if age < 7 {
+            week_tokens = week_tokens.saturating_add(tokens);
+        }
+        if age < days {
+            daily.push(DailyUsage {
+                date,
+                tokens,
+                observed_cny: delta.map(|cents| cents / 100.0),
+            });
+        }
     }
-
-    // 取最近 days 天，缺的补 0（需要连续日期 —— 用快照里出现过的日期，简单处理：直接取末尾 days 条）
-    let recent: Vec<DailyUsage> = daily_map
-        .iter()
-        .rev()
-        .take(days)
-        .map(|(d, t)| DailyUsage {
-            date: d.clone(),
-            tokens: *t,
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-
-    let (today_date, _) = now_date_time();
-    let today_tokens = daily_map.get(&today_date).copied().unwrap_or(0);
-    let week_tokens: i64 = recent.iter().rev().take(7).map(|d| d.tokens).sum();
-
     UsageTrend {
-        daily: recent,
+        daily,
         today_tokens,
         week_tokens,
         samples,
@@ -204,6 +163,95 @@ pub fn trend(days: usize) -> UsageTrend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample(date: &str, total_usage: f64) -> Snapshot {
+        Snapshot {
+            date: date.into(),
+            time: "10:00".into(),
+            total_usage,
+            hard_limit: 10.0,
+            wallet: "demo".into(),
+        }
+    }
+
+    #[test]
+    fn gaps_and_topups_never_become_today_spending() {
+        let mut snaps = vec![
+            sample("2026-01-20", 100.0),
+            sample("2026-01-20", 200.0),
+            sample("2026-02-01", 1500.0),
+            sample("2026-02-01", 1500.0),
+            sample("2026-02-01", 1512.5),
+        ];
+        snaps[3].hard_limit += 50.0;
+        let trend = trend_at(&snaps, 14, "2026-02-01", "demo");
+        assert_eq!(trend.daily.len(), 14);
+        assert_eq!(trend.daily[0].date, "2026-01-19");
+        assert_eq!(trend.daily[12].observed_cny, None);
+        assert_eq!(trend.daily[13].observed_cny, Some(0.125));
+        assert_eq!(trend.today_tokens, 62_500);
+        assert_eq!(trend.week_tokens, 62_500);
+    }
+
+    #[test]
+    fn calendar_week_is_independent_of_chart_length_and_handles_leap_days() {
+        let snaps = ["2024-02-23", "2024-02-24", "2024-02-29", "2024-03-01"]
+            .into_iter()
+            .flat_map(|d| [sample(d, 1.0), sample(d, 2.0)])
+            .collect::<Vec<_>>();
+        let t = trend_at(&snaps, 2, "2024-03-01", "demo");
+        assert_eq!(t.daily[0].date, "2024-02-29");
+        assert_eq!(t.week_tokens, 15_000);
+        assert_eq!(t.today_tokens, 5_000);
+    }
+
+    #[test]
+    fn missing_reset_and_other_wallet_are_distinct_from_observed_zero() {
+        let mut snaps = vec![
+            sample("2025-12-29", 20.0),
+            sample("2025-12-29", 20.0),
+            sample("2025-12-30", 10.0),
+            sample("2025-12-30", 3.0),
+            sample("2025-12-30", 11.0),
+            sample("2025-12-31", 11.0),
+            sample("2025-12-31", 1100.0),
+            sample("2026-01-02", 1200.0),
+        ];
+        snaps[6].wallet = "other".into();
+        let t = trend_at(&snaps, 4, "2026-01-01", "demo");
+        assert_eq!(
+            t.daily
+                .iter()
+                .map(|d| d.observed_cny.is_some())
+                .collect::<Vec<_>>(),
+            [true, false, false, false]
+        );
+        assert_eq!(t.week_tokens, 0);
+        assert_eq!(t.samples, 6);
+    }
+
+    #[test]
+    fn snapshots_preserve_legacy_data_and_never_store_the_key() {
+        let sb = crate::testsandbox::enter("wallet-snapshots", &[".uking"]);
+        let file = sb.root().join(".uking/usage-history.json");
+        std::fs::write(
+            &file,
+            r#"[{"date":"2025-12-31","time":"10:00","total_usage":9,"hard_limit":1}]"#,
+        )
+        .unwrap();
+        record("demo-secret", 11.0, 7.0);
+        record("demo-secret", f64::NAN, 7.0);
+        let snaps = load().unwrap();
+        assert_eq!(snaps.len(), 2);
+        assert!(snaps[0].wallet.is_empty());
+        assert_eq!(snaps[1].wallet, wallet_tag("demo-secret"));
+        assert!(!std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("demo-secret"));
+        std::fs::write(&file, "[").unwrap();
+        record("demo-secret", 12.0, 6.0);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[");
+    }
 
     #[test]
     fn date_validation_rejects_garbage() {
@@ -229,7 +277,7 @@ mod tests {
             ]"#,
         )
         .unwrap();
-        let snaps = load();
+        let snaps = load().unwrap();
         assert_eq!(snaps.len(), 1, "坏快照必须被滤掉，只留合法日期");
         assert_eq!(snaps[0].date, "2026-08-05");
     }

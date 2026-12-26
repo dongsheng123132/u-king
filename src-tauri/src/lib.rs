@@ -71,6 +71,7 @@ mod uninstall;
 mod ulog;
 mod usage;
 mod usage_local;
+mod util;
 // webview2 无条件编译：模块内部自己按平台分流（非 Windows 下 `installed()` 恒为 true、
 // `ensure()` 直接返回 Ready）。**别在这儿加 `#[cfg(windows)]`** —— 那样 Mac 上
 // `webview2::ensure()` 会找不到模块（E0433），而这个错在 Windows 开发机上永远看不到。
@@ -5312,8 +5313,13 @@ async fn get_driver_status() -> serde_json::Value {
 
 /// 每日消耗趋势（最近 N 天）。
 #[tauri::command]
-fn get_usage_trend(days: Option<usize>) -> usage::UsageTrend {
-    usage::trend(days.unwrap_or(14))
+async fn get_usage_trend(days: Option<usize>) -> Result<usage::UsageTrend, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = device::device_key_offline()?;
+        Ok(usage::trend(days.unwrap_or(14), &key))
+    })
+    .await
+    .map_err(|e| format!("读取用量趋势失败: {e}"))?
 }
 
 /// 打开充值页 —— **优先系统浏览器**。

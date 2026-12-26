@@ -31,7 +31,7 @@ async function open(engine, options = {}, page) {
     if (!localStorage.getItem("fixture.started")) {
       localStorage.setItem("fixture.started", "1");
       localStorage.setItem("uking.lastChatEngine.demo", engine);
-      if (broken) localStorage.setItem("uking.chatpanel.demo-claude", broken);
+      if (broken) localStorage.setItem("uking.chatpanel.demo-" + engine, broken);
       if (archive) localStorage.setItem("fixture.archive", archive);
     }
     window.turns = [];
@@ -262,7 +262,95 @@ async function checkCrashRecovery() {
   }
 }
 
+async function checkDraftPerformance(engine, size) {
+  const output = "demo-line\n".repeat(40);
+  const rows = Array.from({ length: size }, (_, i) => engine === "uking"
+    ? { type: "tool", phase: "done", name: "run_command", command: "demo", output }
+    : { kind: "tool", id: String(i), name: "Read", input: { file_path: "demo.txt" }, output, done: true });
+  const raw = JSON.stringify(rows);
+  const page = await open(engine, engine === "uking" ? { archive: raw } : { broken: raw });
+  await page.waitForFunction(n => document.querySelectorAll("button").length >= n, size);
+  const result = await editor(page).evaluate(async (el, output) => {
+    // 用工具输出的行数计算作探针，避免按开发机的绝对耗时判定 CI 成败。
+    const split = String.prototype.split;
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    const times = [];
+    let scans = 0;
+    String.prototype.split = function (...args) {
+      if (String(this) === output) scans++;
+      return split.apply(this, args);
+    };
+    try {
+      for (let i = 0; i < 29; i++) {
+        const start = performance.now();
+        set.call(el, el.value + "测");
+        el.dispatchEvent(new InputEvent("input", { data: "测", bubbles: true }));
+        await Promise.resolve();
+        void el.offsetHeight;
+        if (i >= 5) times.push(performance.now() - start);
+      }
+    } finally {
+      String.prototype.split = split;
+    }
+    return { scans, medianMs: times.sort((a, b) => a - b)[12] };
+  }, output);
+  console.log("draft", engine, size, result);
+  assert.equal(result.scans, 0);
+  assert.equal(await editor(page).inputValue(), "测".repeat(29));
+  assert.equal(await page.evaluate(() => window.turns.length), 0);
+  await page.close();
+}
+
+async function checkBilling() {
+  const page = await open("claude");
+  await page.evaluate(() => {
+    const api = window.__TAURI_INTERNALS__;
+    const base = api.invoke;
+    window.scans = 0;
+    api.invoke = async (cmd, args) => {
+      if (cmd === "query_usage_breakdown") {
+        if (args.days === 7) throw new Error("demo offline");
+        return { days: args.days, items: args.days === 1 ? [] : [{ cny: 1.25 }, { cny: 2.5 }] };
+      }
+      if (cmd === "query_local_usage") {
+        window.scans++;
+        const bill = { days: args.days, items: [{ model: "demo", count: 2, cny: args.days }] };
+        if (args.days === 30) await new Promise(resolve => { window.resumeScan = resolve; });
+        return bill;
+      }
+      if (cmd === "get_usage_trend") return { daily: [
+        { date: "2026-01-01", observed_cny: null }, { date: "2026-01-02", observed_cny: 0.55 },
+      ], today_tokens: 990000, week_tokens: 990000 };
+      return base(cmd, args);
+    };
+  });
+  await page.getByText("AI 设置", { exact: true }).first().click();
+  const usage = page.getByText("用量账单", { exact: true });
+  await usage.waitFor();
+  assert.equal(await page.evaluate(() => window.scans), 0);
+  await usage.click();
+  for (const label of ["虾盘云钱包实扣", "¥0.00", "暂未查到", "¥3.75"]) {
+    await page.getByText(label, { exact: true }).first().waitFor();
+  }
+  await page.getByText("¥0.55", { exact: true }).waitFor({ state: "attached" });
+  await page.waitForFunction(() => !!window.resumeScan);
+  await page.getByRole("button", { name: "7 天", exact: true }).click();
+  await page.getByText("¥7.00", { exact: true }).first().waitFor();
+  await page.evaluate(() => window.resumeScan());
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.getByText("¥30.00", { exact: true }).count(), 0);
+  assert.equal(await page.getByText(/预估合计\s*¥7\.00/).count(), 1);
+  assert.equal(await page.evaluate(() => window.turns.length), 0);
+  await page.close();
+  console.log("passed billed totals, unavailable period and late local estimate");
+}
+
 try {
+  await checkDraftPerformance("claude", 242);
+  await checkDraftPerformance("claude", 1000);
+  await checkDraftPerformance("codex", 242);
+  await checkDraftPerformance("uking", 242);
+  await checkBilling();
   const panel = await open("claude");
   await send(panel, "demo 写文件");
   await finish(panel, [

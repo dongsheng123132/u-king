@@ -47,6 +47,7 @@ import {
 } from "lucide-react";
 import { cn } from "./lib/cn";
 import { ToolIcon } from "./components/ToolIcon";
+import { WalletUsage } from "./components/WalletUsage";
 import { ProviderLogo } from "./components/ProviderLogo";
 import { resolveProviderPresentation } from "./lib/providerPresentation";
 import { CustomProviderModal, IPT, TOOL_LABELS, type TestResult } from "./components/CustomProviderModal";
@@ -72,7 +73,7 @@ export type SettingsTab = "tools" | "providers" | "account" | "usage" | "advance
 // `EffectiveConfig`（回验结论：`readable === false` 是「不知道」不是「没配置」）的定义搬到了
 // `lib/types.ts`——「我的 AI」(toolhub/ToolHub.tsx) 也要读它，同一份类型只留一处（宪法第 8 条）。
 
-type DailyUsage = { date: string; tokens: number };
+type DailyUsage = { date: string; observed_cny: number | null };
 type UsageTrend = { daily: DailyUsage[]; today_tokens: number; week_tokens: number; samples: number };
 type UsageBreakdownItem = { model: string; tool?: string; cny: number; count: number; input_tokens?: number; output_tokens?: number };
 /** 一条本地算出来的省钱建议（后端 usage_local::build_tips，确定性算术，不烧 token）。 */
@@ -91,7 +92,7 @@ type UsageBreakdown = {
 
 /**
  * AI 设置页是条件挂载：离开页面会卸载组件，重新进入时 useState 全部归零。
- * 旧实现每次进来都同步等五个后端查询，其中驱动体检要探测多款 CLI，缺失工具的
+ * 旧实现每次进来都同步等多个后端查询，其中驱动体检要探测多款 CLI，缺失工具的
  * `--version` 最慢可达数秒，于是客户每次都看到一张空白配置页。
  *
  * 缓存只活在当前 WebView 进程内，不写 localStorage（ProviderPreset 含客户自己的 Key，
@@ -101,15 +102,11 @@ type UsageBreakdown = {
 type ManagerSnapshot = {
   providers: ProviderPreset[];
   driver: DriverStatus | null;
-  trend: UsageTrend | null;
   hidden: string[];
   addable: ProviderPreset[];
 };
 
 const managerSnapshots = new Map<string, ManagerSnapshot>();
-
-const fmtTok = (n: number, wan: string) =>
-  n >= 10000 ? `${(n / 10000).toFixed(n >= 100000 ? 0 : 1)} ${wan}` : `${n}`;
 
 /** token 数紧凑显示：亿 / 万 / 原数（用量看板 ↑input ↓output 用）。 */
 const fmtTk = (n: number): string =>
@@ -531,11 +528,11 @@ export function Manager({
     setDeviceKey(deviceKeyProp);
     setDeviceKeyFailed(false);
   }, [deviceKeyProp]);
-  const [trend, setTrend] = useState<UsageTrend | null>(() => initialSnapshot?.trend ?? null);
-  const [breakdown, setBreakdown] = useState<UsageBreakdown | null>(null);
-  // 用量看板：时间窗口（7/30 天，用 ref 让 fetch 保持稳定不吃闭包）+ 是否按工具分组视图
+  const [trend, setTrend] = useState<UsageTrend | null>(null);
+  const [breakdown, setBreakdown] = useState<UsageBreakdown | null>();
+  // 本机日志估算的时间窗口，与钱包账单分开。
   const [usageDays, setUsageDays] = useState(30);
-  const usageDaysRef = useRef(30);
+  const [localRefresh, setLocalRefresh] = useState(0);
   const [usageGroupByTool, setUsageGroupByTool] = useState(false);
   const [busy, setBusy] = useState<string | null>(null); // provider id 正在切换/测试
   /** 每个配置目标「真正会跑什么」的回读结果。键 = target。缺键 = 还没回读过。 */
@@ -595,15 +592,29 @@ export function Manager({
     window.setTimeout(() => setToast(null), 3000);
   };
 
-  /** 按需查一次「钱花在哪了」——**本地实际用量**：读 Claude Code 会话日志按模型聚合，
-   * 含客户自己的 Key（BYOK），不依赖我们服务器、纯本地只读（打开页面/点刷新才查）。 */
-  const fetchBreakdown = useCallback((daysOverride?: number) => {
-    const d = daysOverride ?? usageDaysRef.current;
-    usageDaysRef.current = d;
-    invoke<UsageBreakdown>("query_local_usage", { days: d })
-      .then(setBreakdown)
+  // 只有打开用量页才扫描本机日志。切换天数后忽略旧请求的迟到结果。
+  useEffect(() => {
+    if (settingsTab !== "usage") return;
+    let active = true;
+    setBreakdown(undefined);
+    invoke<UsageBreakdown>("query_local_usage", { days: usageDays })
+      .then(bill => {
+        if (active) setBreakdown(bill?.days === usageDays && Array.isArray(bill.items) ? bill : null);
+      })
+      .catch(() => { if (active) setBreakdown(null); });
+    return () => { active = false; };
+  }, [settingsTab, usageDays, localRefresh]);
+
+  // 在余额查询落盘后再读快照，切换钱包或刷新时丢弃旧请求。
+  useEffect(() => {
+    setTrend(null);
+    if (settingsTab !== "usage" || !deviceKey?.key || deviceKeyFailed) return;
+    let active = true;
+    invoke<UsageTrend>("get_usage_trend", { days: 14 })
+      .then(value => { if (active) setTrend(value); })
       .catch(() => {});
-  }, []);
+    return () => { active = false; };
+  }, [settingsTab, deviceKey, deviceKeyFailed]);
 
   /**
    * 把用量整理成「AI 直接能读的正文 + 现成问法」拷到剪贴板。
@@ -706,16 +717,14 @@ export function Manager({
       if (cached) {
         setProviders(cached.providers);
         setDriver(cached.driver);
-        setTrend(cached.trend);
         setHidden(cached.hidden);
         setAddable(cached.addable);
         return;
       }
     }
-    const [p, d, td, h, a] = await Promise.all([
+    const [p, d, h, a] = await Promise.all([
       invoke<ProviderPreset[]>("list_providers", { tool }).catch(() => []),
       invoke<DriverStatus>("get_driver_status").catch(() => null),
-      invoke<UsageTrend>("get_usage_trend", { days: 14 }).catch(() => null),
       invoke<string[]>("hidden_providers", { tool }).catch(() => [] as string[]),
       invoke<ProviderPreset[]>("addable_providers", { tool }).catch(() => [] as ProviderPreset[]),
     ]);
@@ -727,14 +736,12 @@ export function Manager({
     const snapshot: ManagerSnapshot = {
       providers: p ?? [],
       driver: d ?? null,
-      trend: td ?? null,
       hidden: h ?? [],
       addable: a ?? [],
     };
     managerSnapshots.set(tool, snapshot);
     setProviders(snapshot.providers);
     setDriver(snapshot.driver);
-    setTrend(snapshot.trend);
     setHidden(snapshot.hidden);
     setAddable(snapshot.addable);
   }, []);
@@ -820,12 +827,9 @@ export function Manager({
         setDeviceKey(dk);
         setDeviceKeyFailed(false);
         onDeviceKeyChange?.(dk);
-        // 查完余额后刷新趋势（record 已落盘）
-        invoke<UsageTrend>("get_usage_trend", { days: 14 }).then(setTrend).catch(() => {});
-        fetchBreakdown();
       })
       .catch(() => setDeviceKeyFailed(true));
-  }, [refresh, fetchBreakdown]);
+  }, [refresh]);
 
   /** A2 顶部「刷新」按钮 —— 抽出来给顶部模块和别处共用，失败时如实标「暂未取得余额」，不留旧值冒充成功。 */
   const reloadDeviceKey = useCallback(() => {
@@ -834,15 +838,14 @@ export function Manager({
         setDeviceKey(dk);
         setDeviceKeyFailed(false);
         onDeviceKeyChange?.(dk);
-        fetchBreakdown();
+        setLocalRefresh(n => n + 1);
         flash(t("已刷新余额"));
       })
       .catch(() => {
         setDeviceKeyFailed(true);
         flash(t("暂未取得余额 · 重试"), "error");
       });
-    invoke<UsageTrend>("get_usage_trend", { days: 14 }).then(setTrend).catch(() => {});
-  }, [onDeviceKeyChange, fetchBreakdown]);
+  }, [onDeviceKeyChange, t]);
 
   /**
    * 回验：切完之后**回读工具自己的配置**，看它真会跑什么。
@@ -1404,7 +1407,7 @@ export function Manager({
     }
   }
 
-  const maxTok = Math.max(1, ...(trend?.daily?.map((d) => d.tokens) ?? [1]));
+  const maxObserved = Math.max(0.01, ...(trend?.daily?.map(d => d.observed_cny ?? 0) ?? []));
   // 判据在后端（device.rs，带实测依据：客户实际被挡那次预扣要 ¥0.358）。
   // 这里原来是一个裸的 `cny < 0.5`，Manager.tsx 里还有一份一模一样的 —— 改门槛会漂两份。
   const lowBalance = !!deviceKey?.low_balance;
@@ -1583,72 +1586,47 @@ export function Manager({
         ))}
       </div>
 
-      {/* 账号 · 充值（2026-10-03 收敛 2c）：原侧栏「虾盘云 · 充值」页（`Guide`：钱包 / 充值 / 自动配好 /
-          各平台接入示例）并进来，内容由 App 经 `renderAccount` 注入。钱包卡只此一份——页顶那块折叠的
-          「钱包管理」已撤，换成一行指到这里的小链接。上面两个统计是从那个折叠块搬来的（今日 / 近 7 天）。
-          自己再包一层 Suspense：`Guide` 是懒加载块，别让它的加载态把整个设置页换成占位。 */}
       {settingsTab === "account" && (
         <div className="space-y-4">
-          <div className="flex items-center gap-2 text-[11px] font-mono">
-            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.04] text-ink-3">
-              {t("今日")} <span className="text-accent font-semibold">{fmtTok(trend?.today_tokens ?? 0, t("万"))}</span>
-            </span>
-            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.04] text-ink-3">
-              {t("近 7 天")} <span className="text-success-400 font-semibold">{fmtTok(trend?.week_tokens ?? 0, t("万"))}</span>
-            </span>
-          </div>
+          <WalletUsage wallet={deviceKey} failed={deviceKeyFailed} />
           <Suspense fallback={<div className="py-10 text-center text-[12px] text-ink-4">{t("加载中…")}</div>}>
             {renderAccount?.(setSettingsTab)}
           </Suspense>
         </div>
       )}
 
-      {/* 用量账单 —— 每日消耗 + 「钱花在哪了」明细。
-          🔴 数据来源（如实）：每日柱图读 `get_usage_trend`（usage.rs 的本地样本）；「钱花在哪了」明细读
-          `query_local_usage`（usage_local::breakdown）= **本机各 AI 工具自己的会话日志**（含你自己的 Key），
-          不是虾盘云服务端流水。（上面曾有一块「Token 水电表」，2026-10-04 零用量证据删除。）
-          自己占一个分区后不再需要「默认折叠」（折叠是当初为了别霸占第一屏，现在第一屏归「工具分配」了），
-          所以 `open` 常开：进到这个分区就是来看账单的，还要再点一下才展开是白设一道门。 */}
+      {/* 服务端实扣、本机观测到的额度变化、各工具按公开报价估算的花费分别展示。 */}
       {settingsTab === "usage" && (
       <details open className="group/panel rounded-card border border-white/[0.08] bg-bg-1/70 shadow-card overflow-hidden">
         <summary className="flex items-center gap-2 px-4 py-3 cursor-pointer select-none list-none text-[13px] font-medium text-ink-1 hover:bg-white/[0.02]">
           <BarChart3 size={14} className="text-accent" />
           {t("用量账单 · 钱花在哪了")}
-          <span className="text-[10.5px] text-ink-4 font-normal">{t("每日消耗 + 各模型花费明细")}</span>
+          <span className="text-[10.5px] text-ink-4 font-normal">{t("钱包账单与本机估算")}</span>
           <ChevronDown size={15} className="ml-auto text-ink-4 transition-transform group-open/panel:rotate-180" />
         </summary>
 
         {/* 用量趋势 */}
         <div className="px-5 pb-5 pt-2">
-          <div className="flex items-center justify-between mb-4">
-            <div className="flex items-center gap-2 text-[12px] font-medium text-ink-2">
-              <span className="grid place-items-center w-6 h-6 rounded-md bg-accent/[0.12]">
-                <BarChart3 size={13} className="text-accent" />
-              </span>
-              {t("每日消耗（最近 14 天）")}
-            </div>
-            <div className="flex gap-2 text-[11px] font-mono">
-              <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-white/[0.04] text-ink-3">
-                {t("今日")} <span className="text-accent font-semibold">{fmtTok(trend?.today_tokens ?? 0, t("万"))} token</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-white/[0.04] text-ink-3">
-                {t("近 7 天")} <span className="text-success-400 font-semibold">{fmtTok(trend?.week_tokens ?? 0, t("万"))} token</span>
-              </span>
-            </div>
+          <WalletUsage wallet={deviceKey} failed={deviceKeyFailed} />
+          <div className="mt-5 mb-3 flex flex-wrap items-center gap-2 text-[12px] font-medium text-ink-2">
+            {t("本机记录的部分消耗（近 14 天）")}
+            <span className="text-[11px] font-normal text-ink-4">
+              {t("只计同一天内两次查询之间的消耗。横线表示记录不足。")}
+            </span>
           </div>
-          {trend && trend.daily?.length > 0 ? (
+          {trend?.daily?.some(d => d.observed_cny != null) ? (
             <div className="flex items-end gap-2 h-[92px] px-1">
               {trend.daily.map((d) => (
                 <div key={d.date} className="flex-1 flex flex-col items-center gap-1.5 group">
                   <div className="w-full flex items-end justify-center rounded-t-md bg-white/[0.03]" style={{ height: 74 }}>
-                    <div
+                    {d.observed_cny != null ? <div
                       className="w-full max-w-[20px] rounded-t-md bg-accent/70 group-hover:bg-accent transition-all relative"
-                      style={{ height: `${Math.max(2, (d.tokens / maxTok) * 74)}px` }}
+                      style={{ height: `${Math.max(2, (d.observed_cny / maxObserved) * 74)}px` }}
                     >
                       <span className="absolute -top-5 left-1/2 -translate-x-1/2 text-[9px] font-mono text-accent opacity-0 group-hover:opacity-100 whitespace-nowrap">
-                        {fmtTok(d.tokens, t("万"))}
+                        ¥{d.observed_cny.toFixed(2)}
                       </span>
-                    </div>
+                    </div> : <span className="text-ink-4">—</span>}
                   </div>
                   <span className="text-[9px] font-mono text-ink-5">{d.date.slice(5)}</span>
                 </div>
@@ -1661,13 +1639,25 @@ export function Manager({
           )}
 
           {/* 花在哪了：按模型分组的用量明细，回答「哪些行为花了多少钱」 */}
-          {breakdown && breakdown.items.length > 0 && (
-            <div className="mt-5 pt-4 border-t border-white/[0.06]">
+          <div className="mt-5 pt-4 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[12px] text-ink-2">{t("本机用量估算（含自带 Key）")}</span>
+            <div className="flex items-center rounded-lg border border-white/[0.08] overflow-hidden">
+              {[7, 30].map(d => (
+                <button key={d} onClick={() => setUsageDays(d)}
+                  className={cn("px-2.5 h-7 text-[11px] transition-colors",
+                    usageDays === d ? "bg-accent/20 text-accent font-medium" : "text-ink-4 hover:text-ink-2")}>
+                  {t("{n} 天", { n: d })}
+                </button>
+              ))}
+            </div>
+          </div>
+          {breakdown === undefined && <p className="mt-2 text-[11px] text-ink-4">{t("正在统计本机用量…")}</p>}
+          {breakdown === null && <p className="mt-2 text-[11px] text-ink-4">{t("暂时无法读取本机用量")}</p>}
+          {breakdown?.items?.length === 0 && <p className="mt-2 text-[11px] text-ink-4">{t("这段时间没有本机用量记录")}</p>}
+          {breakdown && breakdown.items?.length > 0 && (
+            <div className="mt-2">
               <div className="flex items-center justify-between gap-2 mb-3">
-                <div className="min-w-0">
-                  <div className="text-[11px] font-medium text-ink-2">{t("最近 {n} 天，钱花在哪了", { n: breakdown.days })}</div>
-                  <div className="text-[10px] text-ink-4 mt-0.5">{t("本地实际用量（含你自己的 Key）· 花费按公开报价估算")}</div>
-                </div>
+                <span className="text-[11px] text-ink-4">{t("按公开报价估算，可能包含钱包已扣的用量，请勿相加。")}</span>
                 {(() => {
                   const total = breakdown.items.reduce((s, it) => s + it.cny, 0);
                   const totalCount = breakdown.items.reduce((s, it) => s + it.count, 0);
@@ -1679,7 +1669,7 @@ export function Manager({
                       spec={{
                         kind: "ai-bill",
                         badge: t("我的 AI 用量报告"),
-                        title: t("最近 {n} 天，AI 一共花了", { n: breakdown.days }),
+                        title: t("近 {n} 天本机预估花费", { n: breakdown.days }),
                         heroValue: "¥" + total.toFixed(2),
                         heroUnit: "",
                         heroSub: t("{n} 次调用", { n: totalCount }),
@@ -1696,7 +1686,7 @@ export function Manager({
               {/* 总计头：一眼看清最近 N 天总花费 / 调用 / 涉及模型（后端聚合，含 Claude + Codex）*/}
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mb-3 text-[11px]">
                 <span className="text-ink-3">
-                  {t("共花")}{" "}
+                  {t("预估合计")}{" "}
                   <b className="text-accent font-semibold text-[13.5px]">
                     ¥{(breakdown.total_cny ?? breakdown.items.reduce((s, it) => s + it.cny, 0)).toFixed(2)}
                   </b>
@@ -1706,25 +1696,7 @@ export function Manager({
                 <span className="text-ink-5">·</span>
                 <span className="text-ink-4">{t("涉及 {n} 个模型", { n: breakdown.items.length })}</span>
               </div>
-              {/* 控制：天数（7/30）+ 视图（按模型 / 按工具） */}
               <div className="flex items-center gap-2 mb-3">
-                <div className="flex items-center rounded-lg border border-white/[0.08] overflow-hidden">
-                  {[7, 30].map((d) => (
-                    <button
-                      key={d}
-                      onClick={() => {
-                        setUsageDays(d);
-                        fetchBreakdown(d);
-                      }}
-                      className={cn(
-                        "px-2.5 h-7 text-[11px] transition-colors",
-                        usageDays === d ? "bg-accent/20 text-accent font-medium" : "text-ink-4 hover:text-ink-2",
-                      )}
-                    >
-                      {t("{n} 天", { n: d })}
-                    </button>
-                  ))}
-                </div>
                 <div className="flex items-center rounded-lg border border-white/[0.08] overflow-hidden">
                   {([[false, t("按模型")], [true, t("按工具")]] as [boolean, string][]).map(([g, label]) => (
                     <button

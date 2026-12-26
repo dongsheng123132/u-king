@@ -1290,6 +1290,172 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   /** TUI 档（claude-cli / hermes）进终端要敲的命令。非 TUI 档取不到，下面的分支也走不到它。 */
   const tuiCmd = ENGINE_TUI_CMD[engine] ?? engine;
 
+  // 轻助手的输入框和历史共用这个组件，打字时复用已渲染的工具输出、审批和 Markdown。
+  const recovery = useMemo(() => latestGap(items), [items]);
+  const lightHistory = useMemo(() => engine !== "uking" ? null : <>{items.map((it, i) => {
+    if (it.type === "approval") {
+      const isCmd = it.tool === "run_command";
+      const isUking = it.tool === "uking_action";
+      return (
+        <div key={i} className="flex gap-2.5 justify-start">
+          <span className="shrink-0 grid place-items-center w-7 h-7 rounded-full bg-amber-500/80 text-white mt-0.5">{isCmd ? <Terminal size={14} /> : isUking ? <ShieldCheck size={14} /> : <FileText size={14} />}</span>
+          <div className="max-w-[80%] min-w-0 rounded-2xl rounded-tl-md bg-amber-500/[0.08] border border-amber-500/30 px-3 py-2.5 text-[12px]">
+            <div className="text-ink-1">{isCmd ? t("AI 想跑命令：") : isUking ? t("AI 想操作 U-King：") : it.tool === "edit_file" ? t("AI 想改文件：") : t("AI 想写文件：")}<span className="font-mono text-ink-0 break-all">{isCmd ? it.command : isUking ? it.action : it.path}</span>{t("，是否允许？")}</div>
+            {isUking && it.inputKeys && it.inputKeys.length > 0 && <div className="mt-1 text-[11px] text-ink-3">{t("入参字段：{keys}", { keys: it.inputKeys.join(", ") })}</div>}
+            {/* 改动内容默认折叠成「±N 行」——批不批的关键信息（哪个文件/哪条命令）在上一行，
+                想细看再点开（#002）。命令审批不折叠：命令本身就是要审的全部内容。 */}
+            {(it.oldStr != null || it.newStr != null) && (
+              <ToolDetail label={t("查看改动（-{o} +{n} 行）", { o: lineCount(it.oldStr), n: lineCount(it.newStr) })}>
+                <div className="mt-1.5 rounded-lg overflow-hidden border border-white/[0.06] bg-bg-0/50"><DiffView path="" oldStr={it.oldStr ?? ""} newStr={it.newStr ?? ""} /></div>
+              </ToolDetail>
+            )}
+            {!it.decided ? (
+              <div className="flex gap-2 mt-2">
+                <button onClick={() => approve(it.id, true)} className="inline-flex items-center gap-1 h-7 px-3 rounded-lg bg-accent text-white text-[12px]"><Check size={12} /> {t("批准")}</button>
+                <button onClick={() => approve(it.id, false)} className="inline-flex items-center gap-1 h-7 px-3 rounded-lg bg-white/[0.06] text-ink-2 text-[12px]"><X size={12} /> {t("拒绝")}</button>
+              </div>
+            ) : (<div className={cn("mt-1.5 text-[11px]", it.decided === "approved" ? "text-success-400" : "text-ink-4")}>
+              {it.decided === "pending" ? t("处理中…") : it.decided === "approved" ? t("✅ 已批准")
+                : it.decided === "expired" ? t("确认已失效，请检查任务状态") : t("已拒绝")}
+            </div>)}
+          </div>
+        </div>
+      );
+    }
+    if (it.type === "tool") {
+      const dataUrl = it.b64 ? `data:image/png;base64,${it.b64}` : it.url;
+      const isImg = it.name === "generate_image";
+      const isVideo = it.name === "generate_video";
+      const isCmd = it.name === "run_command";
+      const Icon = isImg ? ImageIcon : isVideo ? Film : isCmd ? Terminal : FileText;
+      return (
+        <div key={i} className="flex gap-2.5 justify-start">
+          <span className="shrink-0 grid place-items-center w-7 h-7 rounded-full bg-accent text-white mt-0.5"><Icon size={14} /></span>
+          <div className="max-w-[80%] rounded-2xl rounded-tl-md bg-bg-1/90 border border-white/[0.06] px-3 py-2.5 text-[12px] min-w-0">
+            {it.phase === "running" && (isCmd ? (
+              <div>
+                <div className="flex items-center gap-2 text-ink-2"><Loader2 size={13} className="animate-spin text-accent" /> {t("运行：")}<span className="font-mono break-all">{it.command}</span></div>
+                {it.output && <pre className="mt-1 text-[11px] text-ink-2 bg-bg-0/60 rounded-lg px-2 py-1.5 overflow-x-auto max-h-40 whitespace-pre-wrap">{it.output}</pre>}
+              </div>
+            ) : (<div className="flex items-center gap-2 text-ink-2"><Loader2 size={13} className="animate-spin text-accent" /> {isImg ? t("正在作图：{prompt}", { prompt: it.prompt ?? "" }) : isVideo ? t("正在出片，约 1-3 分钟…") + (it.output ? ` ${it.output}` : "") : t("处理中…")}</div>))}
+            {it.phase === "unconfirmed" && (
+              <div className="text-ink-2 break-all">
+                {t("结果待核对")} · {it.command || it.path || it.name}
+                {it.output && <pre className="mt-1 overflow-auto max-h-40 whitespace-pre-wrap">{it.output}</pre>}
+              </div>
+            )}
+            {it.phase === "error" && <div className="text-danger-400 break-all">{it.name === "create_document" ? t("生成文件失败") : t(fileToolLabel[it.name] || it.name)}：{it.name === "uking_action" && it.message?.startsWith("invalid_input")
+              ? <details><summary>{t("助手传入的参数不符合要求，本次操作未执行")}</summary>{it.message}</details>
+              : it.message}</div>}
+            {it.phase === "done" && (
+              isImg && dataUrl ? (
+                <div>
+                  <div className="text-ink-3 mb-1.5">{t("已生成：")}{it.prompt}</div>
+                                            <img src={dataUrl} alt={it.prompt} className="rounded-lg max-w-[240px] max-h-56 border border-white/[0.06]" />
+                </div>
+              )
+              : isVideo && it.path ? (
+                <div>
+                  <div className="text-ink-3 mb-1.5">{t("已生成视频：")}{it.prompt}</div>
+                  <button onClick={() => openProducedFile(it.path!)} className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-accent/15 border border-accent/30 text-accent text-[12px] hover:bg-accent/25" title={t("用系统播放器打开")}>
+                    <Film size={13} /> {t("在右侧播放")}
+                  </button>
+                </div>
+              )
+              : isCmd ? (
+                <div>
+                  <div className="text-ink-3 mb-1 font-mono break-all">$ {it.command}</div>
+                  {/* 短输出直接看；长输出折叠成「N 行」摘要（#002：跑几步命令对话就成墙） */}
+                  {it.output && (lineCount(it.output) <= 6 && it.output.length <= 400 ? (
+                    <pre className="text-[11px] text-ink-2 bg-bg-0/60 rounded-lg px-2 py-1.5 overflow-x-auto max-h-40 whitespace-pre-wrap">{it.output}</pre>
+                  ) : (
+                    <ToolDetail label={t("查看输出（{n} 行）", { n: lineCount(it.output) })}>
+                      <pre className="mt-1 text-[11px] text-ink-2 bg-bg-0/60 rounded-lg px-2 py-1.5 overflow-x-auto max-h-64 whitespace-pre-wrap">{it.output}</pre>
+                    </ToolDetail>
+                  ))}
+                  {/* 跑脚本产出的成品（PPT/Excel/Word…）：认出来就给一条拿到手的路。
+                      轻助手做办公活全靠 run_command 调技能包脚本，以前这里只有一段命令输出，
+                      客户得自己从日志里把路径抠出来再去文件夹找 —— 而 Claude/Codex 那侧早就有这张卡了。 */}
+                  {it.phase === "done" && producedFiles(it.output).length > 0 && (
+                    <div className="-mx-3 mt-1.5">
+                      {producedFiles(it.output).map((p) => (
+                        <ProducedFile key={p} path={resolvePath(p, workspace)} onPreview={openProducedFile} trackImage />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )
+              : (
+                <div className="text-ink-2 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span>{t(fileToolLabel[it.name] || it.name)}{it.path && <> · <span className="font-mono text-ink-1 break-all">{it.name === "create_document" ? it.path.split(/[\\/]/).slice(-2).join("/") : it.path}</span></>} ✓</span>
+                  </div>
+                  {/* 成品卡片（预览 / 打开 / 在文件夹中显示 + 体积）。以前这儿只有 `.html` 一个
+                      「预览网页」按钮：AI 写出 .md/.csv/.svg/.pptx 全都点不开。同一个组件，
+                      跟 Claude/Codex 那侧共用，不是第二份实现。 */}
+                  {(it.name === "write_file" || it.name === "edit_file" || it.name === "create_document") && deliverableExt(it.path ?? "") && (
+                    <div className="-mx-3 mt-1.5">
+                      <ProducedFile path={resolvePath(it.path!, workspace)} trackImage />
+                    </div>
+                  )}
+                  {(it.name === "write_file" || it.name === "edit_file") && (it.oldStr != null || it.newStr != null) && (
+                    <ToolDetail label={t("查看改动（-{o} +{n} 行）", { o: lineCount(it.oldStr), n: lineCount(it.newStr) })}>
+                      <div className="mt-1.5 rounded-lg overflow-hidden border border-white/[0.06] bg-bg-0/50"><DiffView path="" oldStr={it.oldStr ?? ""} newStr={it.newStr ?? ""} /></div>
+                    </ToolDetail>
+                  )}
+                </div>
+              )
+            )}
+          </div>
+        </div>
+      );
+    }
+    if (it.role === "user") {
+      return (
+        <div key={i} className="group flex justify-end">
+          <div className="relative max-w-[82%] rounded-2xl rounded-tr-md bg-accent/[0.10] border border-accent/20 px-4 py-2.5 text-ink-0 leading-relaxed whitespace-pre-wrap break-words select-text">
+            {it.content}
+            {it.content && (
+              <button onClick={() => copyText(it.content)} title={t("复制这段")} className="absolute -left-8 top-1.5 opacity-0 group-hover:opacity-100 inline-flex items-center justify-center w-6 h-6 rounded-md bg-bg-2/90 border border-white/[0.08] text-ink-4 hover:text-ink-1 transition-opacity"><Copy size={12} /></button>
+            )}
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div key={i} className="group relative flex items-start gap-3 pr-10">
+        <span className="shrink-0 mt-0.5 grid place-items-center w-6 h-6 rounded-lg bg-accent/[0.12] text-accent">
+          <Sparkles size={13} />
+        </span>
+        <div className="min-w-0 flex-1 select-text leading-[1.7] break-words text-ink-1">
+          {it.content
+            ? <MiniMd text={it.content} onRunInTerminal={pasteToTerminal} />
+            : (busy && i === items.length - 1 ? <Loader2 size={14} className="animate-spin text-accent mt-1" /> : "")}
+          {it.needRecharge && onRecharge && (
+            <div className="mt-2.5">
+              <button
+                type="button"
+                onClick={onRecharge}
+                className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12px] font-semibold hover:bg-accent-600 shadow-sm transition-colors"
+              >
+                {t("立即充值（支持 ¥1 起体验）")}
+              </button>
+            </div>
+          )}
+          {it.detail && (
+            <details className="mt-2 rounded-lg border border-white/[0.08] bg-bg-1/70 px-3 py-1.5 text-[11.5px] text-ink-3">
+              <summary className="cursor-pointer select-none hover:text-ink-1">{t("查看技术详情")}</summary>
+              <pre className="mt-1.5 whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-ink-2">{it.detail}</pre>
+            </details>
+          )}
+        </div>
+        {it.content && (
+          <button onClick={() => copyText(it.detail ? `${it.content}\n\n${it.detail}` : it.content)} title={t("复制这段")} className="absolute bottom-0 right-0 opacity-0 group-hover:opacity-100 inline-flex items-center justify-center w-6 h-6 rounded-md bg-bg-2/90 border border-white/[0.08] text-ink-4 hover:text-ink-1 transition-opacity"><Copy size={12} /></button>
+        )}
+      </div>
+    );
+  })}</>, [engine, items, busy, t, approve, workspace, openProducedFile, copyText, pasteToTerminal, onRecharge]);
+
   return (
     <section ref={rowRef} className="flex gap-0 h-full min-h-0">
       {/* 左：对话列（面板收起时居中窄栏，展开时按比例分宽；分栏展开时 shrink-0 + 保底 132px 防止 900px 极限窗口下顶栏按钮越界） */}
@@ -1541,170 +1707,8 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
               和 ChatPanel 只有一套的形制不一致）。（专家名片空态 2026-10-04 随专家墙删除。） */}
           <div className="flex-1 overflow-y-auto py-2 select-text" style={{ fontSize: chatFont }}>
             <div className="max-w-2xl mx-auto space-y-4">
-            {items.map((it, i) => {
-              if (it.type === "approval") {
-                const isCmd = it.tool === "run_command";
-                const isUking = it.tool === "uking_action";
-                return (
-                  <div key={i} className="flex gap-2.5 justify-start">
-                    <span className="shrink-0 grid place-items-center w-7 h-7 rounded-full bg-amber-500/80 text-white mt-0.5">{isCmd ? <Terminal size={14} /> : isUking ? <ShieldCheck size={14} /> : <FileText size={14} />}</span>
-                    <div className="max-w-[80%] min-w-0 rounded-2xl rounded-tl-md bg-amber-500/[0.08] border border-amber-500/30 px-3 py-2.5 text-[12px]">
-                      <div className="text-ink-1">{isCmd ? t("AI 想跑命令：") : isUking ? t("AI 想操作 U-King：") : it.tool === "edit_file" ? t("AI 想改文件：") : t("AI 想写文件：")}<span className="font-mono text-ink-0 break-all">{isCmd ? it.command : isUking ? it.action : it.path}</span>{t("，是否允许？")}</div>
-                      {isUking && it.inputKeys && it.inputKeys.length > 0 && <div className="mt-1 text-[11px] text-ink-3">{t("入参字段：{keys}", { keys: it.inputKeys.join(", ") })}</div>}
-                      {/* 改动内容默认折叠成「±N 行」——批不批的关键信息（哪个文件/哪条命令）在上一行，
-                          想细看再点开（#002）。命令审批不折叠：命令本身就是要审的全部内容。 */}
-                      {(it.oldStr != null || it.newStr != null) && (
-                        <ToolDetail label={t("查看改动（-{o} +{n} 行）", { o: lineCount(it.oldStr), n: lineCount(it.newStr) })}>
-                          <div className="mt-1.5 rounded-lg overflow-hidden border border-white/[0.06] bg-bg-0/50"><DiffView path="" oldStr={it.oldStr ?? ""} newStr={it.newStr ?? ""} /></div>
-                        </ToolDetail>
-                      )}
-                      {!it.decided ? (
-                        <div className="flex gap-2 mt-2">
-                          <button onClick={() => approve(it.id, true)} className="inline-flex items-center gap-1 h-7 px-3 rounded-lg bg-accent text-white text-[12px]"><Check size={12} /> {t("批准")}</button>
-                          <button onClick={() => approve(it.id, false)} className="inline-flex items-center gap-1 h-7 px-3 rounded-lg bg-white/[0.06] text-ink-2 text-[12px]"><X size={12} /> {t("拒绝")}</button>
-                        </div>
-                      ) : (<div className={cn("mt-1.5 text-[11px]", it.decided === "approved" ? "text-success-400" : "text-ink-4")}>
-                        {it.decided === "pending" ? t("处理中…") : it.decided === "approved" ? t("✅ 已批准")
-                          : it.decided === "expired" ? t("确认已失效，请检查任务状态") : t("已拒绝")}
-                      </div>)}
-                    </div>
-                  </div>
-                );
-              }
-              if (it.type === "tool") {
-                const dataUrl = it.b64 ? `data:image/png;base64,${it.b64}` : it.url;
-                const isImg = it.name === "generate_image";
-                const isVideo = it.name === "generate_video";
-                const isCmd = it.name === "run_command";
-                const Icon = isImg ? ImageIcon : isVideo ? Film : isCmd ? Terminal : FileText;
-                return (
-                  <div key={i} className="flex gap-2.5 justify-start">
-                    <span className="shrink-0 grid place-items-center w-7 h-7 rounded-full bg-accent text-white mt-0.5"><Icon size={14} /></span>
-                    <div className="max-w-[80%] rounded-2xl rounded-tl-md bg-bg-1/90 border border-white/[0.06] px-3 py-2.5 text-[12px] min-w-0">
-                      {it.phase === "running" && (isCmd ? (
-                        <div>
-                          <div className="flex items-center gap-2 text-ink-2"><Loader2 size={13} className="animate-spin text-accent" /> {t("运行：")}<span className="font-mono break-all">{it.command}</span></div>
-                          {it.output && <pre className="mt-1 text-[11px] text-ink-2 bg-bg-0/60 rounded-lg px-2 py-1.5 overflow-x-auto max-h-40 whitespace-pre-wrap">{it.output}</pre>}
-                        </div>
-                      ) : (<div className="flex items-center gap-2 text-ink-2"><Loader2 size={13} className="animate-spin text-accent" /> {isImg ? t("正在作图：{prompt}", { prompt: it.prompt ?? "" }) : isVideo ? t("正在出片，约 1-3 分钟…") + (it.output ? ` ${it.output}` : "") : t("处理中…")}</div>))}
-                      {it.phase === "unconfirmed" && (
-                        <div className="text-ink-2 break-all">
-                          {t("结果待核对")} · {it.command || it.path || it.name}
-                          {it.output && <pre className="mt-1 overflow-auto max-h-40 whitespace-pre-wrap">{it.output}</pre>}
-                        </div>
-                      )}
-                      {it.phase === "error" && <div className="text-danger-400 break-all">{it.name === "create_document" ? t("生成文件失败") : t(fileToolLabel[it.name] || it.name)}：{it.name === "uking_action" && it.message?.startsWith("invalid_input")
-                        ? <details><summary>{t("助手传入的参数不符合要求，本次操作未执行")}</summary>{it.message}</details>
-                        : it.message}</div>}
-                      {it.phase === "done" && (
-                        isImg && dataUrl ? (
-                          <div>
-                            <div className="text-ink-3 mb-1.5">{t("已生成：")}{it.prompt}</div>
-                                                      <img src={dataUrl} alt={it.prompt} className="rounded-lg max-w-[240px] max-h-56 border border-white/[0.06]" />
-                          </div>
-                        )
-                        : isVideo && it.path ? (
-                          <div>
-                            <div className="text-ink-3 mb-1.5">{t("已生成视频：")}{it.prompt}</div>
-                            <button onClick={() => openProducedFile(it.path!)} className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-accent/15 border border-accent/30 text-accent text-[12px] hover:bg-accent/25" title={t("用系统播放器打开")}>
-                              <Film size={13} /> {t("在右侧播放")}
-                            </button>
-                          </div>
-                        )
-                        : isCmd ? (
-                          <div>
-                            <div className="text-ink-3 mb-1 font-mono break-all">$ {it.command}</div>
-                            {/* 短输出直接看；长输出折叠成「N 行」摘要（#002：跑几步命令对话就成墙） */}
-                            {it.output && (lineCount(it.output) <= 6 && it.output.length <= 400 ? (
-                              <pre className="text-[11px] text-ink-2 bg-bg-0/60 rounded-lg px-2 py-1.5 overflow-x-auto max-h-40 whitespace-pre-wrap">{it.output}</pre>
-                            ) : (
-                              <ToolDetail label={t("查看输出（{n} 行）", { n: lineCount(it.output) })}>
-                                <pre className="mt-1 text-[11px] text-ink-2 bg-bg-0/60 rounded-lg px-2 py-1.5 overflow-x-auto max-h-64 whitespace-pre-wrap">{it.output}</pre>
-                              </ToolDetail>
-                            ))}
-                            {/* 跑脚本产出的成品（PPT/Excel/Word…）：认出来就给一条拿到手的路。
-                                轻助手做办公活全靠 run_command 调技能包脚本，以前这里只有一段命令输出，
-                                客户得自己从日志里把路径抠出来再去文件夹找 —— 而 Claude/Codex 那侧早就有这张卡了。 */}
-                            {it.phase === "done" && producedFiles(it.output).length > 0 && (
-                              <div className="-mx-3 mt-1.5">
-                                {producedFiles(it.output).map((p) => (
-                                  <ProducedFile key={p} path={resolvePath(p, workspace)} onPreview={openProducedFile} trackImage />
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        )
-                        : (
-                          <div className="text-ink-2 min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span>{t(fileToolLabel[it.name] || it.name)}{it.path && <> · <span className="font-mono text-ink-1 break-all">{it.name === "create_document" ? it.path.split(/[\\/]/).slice(-2).join("/") : it.path}</span></>} ✓</span>
-                            </div>
-                            {/* 成品卡片（预览 / 打开 / 在文件夹中显示 + 体积）。以前这儿只有 `.html` 一个
-                                「预览网页」按钮：AI 写出 .md/.csv/.svg/.pptx 全都点不开。同一个组件，
-                                跟 Claude/Codex 那侧共用，不是第二份实现。 */}
-                            {(it.name === "write_file" || it.name === "edit_file" || it.name === "create_document") && deliverableExt(it.path ?? "") && (
-                              <div className="-mx-3 mt-1.5">
-                                <ProducedFile path={resolvePath(it.path!, workspace)} trackImage />
-                              </div>
-                            )}
-                            {(it.name === "write_file" || it.name === "edit_file") && (it.oldStr != null || it.newStr != null) && (
-                              <ToolDetail label={t("查看改动（-{o} +{n} 行）", { o: lineCount(it.oldStr), n: lineCount(it.newStr) })}>
-                                <div className="mt-1.5 rounded-lg overflow-hidden border border-white/[0.06] bg-bg-0/50"><DiffView path="" oldStr={it.oldStr ?? ""} newStr={it.newStr ?? ""} /></div>
-                              </ToolDetail>
-                            )}
-                          </div>
-                        )
-                      )}
-                    </div>
-                  </div>
-                );
-              }
-              if (it.role === "user") {
-                return (
-                  <div key={i} className="group flex justify-end">
-                    <div className="relative max-w-[82%] rounded-2xl rounded-tr-md bg-accent/[0.10] border border-accent/20 px-4 py-2.5 text-ink-0 leading-relaxed whitespace-pre-wrap break-words select-text">
-                      {it.content}
-                      {it.content && (
-                        <button onClick={() => copyText(it.content)} title={t("复制这段")} className="absolute -left-8 top-1.5 opacity-0 group-hover:opacity-100 inline-flex items-center justify-center w-6 h-6 rounded-md bg-bg-2/90 border border-white/[0.08] text-ink-4 hover:text-ink-1 transition-opacity"><Copy size={12} /></button>
-                      )}
-                    </div>
-                  </div>
-                );
-              }
-              return (
-                <div key={i} className="group relative flex items-start gap-3 pr-10">
-                  <span className="shrink-0 mt-0.5 grid place-items-center w-6 h-6 rounded-lg bg-accent/[0.12] text-accent">
-                    <Sparkles size={13} />
-                  </span>
-                  <div className="min-w-0 flex-1 select-text leading-[1.7] break-words text-ink-1">
-                    {it.content
-                      ? <MiniMd text={it.content} onRunInTerminal={pasteToTerminal} />
-                      : (busy && i === items.length - 1 ? <Loader2 size={14} className="animate-spin text-accent mt-1" /> : "")}
-                    {it.needRecharge && onRecharge && (
-                      <div className="mt-2.5">
-                        <button
-                          type="button"
-                          onClick={onRecharge}
-                          className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-accent text-white text-[12px] font-semibold hover:bg-accent-600 shadow-sm transition-colors"
-                        >
-                          {t("立即充值（支持 ¥1 起体验）")}
-                        </button>
-                      </div>
-                    )}
-                    {it.detail && (
-                      <details className="mt-2 rounded-lg border border-white/[0.08] bg-bg-1/70 px-3 py-1.5 text-[11.5px] text-ink-3">
-                        <summary className="cursor-pointer select-none hover:text-ink-1">{t("查看技术详情")}</summary>
-                        <pre className="mt-1.5 whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-ink-2">{it.detail}</pre>
-                      </details>
-                    )}
-                  </div>
-                  {it.content && (
-                    <button onClick={() => copyText(it.detail ? `${it.content}\n\n${it.detail}` : it.content)} title={t("复制这段")} className="absolute bottom-0 right-0 opacity-0 group-hover:opacity-100 inline-flex items-center justify-center w-6 h-6 rounded-md bg-bg-2/90 border border-white/[0.08] text-ink-4 hover:text-ink-1 transition-opacity"><Copy size={12} /></button>
-                  )}
-                </div>
-              );
-            })}
-            {!busy && !preparing && hydrated && <TurnRecovery gap={latestGap(items)}
+            {lightHistory}
+            {!busy && !preparing && hydrated && <TurnRecovery gap={recovery}
               draft={describing || input || pendingImages.length ? undefined : (text) => {
                 setInput(text);
                 inputRef.current?.focus();

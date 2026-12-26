@@ -10172,10 +10172,10 @@ pub fn query_balance(api_key: &str) -> Result<Balance, String> {
         .and_then(|x| x.as_f64())
         .filter(|x| x.is_finite())
         .ok_or("余额响应缺少有效的 hard_limit_usd（Key 是否有效？）")?;
-    let used = usage.get("total_usage").and_then(|x| x.as_f64()).unwrap_or(0.0);
-
-    // 记一条用量快照，供「每日消耗」趋势计算
-    crate::usage::record(used, hard);
+    // 用量查询失败时仍可显示余额，但不能用虚假的零值重置趋势基线。
+    if let Some(used) = usage.get("total_usage").and_then(Value::as_f64) {
+        crate::usage::record(api_key, used, hard);
+    }
 
     // 换算口径（负数钳 0 / 1 token 占位余额视为 ¥0.00）全在 balance_from_hard_limit 里，见其注释。
     Ok(balance_from_hard_limit(hard))
@@ -10406,14 +10406,14 @@ wire_api = "responses"
 // 用量明细（花在哪了）
 // ============================================================
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageBreakdownItem {
     pub model: String,
     pub cny: f64,
     pub count: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageBreakdown {
     pub days: i64,
     pub items: Vec<UsageBreakdownItem>,
@@ -10423,33 +10423,53 @@ pub struct UsageBreakdown {
 /// 的一部分，`/v1/dashboard/billing/breakdown`），服务端一条按 token_id 索引的聚合查询，
 /// 客户端只在打开 AI 设置页时按需查一次，不轮询、不加服务器负担。
 pub fn query_usage_breakdown(api_key: &str, days: i64) -> Result<UsageBreakdown, String> {
-    let auth = format!("Authorization: Bearer {api_key}");
-    let resp = curl(&[
-        "-sS",
-        "-m",
-        "8",
-        "--connect-timeout",
-        "5",
-        "-H",
-        &auth,
-        &format!("https://api.u-claw.org.cn/v1/dashboard/billing/breakdown?days={days}"),
-    ])?;
-    let v: Value = serde_json::from_str(&resp).map_err(|_| format!("用量明细响应异常：{}", snippet(&resp, 200)))?;
-    let items = v
-        .get("items")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|it| {
-            Some(UsageBreakdownItem {
-                model: it.get("model")?.as_str()?.to_string(),
-                cny: it.get("cny")?.as_f64()?,
-                count: it.get("count").and_then(|c| c.as_i64()).unwrap_or(0),
-            })
-        })
-        .collect();
-    Ok(UsageBreakdown { days, items })
+    use std::io::Write;
+    use std::process::Stdio;
+    if api_key.is_empty() || api_key.len() > 1024 || api_key.bytes().any(|c| c.is_ascii_control()) {
+        return Err("无效的账单凭证".into());
+    }
+    // curl 通过 stdin 读取请求头，设备凭证不出现在进程参数或报错中。
+    let mut child = crate::installer::base_command("curl")
+        .args(["-q", "-fsS", "-m", "8", "--connect-timeout", "5", "-H", "@-"])
+        .arg(format!("https://api.u-claw.org.cn/v1/dashboard/billing/breakdown?days={days}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "无法启动账单查询")?;
+    let sent = child.stdin.take().is_some_and(|mut input| writeln!(input, "Authorization: Bearer {api_key}").is_ok());
+    let output = child.wait_with_output().map_err(|_| "无法读取账单")?;
+    if !sent || !output.status.success() {
+        return Err("账单暂不可用".into());
+    }
+    parse_usage_breakdown(&output.stdout, days)
+}
+
+fn parse_usage_breakdown(raw: &[u8], days: i64) -> Result<UsageBreakdown, String> {
+    // 整个区间必须可核对，拒绝把接口报错或缺损明细悄悄显示为零消费。
+    let result: UsageBreakdown = serde_json::from_slice(raw).map_err(|_| "账单数据不完整")?;
+    if result.days != days || result.items.iter().any(|row| {
+        row.model.trim().is_empty() || !row.cny.is_finite() || row.cny < 0.0 || row.count < 0
+    }) {
+        return Err("账单区间或明细异常".into());
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod billing_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_verified_empty_or_complete_bills_only() {
+        let empty = br#"{"days":7,"items":[]}"#;
+        assert!(parse_usage_breakdown(empty, 7).unwrap().items.is_empty());
+        assert!(parse_usage_breakdown(empty, 1).is_err());
+        assert!(parse_usage_breakdown(br#"{"error":"offline"}"#, 7).is_err());
+        assert!(parse_usage_breakdown(br#"{"days":7,"items":[{"model":"demo","count":2}]}"#, 7).is_err());
+        let bill = br#"{"days":7,"items":[{"model":"demo","count":2,"cny":1.23}]}"#;
+        assert_eq!(parse_usage_breakdown(bill, 7).unwrap().items[0].cny, 1.23);
+    }
 }
 
 // 沙箱互斥锁曾经定义在这儿（`pub(crate) SANDBOX_LOCK`），注释也写明了「凡是要改
