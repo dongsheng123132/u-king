@@ -99,8 +99,18 @@ jobs:
       - name: Tauri 打包（NSIS 安装包）
         run: pnpm tauri build
 
-      - name: Windows 上报回执与重复提交回归测试
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib report::tests
+      - name: Windows 成品启动和内置工具自检
+        timeout-minutes: 4
+        env:
+          UKING_DISABLE_AUTO_REPORT: "1"
+        run: |
+          set -euo pipefail
+          export UKING_TEST_HOME="$(cygpath -w "$(mktemp -d)")"
+          ./src-tauri/target/release/u-king-mini.exe --selfcheck selfcheck-win.json
+          node -e 'const r = require("./selfcheck-win.json"); if (r.version !== require("./package.json").version || !r.skill?.tools?.length) process.exit(1); console.log("verified", r.version, r.skill.tools.length, "tools")'
+
+      - name: Windows 上报回执、重复提交和本机用量回归测试
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib -- report::tests usage_local::tests
 
       - name: 收集产物 + 生成 SHA256SUMS
         run: |
