@@ -63,8 +63,9 @@ async function open(engine, options = {}, page) {
             return;
           case "produced_file_info":
             window.files.push([cmd, args.path]);
+            if (window.holdFile) return new Promise(resolve => { window.releaseFile = resolve; });
             return { exists: args.path === "D:/demo/图片/完成 稿.png" && !localStorage.getItem("fixture.moved"),
-              openable: true, size: 42 };
+              openable: true, size: 42, modifiedMs: 1700000000000 };
           case "allow_fs_preview":
             window.files.push([cmd, args.path, args.fileOnly]); return;
           case "open_produced_file": case "generate_image": case "generate_image_edit":
@@ -264,6 +265,7 @@ async function checkPanelRecovery() {
   await partial.evaluate(() => localStorage.setItem("fixture.receipt", JSON.stringify({
     events: 3, done: {kind:"done", status:"ok"}, finalText: "demo late answer",
   })));
+  await partial.getByTestId("review-turn").click();
   await partial.getByTestId("check-receipt").click();
   await partial.getByText("demo late answer", {exact:true}).waitFor();
   assert.equal(await recovery(partial).count(), 1);
@@ -421,6 +423,7 @@ async function checkCrashRecovery() {
     await reopened.getByText("demo 已保存进度", { exact: true }).waitFor();
     await reopened.getByText(/结果待核对.*demo\.txt/).waitFor();
     await reopened.getByText("排队消息已暂停，点击放入输入框").waitFor();
+    await reopened.getByTestId("review-turn").click();
     await reopened.getByTestId("draft-progress-check").click();
     const draft = await editor(reopened).inputValue();
     assert.match(draft, /不要运行命令/);
@@ -513,6 +516,8 @@ async function checkBilling() {
     await page.getByText(label, { exact: true }).first().waitFor();
   }
   await page.getByText("¥0.55", { exact: true }).waitFor({ state: "attached" });
+  assert.equal(await page.evaluate(() => window.scans), 0);
+  await page.getByTestId("toggle-estimates").click();
   await page.waitForFunction(() => !!window.resumeScan);
   await page.getByRole("button", { name: "7 天", exact: true }).click();
   await page.getByText("¥7.00", { exact: true }).first().waitFor();
@@ -520,6 +525,9 @@ async function checkBilling() {
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.equal(await page.getByText("¥30.00", { exact: true }).count(), 0);
   assert.equal(await page.getByText(/预估合计\s*¥7\.00/).count(), 1);
+  await page.getByTestId("toggle-estimates").click();
+  assert.equal(await page.getByText(/预估合计/).count(), 0);
+  assert.equal(await page.evaluate(() => window.scans), 2);
   assert.equal(await page.evaluate(() => window.turns.length), 0);
   await page.close();
   console.log("passed billed totals, unavailable period and late local estimate");
@@ -602,6 +610,27 @@ try {
   assert.match(await recovery(panel).innerText(), /上轮在输出途中超时.*300 秒/s);
   await reload(panel);
   await panel.getByText("demo 部分结果", { exact: true }).waitFor();
+  assert.equal(await panel.getByTestId("draft-progress-check").count(), 0);
+  await panel.getByTestId("review-turn").click();
+  await panel.getByTestId("review-files").getByText(/demo\.txt/).waitFor();
+  await panel.getByTestId("review-files").getByText(/文件无法访问或为空/).waitFor();
+  await panel.getByTestId("draft-progress-check").waitFor();
+  const inspected = await panel.evaluate(() => window.queries.at(-1));
+  assert.ok(inspected?.turnId && inspected.taskId === "demo-claude" && inspected.engine === "claude");
+  await panel.getByTestId("review-turn").click();
+  await panel.evaluate(() => localStorage.setItem("fixture.receipt", JSON.stringify({
+    events: 6, done: { kind: "done", status: "timeout" },
+  })));
+  await panel.getByTestId("review-turn").click();
+  await panel.getByTestId("draft-resume").waitFor();
+  await panel.getByTestId("review-turn").click();
+  await panel.evaluate(() => localStorage.setItem("fixture.receipt", JSON.stringify({
+    events: 6, done: { kind: "done", status: "ok" },
+  })));
+  await panel.getByTestId("review-turn").click();
+  await panel.getByText(/记录有缺失或冲突/).waitFor();
+  assert.equal(await panel.getByTestId("draft-resume").count(), 0);
+  await panel.evaluate(() => localStorage.removeItem("fixture.receipt"));
   await panel.getByTestId("draft-progress-check").click();
   assert.match(await editor(panel).inputValue(), /不要运行命令/);
   assert.equal(await panel.evaluate(() => window.turns.length), 0);
@@ -613,6 +642,9 @@ try {
   await finish(panel, [], null);
   assert.match(await recovery(panel).innerText(), /已中断/);
   assert.equal(await panel.evaluate(() => window.stops), 1);
+  await panel.getByTestId("review-turn").click();
+  await recovery(panel).getByText(/本轮未识别到输出文件路径/).waitFor();
+  assert.equal(await panel.getByTestId("review-files").count(), 0);
   assert.equal(await panel.evaluate(() => {
     const turn = window.turns[0];
     return !!turn.id && window.stopTarget.id === turn.id && window.stopTarget.task === turn.task;
@@ -676,6 +708,28 @@ try {
   await thumb.evaluate((el) => el.decode());
   assert.deepEqual(await image.evaluate(() => window.files.filter(([cmd]) => cmd === "allow_fs_preview")),
     [["allow_fs_preview", "D:/demo/图片/完成 稿.png", true]]);
+  await image.evaluate(() => {
+    window.holdFile = true;
+    localStorage.setItem("fixture.hold", "1");
+  });
+  await image.getByTestId("review-turn").click();
+  await image.waitForFunction(() => window.releaseReceipt && !!window.releaseFile);
+  const reviewed = image.getByTestId("review-files");
+  await reviewed.getByText(/文件无法访问或为空/).waitFor();
+  await image.getByTestId("draft-progress-check").waitFor();
+  await image.evaluate(() => {
+    window.holdFile = false;
+    localStorage.removeItem("fixture.hold");
+    window.releaseFile({ exists: true, size: 99, openable: true });
+    window.releaseReceipt({ events: 3, done: { kind: "done", status: "timeout" } });
+  });
+  await reviewed.getByText("重新检查文件").click();
+  await reviewed.getByText("42 B").waitFor();
+  await reviewed.getByText(/修改于/).waitFor();
+  assert.equal(await image.getByTestId("draft-resume").count(), 0);
+  assert.deepEqual(await image.evaluate(() => [window.turns.length, window.acks.length,
+    window.files.filter(([cmd]) => cmd !== "produced_file_info").length]), [1, 0, 1]);
+  await image.getByTestId("review-turn").click();
   await thumb.click();
   assert.deepEqual(await image.evaluate(() => window.files.filter(([cmd]) => cmd === "open_produced_file")),
     [["open_produced_file", "D:/demo/图片/完成 稿.png"]]);
@@ -754,8 +808,10 @@ try {
   await recovery(codex).waitFor();
   assert.equal(await codex.evaluate(() => window.deliveryReports.at(-1).summary), "turn codex missing_events");
   const beforeDraft = await codex.evaluate(() => window.turns.length);
-  await codex.getByTestId("draft-resume").click();
-  assert.match(await editor(codex).inputValue(), /只继续未完成的部分/);
+  await codex.getByTestId("review-turn").click();
+  assert.equal(await codex.getByTestId("draft-resume").count(), 0);
+  await codex.getByTestId("draft-progress-check").click();
+  assert.match(await editor(codex).inputValue(), /不要运行命令/);
   assert.doesNotMatch(await editor(codex).inputValue(), /demo/);
   assert.equal(await codex.evaluate(() => window.turns.length), beforeDraft);
   await codex.close();
@@ -778,6 +834,10 @@ try {
   await lite.waitForFunction(() => localStorage.getItem("fixture.archive")?.includes('"interrupted"'));
   await reload(lite);
   await lite.getByText("demo 半截", { exact: true }).waitFor();
+  await lite.getByTestId("review-turn").click();
+  await recovery(lite).getByText(/工具未返回完整结果/).waitFor();
+  assert.equal(await lite.getByTestId("draft-resume").count(), 0);
+  assert.equal(await lite.evaluate(() => window.turns.length), 0);
   assert.equal(await lite.getByTitle("停止这一轮").count(), 0);
   await send(lite, "demo 第一轮");
   await editor(lite).fill("demo 第二轮");

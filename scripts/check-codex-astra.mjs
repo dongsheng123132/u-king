@@ -96,7 +96,13 @@ async function check(mode) {
   const button = name => page.getByRole("button", { name }).first();
   const expected = [];
   await page.goto("https://fixture.invalid/");
-  const click = id => page.getByTestId("cloud-" + id).click();
+  const click = async id => {
+    const target = page.getByTestId("cloud-" + id);
+    if (["music", "video", "cli"].includes(id) && !await target.isVisible()) {
+      await page.getByTestId("cloud-creative").click();
+    }
+    await target.click();
+  };
   const waitCall = cmd => page.waitForFunction(c => window.calls.some(([key]) => key === c), cmd);
   const finish = async () => {
     assert.deepEqual(await calls(), expected, mode);
@@ -105,6 +111,7 @@ async function check(mode) {
     console.log("passed", mode);
   };
   if ([model, "gemini-4-neon"].includes(mode)) {
+    assert.equal(await page.getByTestId("cloud-music").isVisible(), false);
     const visible = await page.getByTestId("cloud-start").evaluate(el => [...el.querySelectorAll("button")].every(b => {
       const r = b.getBoundingClientRect();
       return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && r.top >= 0;

@@ -533,6 +533,7 @@ export function Manager({
   const [breakdown, setBreakdown] = useState<UsageBreakdown | null>();
   // 本机日志估算的时间窗口，与钱包账单分开。
   const [usageDays, setUsageDays] = useState(30);
+  const [estimatesOpen, setEstimatesOpen] = useState(false);
   const [localRefresh, setLocalRefresh] = useState(0);
   const [usageGroupByTool, setUsageGroupByTool] = useState(false);
   const [busy, setBusy] = useState<string | null>(null); // provider id 正在切换/测试
@@ -593,9 +594,10 @@ export function Manager({
     window.setTimeout(() => setToast(null), 3000);
   };
 
-  // 只有打开用量页才扫描本机日志。切换天数后忽略旧请求的迟到结果。
+  // 账单默认只看钱包。明确展开估算才读取本机日志，关闭时丢弃迟到结果。
   useEffect(() => {
-    if (settingsTab !== "usage") return;
+    if (settingsTab !== "usage") { setEstimatesOpen(false); return; }
+    if (!estimatesOpen) return;
     let active = true;
     setBreakdown(undefined);
     invoke<UsageBreakdown>("query_local_usage", { days: usageDays })
@@ -604,7 +606,7 @@ export function Manager({
       })
       .catch(() => { if (active) setBreakdown(null); });
     return () => { active = false; };
-  }, [settingsTab, usageDays, localRefresh]);
+  }, [settingsTab, usageDays, localRefresh, estimatesOpen]);
 
   // 在余额查询落盘后再读快照，切换钱包或刷新时丢弃旧请求。
   useEffect(() => {
@@ -1609,6 +1611,7 @@ export function Manager({
         {/* 用量趋势 */}
         <div className="px-5 pb-5 pt-2">
           <WalletUsage wallet={deviceKey} failed={deviceKeyFailed} />
+          <p className="mt-1 text-[11px] text-ink-3">{t("钱包显示时段实扣。本机估算可能重复包含这些用量，请勿相加。")}</p>
           <div className="mt-5 mb-3 flex flex-wrap items-center gap-2 text-[12px] font-medium text-ink-2">
             {t("本机记录的部分消耗（近 14 天）")}
             <span className="text-[11px] font-normal text-ink-4">
@@ -1641,7 +1644,12 @@ export function Manager({
 
           {/* 花在哪了：按模型分组的用量明细，回答「哪些行为花了多少钱」 */}
           <div className="mt-5 pt-4 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[12px] text-ink-2">{t("本机用量估算（含自带 Key）")}</span>
+            <button type="button" className="text-[12px] text-accent hover:underline"
+              data-testid="toggle-estimates" aria-expanded={estimatesOpen}
+              onClick={() => { setBreakdown(undefined); setEstimatesOpen(!estimatesOpen); }}>
+              {estimatesOpen ? t("收起本机估算") : t("查看本机估算（含自带 Key）")}
+            </button>
+            {estimatesOpen &&
             <div className="flex items-center rounded-lg border border-white/[0.08] overflow-hidden">
               {[7, 30].map(d => (
                 <button key={d} onClick={() => setUsageDays(d)}
@@ -1650,8 +1658,9 @@ export function Manager({
                   {t("{n} 天", { n: d })}
                 </button>
               ))}
-            </div>
+            </div>}
           </div>
+          {estimatesOpen && <>
           {breakdown === undefined && <p className="mt-2 text-[11px] text-ink-4">{t("正在统计本机用量…")}</p>}
           {breakdown === null && <p className="mt-2 text-[11px] text-ink-4">{t("暂时无法读取本机用量")}</p>}
           {breakdown?.items?.length === 0 && <p className="mt-2 text-[11px] text-ink-4">{t("这段时间没有本机用量记录")}</p>}
@@ -1834,6 +1843,7 @@ export function Manager({
               </div>
             </div>
           )}
+          </>}
         </div>
       </details>
       )}

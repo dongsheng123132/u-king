@@ -30,7 +30,7 @@ import { describeImages, fileLabel, ImageDescribeError, isImageFile, visionError
 import { PendingImageChips, usePasteImages, usePendingImages } from "./PendingImages";
 import { MiniMd } from "../lib/miniMd";
 import { TermPanel, type TermPanelApi } from "./panels/TermPanel";
-import { ChatPanel, ProducedFile, deliverableExt, humanizeError, isQuotaErrorText, producedFiles } from "./panels/ChatPanel";
+import { ChatPanel, ProducedFile, ReviewFiles, deliverableExt, humanizeError, isQuotaErrorText, producedFiles } from "./panels/ChatPanel";
 // 相对路径 → 绝对路径只此一份实现（终端链接和这里用同一个，跨平台分隔符也在它里面判）
 import { resolvePath } from "./term/fileLinks";
 import { ENGINE_TUI_CMD, type Engine } from "./types";
@@ -463,6 +463,8 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   const stopHintTimer = useRef<number | null>(null);
   const recovery = useMemo(() => !busy && !preparing && hydrated ? latestGap(items) : undefined, [busy, preparing, hydrated, items]);
   const recoveryTail = useMemo(() => recovery ? items.slice(lastUser(items) + 1) : [], [items, recovery]);
+  const reviewTools = useMemo(() => recoveryTail.filter((it): it is ToolItem =>
+    it.type === "tool" && it.phase === "done"), [recoveryTail]);
   const restore = useCallback((gap: TurnGap, end: TurnEnd) => {
     if (inFlightRef.current || isSessionClosing(sessionId)) return;
     setItems(prev => latestGap(prev) === gap ? finishTurn(prev, turnGap(end, gap.stage ?? "await")) : prev);
@@ -1725,6 +1727,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
             <div className="max-w-2xl mx-auto space-y-4">
             {lightHistory}
             {!busy && !preparing && hydrated && <TurnRecovery gap={recovery} taskId={sessionId} restore={restore}
+              files={<ReviewFiles tools={reviewTools} cwd={workspace} onPreview={openProducedFile} />}
               hasOpenTools={recoveryTail.some(it => it.type === "tool" && it.phase === "unconfirmed")}
               hasOutput={recoveryTail.some(it => it.type === "tool" || (it.type === "text" && !!it.content.trim() && !it.isError))}
               draft={describing || input || pendingImages.length ? undefined : (text) => {

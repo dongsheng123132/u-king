@@ -11,7 +11,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { Bot, FileEdit, Terminal as TermIcon, Eye, Globe, Wrench, RotateCcw, AlertTriangle, Copy, Check, X, ChevronDown, ChevronRight, Info, Play, Loader2, FolderOpen, Cpu, File as FileIcon, Sparkles } from "lucide-react";
 import { resolvePath } from "../term/fileLinks";
 import { panelChatKey } from "../session";
-import { TurnRecovery, ackSavedTurns, finishTurn, invokeTurn, lastUser, latestGap, pendingTurn, recordEvent, turnGap, validStoredGap, type TurnEnd, type TurnGap, type Stage } from "../TurnRecovery";
+import { TurnRecovery, ackSavedTurns, finishTurn, invokeTurn, lastUser, latestGap, pendingTurn, readForReview, recordEvent, turnGap, validStoredGap, type TurnEnd, type TurnGap, type Stage } from "../TurnRecovery";
 import { DiffView } from "./DiffView";
 import { copyToClipboard } from "../../lib/clipboard";
 import { useDropZone, pathsToText } from "../../lib/fileDrop";
@@ -725,6 +725,12 @@ export function ChatPanel({
   const recovery = useMemo(() => busy ? undefined : latestGap(items), [busy, items]);
   const showSpent = useMemo(() => spentTok > 0 && items.filter((it) => it.kind === "usage").length >= 2, [items, spentTok]);
   const tail = useMemo(() => recovery ? items.slice(lastUser(items) + 1) : [], [items, recovery]);
+  const reviewFiles = useMemo(() => recovery && <ReviewFiles onPreview={onPreview} cwd={cwd}
+    tools={tail.flatMap(it => {
+      if (it.kind !== "tool" || !it.done || it.isError || it.unconfirmed) return [];
+      const input = it.input as { path?: unknown; file_path?: unknown } | undefined;
+      return [{ name: it.name, path: input?.file_path ?? input?.path, output: it.output }];
+    })} />, [tail, recovery, cwd, onPreview]);
   const restore = useCallback((gap: TurnGap, end: TurnEnd) => {
     if (inFlightRef.current || isClosingRef.current?.()) return;
     setItems(prev => latestGap(prev) === gap
@@ -1101,7 +1107,7 @@ export function ChatPanel({
             </div>
           )}
           {historyRows}
-          <TurnRecovery gap={recovery} engine={agent} taskId={taskId} restore={restore}
+          <TurnRecovery gap={recovery} engine={agent} taskId={taskId} restore={restore} files={reviewFiles}
             hasOpenTools={tail.some(it => it.kind === "tool" && !!it.unconfirmed)}
             hasOutput={tail.some(it => it.kind === "tool" || (it.kind === "text" && !!it.text.trim() && !it.detail))}
             draft={describing || input || pendingImages.length ? undefined : (text) => {
@@ -1558,9 +1564,12 @@ function UsageFooter({ item }: { item: Extract<Item, { kind: "usage" }> }) {
 // 同一份绝对路径用于检查、打开、复制和重载。相对路径属于会话项目，不能按应用启动目录查找。
 function toolFiles(item: Extract<Item, { kind: "tool" }>, cwd?: string): string[] {
   const input = item.input as { file_path?: unknown; path?: unknown } | undefined;
-  const raw = input?.file_path || input?.path;
-  const paths = typeof raw === "string" && deliverableExt(raw) ? [raw] : producedFiles(item.output);
-  return paths.filter((path) => !/^[a-z][\w+.-]+:\/\//i.test(path)).map((path) => resolvePath(path, cwd));
+  return outputPaths(input?.file_path || input?.path, item.output, cwd);
+}
+
+function outputPaths(raw: unknown, output?: string, cwd?: string): string[] {
+  const paths = typeof raw === "string" && deliverableExt(raw) ? [raw] : producedFiles(output);
+  return paths.filter(path => !/^[a-z][\w+.-]*:\/\//i.test(path)).map(path => resolvePath(path, cwd));
 }
 
 /**
@@ -1733,6 +1742,33 @@ function fmtSize(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
+// 路径只来自本轮已结束的写入和命令。文件可能早已存在，不能据此认定任务完成。
+export function ReviewFiles({ tools, cwd, onPreview }: {
+  tools: { name: string; path?: unknown; output?: string }[]; cwd?: string; onPreview?: (p: string) => void;
+}) {
+  const { t } = useI18n();
+  const [limit, setLimit] = useState(3);
+  const paths = useMemo(() => {
+    const paths = new Set<string>();
+    for (const tool of tools) {
+      const written = /^(write|edit|multiedit|write_file|edit_file|create_document)$/i.test(tool.name);
+      const command = /^(bash|run_command|shell|exec_command|command_execution)$/i.test(tool.name);
+      if (!written && !command) continue;
+      for (const path of outputPaths(written ? tool.path : undefined, command ? tool.output : undefined, cwd)) {
+        if (path.length <= 2048 && /^(?:[a-z]:[\\/]|\/(?![\\/]))/i.test(path)) paths.add(path);
+      }
+    }
+    return Array.from(paths).reverse();
+  }, [tools]);
+  if (!paths.length) return <p>{t("本轮未识别到输出文件路径，请核对工作文件夹。")}</p>;
+  return <div data-testid="review-files">
+    <p>{t("本轮涉及的文件，请核对内容和修改时间。")}</p>
+    {paths.slice(0, limit).map(path => <ProducedFile key={path} path={path} onPreview={onPreview} review />)}
+    {paths.length > limit && <button type="button" className="text-accent hover:underline"
+      onClick={() => setLimit(n => n + 3)}>{t("查看更多文件")}</button>}
+  </div>;
+}
+
 /**
  * 成品卡片 —— 「做完了 → 这是成品 → 拿得到手」的最后一步。
  *
@@ -1745,9 +1781,10 @@ function fmtSize(n: number): string {
  * 「点了必失败的按钮比没有按钮更伤」是这一块既有的原则，办公产物同样适用。
  * 0 字节也当没做成 —— 一个打开就是空白的 PPT，比没有更让人恼火。
  */
-export function ProducedFile({ path, onPreview, trackImage }: { path: string; onPreview?: (p: string) => void; trackImage?: boolean }) {
+export function ProducedFile({ path, onPreview, trackImage, review }: { path: string; onPreview?: (p: string) => void; trackImage?: boolean; review?: boolean }) {
   const { t } = useI18n();
-  const [info, setInfo] = useState<{ exists: boolean; size: number; openable: boolean } | null>(null);
+  type FileInfo = { exists: boolean; size: number; openable: boolean; modifiedMs?: number | null };
+  const [info, setInfo] = useState<FileInfo | null>(null);
   const [err, setErr] = useState("");
   // 「⋯」菜单：**一个主按钮 + 其余收起来**。
   // 客户原话是「简化是要的，文件预览和打开是要的，复制也要」—— 这三件事互相打架：
@@ -1768,11 +1805,11 @@ export function ProducedFile({ path, onPreview, trackImage }: { path: string; on
     setImgSrc("");
     setErr("");
     void (async () => {
-      const file = await invoke<{ exists: boolean; size: number; openable: boolean }>("produced_file_info", { path })
-        .catch(() => null);
+      const request = invoke<FileInfo>("produced_file_info", { path });
+      const file = await (review ? readForReview(request) : request.catch(() => null));
       if (!alive) return;
       setInfo(file ?? { exists: false, size: 0, openable: false });
-      if (!isImage || !file?.exists || !file.size) return;
+      if (review || !isImage || !file?.exists || !file.size) return;
       try {
         await invoke("allow_fs_preview", { path, fileOnly: true });
         if (alive) setImgSrc(convertFileSrc(path));
@@ -1781,15 +1818,16 @@ export function ProducedFile({ path, onPreview, trackImage }: { path: string; on
       }
     })();
     return () => { alive = false; };
-  }, [path, isImage, attempt]);
+  }, [path, isImage, attempt, review]);
 
   const recheck = (
     <button type="button" className="ml-2 text-accent hover:underline" onClick={() => setAttempt((n) => n + 1)}>
       {t("重新检查文件")}
     </button>
   );
-  if (!info) return null;
+  if (!info) return review ? <p>{t("正在检查文件…")}</p> : null;
   if (!info.exists || !info.size) {
+    if (review) return <p className="break-all text-ink-2">{t("文件无法访问或为空。")}{recheck}<br />{path}</p>;
     if (!isImage || !trackImage) return null;
     return (
       <div role="status" className="mx-3 mb-2 break-all text-[12px] text-ink-3">
@@ -1799,7 +1837,7 @@ export function ProducedFile({ path, onPreview, trackImage }: { path: string; on
     );
   }
   const kind = onPreview ? previewableExt(path) : "";
-  const name = path.split(/[\/]/).pop() || path;
+  const name = path.split(SEP_RE).pop() || path;
   const ext = (path.split(/[?#]/)[0].split(".").pop() ?? "").toLowerCase();
   const act = (cmd: string) => invoke(cmd, { path }).catch((e) => setErr(String(e)));
   const flash = (m: string) => {
@@ -1835,6 +1873,9 @@ export function ProducedFile({ path, onPreview, trackImage }: { path: string; on
         </span>
         <span className="text-[10.5px] text-ink-4 shrink-0">{fmtSize(info.size)}</span>
       </div>
+      {review && info.modifiedMs != null && <p className="text-[11px] text-ink-3">
+        {t("修改于 {time}", { time: new Date(info.modifiedMs).toLocaleString() })}
+      </p>}
       {previewFailed && (
         <div role="status" className="mt-1.5 text-[12px] text-ink-3">
           {t("无法显示缩略图，可检查原文件。")}{recheck}
@@ -1910,7 +1951,7 @@ export function deliverableExt(p: string): boolean {
   const ext = (p.split(/[?#]/)[0].split(".").pop() ?? "").toLowerCase();
   return (
     !!previewableExt(p) ||
-    ["docx", "doc", "pptx", "ppt", "xlsx", "xls", "csv", "pdf", "md", "txt", "zip", "srt", "mp3", "wav"].includes(ext)
+    ["docx", "doc", "pptx", "ppt", "xlsx", "xls", "csv", "pdf", "md", "txt", "zip", "srt", "mp3", "wav", "dwg", "dxf"].includes(ext)
   );
 }
 

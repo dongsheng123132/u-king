@@ -61,9 +61,14 @@ export function CloudStart({ home, wallet, onEnter, onCodex, onCreate, onSupport
       {(available(ASTRA) || available(NEON)) && <p className="mt-2 text-xs leading-relaxed text-ink-3">{t("直接聊天无需安装。发送后按用量计费，旗舰模型费用较高。")}</p>}
       <div className="-mx-2 mt-2 flex flex-wrap items-center gap-x-2">
         {available(ASTRA) && <button className={link} data-testid="cloud-codex" onClick={onCodex}><Terminal size={14} />{t("安装或配置 Codex CLI · Astra 6.3")}</button>}
-        <button className={link} data-testid="cloud-music" onClick={() => onCreate("music")}><Music2 size={14} />{t("做歌曲")}</button>
-        <button className={link} data-testid="cloud-video" onClick={() => onCreate("video")}><Clapperboard size={14} />{t("做视频")}</button>
-        <button className={link} data-testid="cloud-cli" onClick={() => onCreate("skillpack")}><Code2 size={14} />{t("CLI 与技能")}</button>
+        <details>
+          <summary className="cursor-pointer px-2 text-xs text-ink-2 hover:text-accent" data-testid="cloud-creative">{t("创作与技能")}</summary>
+          <div className="flex flex-wrap">
+            <button className={link} data-testid="cloud-music" onClick={() => onCreate("music")}><Music2 size={14} />{t("做歌曲")}</button>
+            <button className={link} data-testid="cloud-video" onClick={() => onCreate("video")}><Clapperboard size={14} />{t("做视频")}</button>
+            <button className={link} data-testid="cloud-cli" onClick={() => onCreate("skillpack")}><Code2 size={14} />{t("CLI 与技能")}</button>
+          </div>
+        </details>
       </div>
     </section>
   );

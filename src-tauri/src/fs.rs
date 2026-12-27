@@ -52,19 +52,32 @@ fn ext_of(path: &str) -> String {
 /// 前端**渲染按钮之前**先问一次：AI 报的成品路径可能压根不存在（它说完就忘、或写错了目录）。
 /// 「点了必失败的按钮比没有按钮更伤」是这个文件里既有的原则，这里只是把它落到办公产物上。
 #[tauri::command]
-pub fn produced_file_info(path: String) -> Result<serde_json::Value, String> {
-    let p = Path::new(&path);
+pub async fn produced_file_info(path: String) -> Result<serde_json::Value, String> {
+    // 慢盘上的 metadata 不能占用处理键盘输入的主线程。
+    tauri::async_runtime::spawn_blocking(move || file_info(&path))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn file_info(path: &str) -> serde_json::Value {
+    let p = Path::new(path);
     let meta = std::fs::metadata(p).ok();
-    let ext = ext_of(&path);
-    Ok(serde_json::json!({
+    let ext = ext_of(path);
+    let modified = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
+    serde_json::json!({
         // `exists` 只算**文件**（历史语义：调用方拿它决定要不要给「打开」按钮）。
         // 目录另给一个字段 —— 终端里的链接现在也认目录了（`demo\SUBMIT-xxx\` 这种），
         // 而目录在这里恒 `exists:false`，不单独说一声，调用方会把它当「找不到」。
         "exists": meta.as_ref().map(|m| m.is_file()).unwrap_or(false),
         "is_dir": meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
         "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+        "modifiedMs": modified,
         "openable": OPENABLE_EXTS.contains(&ext.as_str()),
-    }))
+    })
 }
 
 /// 用系统默认程序打开成品文件（.docx 交给 Word、.pptx 交给 PPT…）。
@@ -118,6 +131,26 @@ pub fn reveal_produced_file(path: String) -> Result<(), String> {
 #[cfg(test)]
 mod openable_tests {
     use super::*;
+
+    #[test]
+    fn async_info_distinguishes_file_directory_and_missing_path() {
+        let inspect = |path: &str| {
+            tauri::async_runtime::block_on(produced_file_info(path.to_owned())).unwrap()
+        };
+        let file = inspect("Cargo.toml");
+        assert_eq!(file["exists"], true);
+        assert_eq!(file["is_dir"], false);
+        assert_eq!(file["openable"], false);
+        assert!(file["size"].as_u64().unwrap() > 0);
+        assert!(file["modifiedMs"].is_u64());
+        let dir = inspect("src");
+        assert_eq!(dir["exists"], false);
+        assert_eq!(dir["is_dir"], true);
+        let missing = inspect("Cargo.toml/demo.docx");
+        assert_eq!(missing["exists"], false);
+        assert_eq!(missing["size"], 0);
+        assert!(missing["modifiedMs"].is_null());
+    }
 
     /// 白名单绝不能放进可执行/脚本类 —— 那条路径是 AI 说出来的，放进去等于给它一条
     /// 「让客户点一下就替我执行」的通道。这条用例就是拿来挡「顺手加个 .exe 方便测试」的。

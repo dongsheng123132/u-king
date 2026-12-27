@@ -12,7 +12,7 @@
 //!   （这个错从水电表第一天起就在，2026-08-16 加逐条流水时才露馅：聚合只给总数，
 //!   看不出里面有重复。见 `Scan::seen_requests`。）
 //! - **Codex CLI**：`~/.codex/sessions/**/rollout-*.jsonl`，`event_msg` 的 `token_count` 事件带
-//!   `info.last_token_usage`（**每轮增量**，按增量累加=会话总量，不能把累计的 total 相加）+ 就近的 model；
+//!   `info.last_token_usage`（每轮增量，输出已含推理），累计值只用于识别同一文件内的重复通知；
 //!   `session_meta` 行上带该会话的 `cwd`。
 //! - **OpenClaw / ClawX**：`~/.openclaw/agents/*/sessions/*.trajectory.jsonl`，`type=="model.completed"`
 //!   的行上**顶层**就有 `ts` / `modelId` / `provider` / `workspaceDir`，`data.usage` =
@@ -447,6 +447,7 @@ fn scan_codex(dir: &Path, cutoff: &Option<SystemTime>, from_date: &str, scan: &m
     walk_recent(dir, cutoff, max_lines, scan, &mut |path, scan| {
         let mut cur_model = String::from("codex");
         let mut cwd = String::new();
+        let mut previous = None;
         for_each_line(path, max_lines, scan, &mut |line, scan| {
             scan.lines += 1;
             // 同 Claude 侧的预筛。Codex 这边要留三类行：token_count 事件（真正计数的）、
@@ -468,17 +469,33 @@ fn scan_codex(dir: &Path, cutoff: &Option<SystemTime>, from_date: &str, scan: &m
             if j.get("payload").and_then(|p| p.get("type")).and_then(|t| t.as_str()) != Some("token_count") {
                 return;
             }
-            let lt = j
-                .get("payload")
-                .and_then(|p| p.get("info"))
-                .and_then(|i| i.get("last_token_usage"));
-            let get = |k: &str| lt.and_then(|l| l.get(k)).and_then(|v| v.as_u64()).unwrap_or(0);
+            let info = &j["payload"]["info"];
+            let lt = &info["last_token_usage"];
+            let get = |k: &str| lt[k].as_u64().unwrap_or(0);
             let input = get("input_tokens");
             let cached = get("cached_input_tokens");
-            let output = get("output_tokens") + get("reasoning_output_tokens");
-            if input + output == 0 {
+            let output = get("output_tokens");
+            let reasoning = get("reasoning_output_tokens");
+            // 推理通常是输出的子项。仅当总量明确证明分列时才另加推理。
+            let total = get("total_tokens");
+            let output = if total.checked_sub(input).and_then(|n| n.checked_sub(output)) == Some(reasoning) {
+                output + reasoning
+            } else {
+                output
+            };
+            if input == 0 && output == 0 {
                 return;
             }
+            // 同一会话可能重复通知最近的用量。必须同时有相同的正累计值和增量，
+            // 不同调用即使用量完全相同也不能合并。无累计值时保留每次记录。
+            let current = info["total_token_usage"]["total_tokens"]
+                .as_u64()
+                .filter(|&n| n > 0)
+                .map(|n| (n, input, cached, output, reasoning, total));
+            if current.is_some() && current == previous {
+                return;
+            }
+            previous = current;
             let Some(epoch) = local_epoch_of(j.get("timestamp").and_then(|t| t.as_str())) else {
                 return;
             };
@@ -1000,6 +1017,41 @@ pub fn price_per_million(model: &str) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_reasoning_and_replayed_usage_are_counted_once() {
+        let dir = std::env::temp_dir().join(format!("uking-demo-codex-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let line = |cumulative: Option<u64>, total: Option<u64>| {
+            serde_json::json!({
+                "timestamp": "2026-01-01T12:00:00Z",
+                "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"total_tokens": cumulative},
+                    "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 30,
+                        "output_tokens": 25, "reasoning_output_tokens": 10, "total_tokens": total}
+                }}
+            }).to_string()
+        };
+        let rows = [
+            line(Some(125), Some(125)),
+            line(Some(125), Some(125)), // 同一份累计值和增量的重复通知
+            line(Some(250), Some(125)), // 用量相同的另一次调用
+            line(Some(385), Some(135)), // 总量明确证明推理分列
+            line(None, None),           // 无累计值不可按用量去重
+            line(None, None),
+        ];
+        let file = dir.join("demo.jsonl");
+        std::fs::write(&file, rows.join("\n")).unwrap();
+        let mut scan = Scan::default();
+        scan_codex(&dir, &None, "1970-01-01", &mut scan, 1000);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        let output: u64 = scan.buckets.values().map(|a| a.output).sum();
+        assert_eq!(output, 25 * 4 + 35);
+        assert_eq!(scan.buckets.values().map(|a| a.count).sum::<u64>(), 5);
+        assert_eq!(scan.buckets.values().map(|a| a.non_cached_input).sum::<u64>(), 350);
+        assert_eq!(scan.buckets.values().map(|a| a.cache_read).sum::<u64>(), 150);
+    }
 
     /// 🔴 **同一次 API 调用被写成多行，只能计一次。**
     ///

@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useI18n } from "../i18n";
 
 export type Stage = "startup" | "tool" | "await" | "stream";
@@ -38,11 +38,12 @@ export type TurnEnd = { kind: string; status?: string; message?: string; stall_s
 export function turnGap(event: TurnEnd, stage: Stage): TurnGap | undefined {
   switch (event.status) {
     case "ok": return undefined;
-    case "timeout": return { status: "timeout", stage, seconds: validCount(event.stall_secs) ? event.stall_secs : undefined };
+    case "timeout": return { status: "timeout", stage, uncertain: event.uncertain, received: event.received,
+      seconds: validCount(event.stall_secs) ? event.stall_secs : undefined };
     case "interrupted":
-    case "cancelled": return { status: "interrupted" };
+    case "cancelled": return { status: "interrupted", uncertain: event.uncertain, received: event.received };
     case "error":
-    case "incomplete": return { status: "incomplete" };
+    case "incomplete": return { status: "incomplete", uncertain: event.uncertain, received: event.received };
     default: return { status: "pending", stage, received: event.received, expected: validCount(event.expected) ? event.expected : undefined,
       uncertain: event.uncertain, [liveGap]: true };
   }
@@ -87,9 +88,10 @@ export function finishTurn<T extends Row>(items: T[], gap?: TurnGap): T[] {
   const i = lastUser(items);
   const row = items[i];
   if (!row || !("gap" in row)) return items;
-  const turnId = row.gap?.turnId;
+  const { turnId, received } = row.gap ?? {};
   const next = [...items];
-  next[i] = { ...row, gap: gap?.status === "pending" ? { ...gap, turnId } : gap,
+  // 失败也保留本轮的核对依据，只有 pending 状态可自动恢复。
+  next[i] = { ...row, gap: gap ? { ...gap, turnId, received: gap.received ?? received } : undefined,
     [ack]: !gap && turnId ? { turnId } : undefined };
   return next;
 }
@@ -194,7 +196,7 @@ export async function invokeTurn(
   else if (!end) reason = "recovered_done";
   else if (outcome.status === "timeout" || outcome.status === "incomplete") reason = outcome.status;
   if (reason) reportDelivery(command, reason, received, expected);
-  if (failure(outcome)) receive(outcome);
+  if (failure(outcome)) receive({ ...outcome, received, uncertain: missing || conflict });
   else if (reason && reason !== "recovered_done") {
     receive({ kind: "done", status: "unconfirmed", received, expected, finalText,
       uncertain: missing || conflict || reason === "incomplete" || reason === "unknown_status" });
@@ -204,14 +206,34 @@ export async function invokeTurn(
 
 const reportedPending = new WeakSet<TurnGap>();
 
+// 回执和文件信息均只读。到时返回未知，迟到的结果不会覆盖本轮判断。
+export async function readForReview<T>(request: Promise<T>): Promise<T | null> {
+  let timer: number | undefined;
+  try {
+    return await Promise.race([request, new Promise<null>(resolve => {
+      timer = window.setTimeout(() => resolve(null), 4000);
+    })]);
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function readReceipt(taskId: string, engine: Engine, turnId: string) {
+  return readForReview(invoke<Receipt | null>("agent_turn_receipt", { taskId, engine, turnId }));
+}
+
 /** 只读本地回执。核对和续做按钮只填写可编辑的草稿，不附加原任务、命令或图片。 */
-export function TurnRecovery({ gap, draft, engine = "chat", taskId, restore, hasOutput, hasOpenTools }: {
+export function TurnRecovery({ gap, draft, engine = "chat", taskId, restore, hasOutput, hasOpenTools, files }: {
+  files: ReactNode;
   gap?: TurnGap; draft?: (text: string) => void; engine?: Engine; taskId: string;
   restore: (gap: TurnGap, end: TurnEnd) => void; hasOutput: boolean; hasOpenTools: boolean;
 }) {
   const { t } = useI18n();
   const [attempt, setAttempt] = useState(0);
   const [checking, setChecking] = useState(false);
+  const [expanded, setExpanded] = useState<TurnGap>();
   const canCheck = gap?.status === "pending" && !!gap.turnId && !gap.uncertain;
   useEffect(() => {
     if (gap?.status !== "pending" || gap.uncertain) return;
@@ -224,7 +246,7 @@ export function TurnRecovery({ gap, draft, engine = "chat", taskId, restore, has
     if (!gap.turnId) { if (!gap.stage) report(); return; }
     let alive = true;
     setChecking(true);
-    void invoke<Receipt | null>("agent_turn_receipt", { taskId, engine, turnId: gap.turnId }).catch(() => null).then((r) => {
+    void readReceipt(taskId, engine, gap.turnId).then((r) => {
       if (!alive) return;
       setChecking(false);
       if (!r || !validCount(r.events) || r.done?.kind !== "done" || (!failure(r.done) && r.done.status !== "ok")) {
@@ -238,11 +260,12 @@ export function TurnRecovery({ gap, draft, engine = "chat", taskId, restore, has
       if (!complete && !failure(r.done)) {
         reportDelivery(command, gap.received === r.events ? "incomplete" : "missing_events", gap.received, r.events);
       }
-      restore(gap, end);
+      restore(gap, failure(end) && r.events !== gap.received ? { ...end, uncertain: true } : end);
     });
     return () => { alive = false; };
   }, [gap, engine, taskId, restore, attempt, hasOutput, hasOpenTools]);
   if (!gap) return null;
+  const open = expanded === gap;
   const label = gap.status === "timeout"
     ? gap.stage === "startup" ? t("上轮在启动时超时")
       : gap.stage === "tool" ? t("上轮在使用工具时超时")
@@ -254,25 +277,76 @@ export function TurnRecovery({ gap, draft, engine = "chat", taskId, restore, has
     <div data-testid="turn-recovery" role="status" className="rounded-lg border border-warning-500/25 bg-warning-500/[0.06] px-3 py-2 text-[12px] text-ink-2">
       <div className="flex flex-wrap items-center justify-between gap-1">
         <strong className="font-medium text-ink-1">{label}</strong>
+        <button type="button" data-testid="review-turn" aria-expanded={open}
+          className="rounded-md bg-accent/10 px-3 py-1.5 font-medium text-accent hover:bg-accent/20"
+          onClick={() => setExpanded(open ? undefined : gap)}>
+          {open ? t("收起核对结果") : t("查看本轮结果")}
+        </button>
+      </div>
+      {gap.seconds && gap.seconds > 0 ? t("已等待 {seconds} 秒，没有新进展。", { seconds: gap.seconds }) + " " : null}
+      {t("本地核对不调用模型，不重跑任务。")}
+      {open && <TurnReview gap={gap} taskId={taskId} engine={engine} hasOpenTools={hasOpenTools}
+          hasOutput={hasOutput} files={files} draft={draft}>
         {canCheck && <button type="button" data-testid="check-receipt" disabled={checking}
           className="font-medium text-accent hover:underline" onClick={() => setAttempt(n => n + 1)}>
           {checking ? t("正在核对本地回执…") : t("再次核对本地回执")}
         </button>}
-        {draft && (
-          <div className="flex flex-wrap gap-3">
+      </TurnReview>}
+    </div>
+  );
+}
+
+// 只展示核对结果，不改写结束状态、不确认清除回执、不重发。
+function TurnReview({ gap, taskId, engine, hasOpenTools, hasOutput, draft, files, children }: {
+  gap: TurnGap; taskId: string; engine: Engine; hasOpenTools: boolean; hasOutput: boolean;
+  draft?: (text: string) => void; files: ReactNode; children: ReactNode;
+}) {
+  const { t } = useI18n();
+  const panel = useRef<HTMLDivElement>(null);
+  const read = !gap.uncertain && gap.status !== "pending" && validCount(gap.received) && gap.turnId;
+  const [receipt, setReceipt] = useState<"checking" | "missing" | "conflict" | "matched">(read ? "checking" : "missing");
+  useEffect(() => {
+    panel.current?.scrollIntoView({ block: "nearest" });
+    if (!read) return;
+    let active = true;
+    void readReceipt(taskId, engine, read).then(r => {
+      if (!active) return;
+      if (!r || !validCount(r.events) || r.done?.kind !== "done") {
+        setReceipt("missing");
+        return;
+      }
+      const end = turnGap(r.done, gap.stage ?? "await");
+      setReceipt(end?.status === gap.status && r.events === gap.received ? "matched" : "conflict");
+    });
+    return () => { active = false; };
+  }, [gap, taskId, engine, read]);
+  const conflict = gap.uncertain || receipt === "conflict";
+  const canResume = hasOutput && !conflict && !hasOpenTools && receipt === "matched";
+  return (
+    <div ref={panel} data-testid="turn-review" className="mt-2 space-y-2 border-t border-ink-5/30 pt-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <strong>{conflict ? t("记录有缺失或冲突，无法确认结果。")
+          : hasOpenTools ? t("工具未返回完整结果，请先核对原文件。")
+          : receipt === "checking" ? t("正在核对本地回执…")
+          : receipt === "matched" ? t("回执与本轮状态一致，任务未确认完成。")
+          : hasOutput ? t("有部分输出，尚未确认完成。") : t("暂无可确认的结果。")}</strong>
+        {children}
+      </div>
+      {files}
+      <p className="text-ink-3">{t("本轮实扣未确认。起草不会发送，发送后可能计费。")}</p>
+      {draft && receipt !== "checking" && <div className="flex flex-wrap gap-3">
+          {!canResume ? (
             <button type="button" data-testid="draft-progress-check" className="font-medium text-accent hover:underline"
               onClick={() => draft(t("请只根据已有信息说明上次的进展和待确认事项。不要运行命令、修改文件或重复操作。如果缺少上下文，请先问我。"))}>
               {t("起草进度核对")}
             </button>
+          ) : (
             <button type="button" data-testid="draft-resume" className="font-medium text-accent hover:underline"
               onClick={() => draft(t("请先核对上轮进度和已有文件，只继续未完成的部分。不要重复已执行的操作。若上下文不足、结果不确定，或需要覆盖文件、发送内容、付款或删除，请先停下来问我。"))}>
               {t("起草续做请求")}
             </button>
-          </div>
-        )}
-      </div>
-      {gap.seconds && gap.seconds > 0 ? t("已等待 {seconds} 秒，没有新进展。", { seconds: gap.seconds }) + " " : null}
-      {t("请先核对上面的回复和文件，避免重复操作。")}
+          )}
+        </div>}
     </div>
   );
 }
