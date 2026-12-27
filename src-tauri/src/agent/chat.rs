@@ -1396,8 +1396,8 @@ fn exec_uking_action(task_id: &str, args: &Value, mode: &str, headless: bool, em
         .unwrap_or("")
         .trim()
         .to_string();
-    if action_id == crate::actions::CREATOR_VIDEO_SUBMIT {
-        return "图片和视频生成请由用户进入独立的 AI 创作页面操作。".into();
+    if matches!(action_id.as_str(), crate::actions::CREATOR_VIDEO_SUBMIT | crate::actions::CREATOR_MUSIC_SUBMIT) {
+        return "图片、歌曲和视频生成请由用户进入独立的 AI 创作页面操作。".into();
     }
     // 空 / list / help → 返回活的动作清单（读动作表，不硬编码，动作表会自己长大）。
     if action_id.is_empty() || action_id == "list" || action_id == "help" {
@@ -1498,7 +1498,7 @@ fn uking_action_manifest() -> String {
     let specs = crate::actions::list();
     let mut out = format!("U-King 可调动作（{} 个）：\n", specs.len());
     for a in &specs {
-        if a.id == crate::actions::CREATOR_VIDEO_SUBMIT { continue; }
+        if matches!(a.id.as_str(), crate::actions::CREATOR_VIDEO_SUBMIT | crate::actions::CREATOR_MUSIC_SUBMIT) { continue; }
         let flag = if a.confirmation == "required" { "【写·需确认】" } else { "【读】" };
         out.push_str(&format!("{flag} {} —— {}\n", a.id, a.description));
         if let Some(fields) = a.input_schema.as_ref().and_then(|s| s["properties"].as_object()) {
@@ -2100,6 +2100,9 @@ mod tests {
         assert!(!tools.contains("generate_video"));
         assert!(tools.contains("uking_action"));
         assert!(!uking_action_manifest().contains(crate::actions::CREATOR_VIDEO_SUBMIT));
+        assert!(!uking_action_manifest().contains(crate::actions::CREATOR_MUSIC_SUBMIT));
+        let music = json!({"action_id": crate::actions::CREATOR_MUSIC_SUBMIT, "input": {"confirm": true}});
+        assert!(exec_uking_action("demo", &music, "full", false, &|_| {}).contains("AI 创作"));
         let (a_tx, a_rx) = std::sync::mpsc::channel();
         let (b_tx, b_rx) = std::sync::mpsc::channel();
         approvals().lock().unwrap().insert("demo-a-99".into(), ("demo-a".into(), a_tx));

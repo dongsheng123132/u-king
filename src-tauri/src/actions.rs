@@ -88,6 +88,18 @@ const ERR_RULES: &[(&str, &str, Blame, bool)] = &[
     ("target_conflict:", "target_conflict", Blame::User, false),
     ("invalid_target:", "invalid_target", Blame::User, false),
     ("credential_unavailable:", "credential_unavailable", Blame::User, false),
+    // 已有任务号，切勿自动重新生成。用户可在核对钱包后按号取回。
+    ("music_not_delivered:", "music_not_delivered", Blame::User, false),
+    ("无法确认歌曲任务的结果", "music_order_unknown", Blame::Upstream, false),
+    ("本地任务单不完整，已暂停提交", "music_order_unknown", Blame::User, false),
+    ("已有歌曲任务正在处理", "refused", Blame::User, false),
+    ("请先核对设备钱包的可用余额", "insufficient_balance", Blame::User, false),
+    ("当前设备钱包尚未开通歌曲生成权限", "model_not_allowed", Blame::User, false),
+    ("请检查歌曲描述", "invalid_input", Blame::User, false),
+    ("取回歌曲时只需填写有效的原任务号", "invalid_input", Blame::User, false),
+    ("请填写 1 到 2000 字的歌曲描述", "invalid_input", Blame::User, false),
+    ("请在设备钱包中检查绑定状态和余额", "credential_unavailable", Blame::User, false),
+    ("需要 Node.js 20 或更高版本", "not_installed", Blame::User, false),
     // 状态被别人改过 —— 重新读一次再来是**对的**处置，所以可重试。
     // It follows `target_conflict:` because that exact environment diagnosis
     // contains the generic `conflict:` substring and must not become a bug.
@@ -287,6 +299,8 @@ fn audit(line: &str) {
 /// 给人看的下一步。空字符串表示没有比 message 更有用的话可说。
 fn hint_for(code: &str) -> &'static str {
     match code {
+        "music_order_unknown" => "先核对订单和钱包账单，勿自动重提。已有任务号时仅按号取回。",
+        "music_not_delivered" => "保留原任务号，用 task_id 取回歌曲，勿重新生成。",
         "insufficient_balance" => "让客户充值后重试，别当 bug 上报",
         "unauthorized" => "Key 无效或没配 —— 去「AI 设置」重新应用一次驱动",
         "model_not_allowed" => "这个 token 没开这个模型的白名单，服务端加一下",
@@ -388,6 +402,8 @@ pub const CREATOR_IMAGE_RETRY_DOWNLOAD: &str = "runtime.creator.image.retry_down
 /// 单段视频生成的唯一提交入口。ActionParity execution id 会落为上游扣费幂等键；
 /// GUI、CLI、MCP 与 AI 工具重放同一请求时必须取回原任务，而不是再次收费。
 pub const CREATOR_VIDEO_SUBMIT: &str = "runtime.creator.video.submit";
+/// 同一钱包和请求复用歌曲任务单。结果不明时禁止再次下单。
+pub const CREATOR_MUSIC_SUBMIT: &str = "runtime.creator.music.submit";
 
 /// `manifest().state.queries` 用：全部只读查询动作。加动作时别忘了这里 ——
 /// 影核清单里少一个，远端影子就看不见它。

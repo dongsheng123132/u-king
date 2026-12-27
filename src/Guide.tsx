@@ -46,7 +46,7 @@ function buildConfigBlob(): string {
     `对话模型包括 ${XIAPAN_MODELS.flatMap((g) => g.items.map((m) => m.id)).join("、")}`,
     `图片模型包括 ${IMAGE_MODELS.map((m) => m.id).join("、")}`,
     `视频模型包括 ${VIDEO_MODELS.map((m) => m.id).join("、")}`,
-    "做歌、配乐、作图或生成视频，可在 U-King 的「AI 创作 → 音乐与技能」里安装 uking-aigc。",
+    "做歌可直接用「AI 创作 → AI 歌曲」。要安装 uking-aigc，请进入「AI 创作 → CLI 与技能」。",
     "仅给出配置说明。提交付费生成请求前先征得我的同意。",
   ].join("\n");
 }

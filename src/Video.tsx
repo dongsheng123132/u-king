@@ -18,6 +18,7 @@ import type { DeviceKey } from "./lib/types";
 import { VIDEO_MODELS } from "./lib/models";
 import { CopyKey } from "./components/CopyKey";
 import { classifyError } from "./lib/errorKind";
+import { askConfirm } from "./lib/confirm";
 import { ModelMenu } from "./components/ModelMenu";
 import { useI18n } from "./i18n";
 
@@ -39,7 +40,9 @@ type VideoItem = {
 /* ---------------- 模块级 store（进行中状态 + 草稿，历史以磁盘为准） ---------------- */
 
 const videoState: {
+  confirming: boolean;
   busy: boolean;
+  items: VideoItem[];
   pendingPrompt: string;
   pendingRef: string | null;
   progress: string;
@@ -47,7 +50,9 @@ const videoState: {
   model: string;
   ref: string | null;
 } = {
+  confirming: false,
   busy: false,
+  items: [],
   pendingPrompt: "",
   pendingRef: null,
   progress: "",
@@ -57,6 +62,24 @@ const videoState: {
 };
 const listeners = new Set<() => void>();
 const notify = () => listeners.forEach((f) => f());
+const resuming = new Set<number>();
+
+// 挂载和生成完成可能交错。让当前页面也能收到上一页发起的任务结果，旧读请求不能覆盖新记录。
+let historyRead = 0;
+async function reloadHistory() {
+  const read = ++historyRead;
+  const items = await invoke<VideoItem[]>("list_video_history");
+  if (read === historyRead) {
+    videoState.items = items;
+    notify();
+  }
+  return items;
+}
+
+function videoPrice(price: number | undefined, t: TFn) {
+  return price == null ? t("价格以服务器实际扣费为准。")
+    : t("预估约 ¥{price} / 5 秒（按 480p，实扣以服务器为准）", { price: price.toFixed(1) });
+}
 
 /** File → data URL（首帧图，后端归一成 image_url）。 */
 function fileToDataUrl(file: File): Promise<string> {
@@ -112,11 +135,11 @@ async function setRefFromPaths(paths: string[], onToast: (s: string) => void, t:
   applyRef(url, onToast, t);
 }
 
-/** 提交一次视频生成：后端跑完全程（提交→轮询→下载），完成后回调 reload 历史。
+/** 提交一次视频生成：后端跑完全程（提交→轮询→下载），完成后刷新历史。
  *  成功时把新记录 id 传给 onDone —— 调用方拿它自动加载播放器（测试报告 #003：
  *  等了 1～3 分钟出的片还要再点一下「播放」才看得到，等于白等）。 */
-async function runGenerate(onToast: (s: string) => void, onDone: (id?: number) => void, t: TFn) {
-  if (videoState.busy) return;
+async function runGenerate(onToast: (s: string) => void, onDone: (id: number) => void, t: TFn) {
+  if (videoState.busy || videoState.confirming) return;
   const prompt = videoState.prompt.trim();
   if (!prompt) {
     onToast(t("请先输入要生成的视频画面"));
@@ -135,6 +158,16 @@ async function runGenerate(onToast: (s: string) => void, onDone: (id?: number) =
       }
     }
   }
+  const selected = VIDEO_MODELS.find(m => m.id === model);
+  const fee = t("本次使用 {model}，将从虾盘云钱包扣费。", { model: selected?.label ?? model });
+  videoState.confirming = true;
+  notify();
+  const confirmed = await askConfirm(`${fee}\n${videoPrice(selected?.price5s, t)}\n\n${prompt}`, t("确认付费生成视频？"));
+  videoState.confirming = false;
+  if (confirmed !== true || videoState.model !== model || videoState.ref !== ref || videoState.prompt.trim() !== prompt) {
+    notify();
+    return;
+  }
   videoState.busy = true;
   videoState.pendingPrompt = prompt;
   videoState.pendingRef = ref;
@@ -147,12 +180,12 @@ async function runGenerate(onToast: (s: string) => void, onDone: (id?: number) =
   let doneId: number | undefined;
   try {
     doneId = await invoke<number>("generate_video", { prompt, model, image: ref });
-    onToast(t("视频生成完成"));
   } catch (e) {
     const msg = String(e);
     // 余额/Key/网络/服务端过载/安全审核都不是 bug —— 判据见 lib/errorKind.ts（与作图共用一份）。
     const { actionable, hint } = classifyError(msg);
-    onToast(actionable ? (hint ? t(hint) : msg) : t("视频生成失败：") + msg);
+    const timeout = /超时|timeout|timed out/i.test(msg);
+    onToast(timeout ? t("视频请求超时，请先核对原任务，勿重复提交。") : actionable ? (hint ? t(hint) : msg) : t("视频生成失败：") + msg);
     if (!actionable) {
       invoke("report_bug", {
         kind: ref ? "image_video_failed" : "video_failed",
@@ -162,12 +195,22 @@ async function runGenerate(onToast: (s: string) => void, onDone: (id?: number) =
       }).catch(() => {});
     }
   } finally {
+    const list = await reloadHistory().catch(() => videoState.items);
+    // 提交未成功时保留输入。已有任务的超时、下载中断走原任务续查，不回填为新订单。
+    if (doneId == null && !videoState.prompt && !videoState.ref && videoState.model === model &&
+        !list.some(it => it.prompt === prompt && it.model === model && (it.status === "running" || it.status === "ready"))) {
+      videoState.prompt = prompt;
+      videoState.ref = ref;
+    }
     videoState.busy = false;
     videoState.pendingPrompt = "";
     videoState.pendingRef = null;
     videoState.progress = "";
     notify();
-    onDone(doneId);
+    if (doneId != null && list.some(it => it.id === doneId && it.have_video)) {
+      onDone(doneId);
+      onToast(t("视频生成完成"));
+    }
   }
 }
 
@@ -188,7 +231,6 @@ export function Video({
   const { t } = useI18n();
   const [, force] = useState(0);
   const reRef = useRef(() => force((n) => n + 1));
-  const [items, setItems] = useState<VideoItem[]>([]);
   const [players, setPlayers] = useState<Record<number, string>>({}); // id → asset URL（点播放/生成完自动加载）
   // 只给「最新加载的这条」autoPlay —— 老的 <video> 改这个 prop 不会打断已在播的
   const [autoId, setAutoId] = useState<number | null>(null);
@@ -197,34 +239,20 @@ export function Video({
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
-  const resumedRef = useRef(false);
-
-  const reloadHistory = () =>
-    invoke<VideoItem[]>("list_video_history")
-      .then((list) => {
-        setItems(list);
-        // 首次加载：把还在 running 的记录自动续跑（app 重开后接着轮询/下载）
-        if (!resumedRef.current) {
-          resumedRef.current = true;
-          list
-            .filter((it) => it.status === "running" || it.status === "ready")
-            .forEach((it) =>
-              invoke("resume_video", { id: it.id })
-                .then(() => void autoLoad(it.id)) // 续跑出的片同样自动加载（#003）
-                .catch(() => {})
-                .finally(() => void reloadHistory())
-            );
-        }
-      })
-      .catch(() => {});
 
   useEffect(() => {
     const f = reRef.current;
     listeners.add(f);
-    void reloadHistory();
+    if (!videoState.busy) void reloadHistory().then(list => {
+      if (!listeners.has(f) || videoState.busy || list !== videoState.items) return;
+      for (const it of list) {
+        if (it.status === "running" || it.status === "ready") void retryExisting(it.id, true);
+      }
+    }).catch(e => onToast(String(e)));
     // 进度事件：更新进行中文案
     const un = listen<{ id: number; phase: string; progress: string }>("uking:video_progress", (e) => {
       const p = e.payload;
+      if (!videoState.busy || resuming.has(p.id)) return;
       const pct = p.progress || "";
       videoState.progress = p.phase === "running" ? t("生成中 {pct}", { pct }) : pct;
       notify();
@@ -235,12 +263,20 @@ export function Video({
     };
   }, []);
 
-  const { busy, pendingPrompt, pendingRef, progress, prompt, model, ref } = videoState;
+  const { busy, confirming, items, pendingPrompt, pendingRef, progress, prompt, model, ref } = videoState;
   const selectedModel = VIDEO_MODELS.find((item) => item.id === model);
+
+  // 启动恢复可能已由后台接管。只读本地记录，避免重复发起网络查询。
+  const waiting = !busy && items.some(it => it.status === "running" && !it.error && !resuming.has(it.id));
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setInterval(() => void reloadHistory().catch(() => {}), 5000);
+    return () => clearInterval(timer);
+  }, [waiting]);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
-  }, [items, busy]);
+  }, [items.length, busy]);
 
   const ordered = [...items].reverse();
 
@@ -273,15 +309,7 @@ export function Video({
     }
   };
 
-  const onSubmit = () =>
-    void runGenerate(
-      onToast,
-      (id) => {
-        void reloadHistory();
-        if (id != null) void autoLoad(id);
-      },
-      t,
-    );
+  const onSubmit = () => void runGenerate(onToast, autoLoad, t);
 
   // 另存为：后端原生「保存」对话框 + 拷磁盘 mp4（不依赖 <a download>）
   const exportVideo = async (id: number) => {
@@ -293,16 +321,27 @@ export function Video({
     }
   };
 
-  const retryExisting = async (id: number) => {
-    onToast(t("正在继续原任务，只重试查询和下载，不会重新生成或扣费"));
+  const retryExisting = async (id: number, automatic = false) => {
+    if (resuming.has(id)) return;
+    resuming.add(id);
+    notify();
+    if (!automatic) onToast(t("正在继续原任务，只重试查询和下载，不会重新生成或扣费"));
     try {
       await invoke("resume_video", { id });
-      await reloadHistory();
+      // 后端已有轮询者时会立即返回同一 id，只有磁盘记录能证明已交付。
+      const list = await reloadHistory();
+      if (!list.some(it => it.id === id && it.have_video)) {
+        if (!automatic) onToast(t("任务仍在处理中，请稍后查看。"));
+        return;
+      }
       await autoLoad(id);
-      onToast(t("视频已恢复并下载完成"));
+      if (!automatic) onToast(t("视频已恢复并下载完成"));
     } catch (e) {
-      await reloadHistory();
-      onToast(t("原任务暂时还没下载下来：") + String(e));
+      await reloadHistory().catch(() => {});
+      if (!automatic) onToast(t("原任务暂时还没下载下来：") + String(e));
+    } finally {
+      resuming.delete(id);
+      notify();
     }
   };
 
@@ -335,11 +374,15 @@ export function Video({
           {deviceKey?.key && <CopyKey apiKey={deviceKey.key} onToast={onToast} />}
           {items.length > 0 && (
             <button
+              disabled={busy || confirming || waiting || resuming.size > 0}
               onClick={async () => {
-                await invoke("clear_video_history").catch(() => {});
-                setPlayers({});
-                await reloadHistory();
-                onToast(t("已清空视频记录"));
+                if (!await askConfirm(t("将删除全部视频记录和本机视频文件，确定清空？"))) return;
+                try {
+                  await invoke("clear_video_history");
+                  setPlayers({});
+                  await reloadHistory();
+                  onToast(t("已清空视频记录"));
+                } catch (e) { onToast(String(e)); }
               }}
               className="inline-flex items-center gap-1 px-2.5 h-8 rounded-lg border border-white/[0.10] text-ink-4 text-[11px] hover:text-ink-1 hover:bg-white/[0.04]"
             >
@@ -361,7 +404,7 @@ export function Video({
           <div className="h-full grid place-items-center text-center">
             <div>
               <Clapperboard size={30} className="text-accent mx-auto mb-3 opacity-70" />
-              <p className="text-[14px] text-ink-1 mb-1">{t("描述你想要的视频画面，回车即生成")}</p>
+              <p className="text-[14px] text-ink-1 mb-1">{t("描述想要的画面，回车后确认费用")}</p>
               <p className="text-[12px] text-ink-4">{t("例如：一只橘猫宇航员在月球上慢跑，电影感，星空背景")}</p>
               <p className="text-[12px] text-ink-5 mt-2">{t("视频较慢，出片约 1～3 分钟，切走也不中断")}</p>
             </div>
@@ -406,22 +449,19 @@ export function Video({
                     <Download size={12} /> {t("下载")}
                   </button>
                 </div>
-              ) : it.status === "running" ? (
-                <div className="rounded-2xl rounded-bl-sm bg-bg-2 border border-white/[0.06] px-4 py-3 flex items-center gap-2 text-[12px] text-ink-3">
-                  <Loader2 size={15} className="text-accent animate-spin" />
-                  {t("生成中…（重开后已自动续跑，约 1～3 分钟）")}
-                </div>
-              ) : it.status === "ready" ? (
+              ) : it.status === "running" || it.status === "ready" || (it.status === "done" && it.task_id) ? (
                 <div className="max-w-[78%] rounded-2xl rounded-bl-sm bg-warning-500/[0.08] border border-warning-500/25 px-3.5 py-3 space-y-2 text-[11.5px] text-ink-2">
                   <div className="flex items-start gap-2 leading-snug">
-                    <Download size={14} className="shrink-0 mt-0.5 text-warning-400" />
-                    <span>{it.error || t("视频已经生成，正在等待下载到本机")}</span>
+                    {resuming.has(it.id) && <Loader2 size={14} className="shrink-0 animate-spin text-accent" />}
+                    <span>{it.error || (it.status === "running" ? t("生成中…") : t("视频已经生成，正在等待下载到本机"))}</span>
                   </div>
+                  <div className="select-text break-all">{t("任务号")} · {it.task_id}</div>
                   <button
+                    disabled={resuming.has(it.id)}
                     onClick={() => void retryExisting(it.id)}
-                    className="inline-flex items-center gap-1.5 px-3 h-7 rounded-lg border border-warning-500/30 text-warning-700 dark:text-warning-400 hover:bg-warning-500/[0.08]"
+                    className="inline-flex items-center gap-1.5 px-3 h-7 rounded-lg border border-warning-500/30 text-warning-700 dark:text-warning-400 hover:bg-warning-500/[0.08] disabled:opacity-50"
                   >
-                    <RotateCcw size={12} /> {t("重试下载（不重新扣费）")}
+                    <RotateCcw size={12} /> {it.status === "running" ? t("继续查询") : t("重试下载（不重新扣费）")}
                   </button>
                 </div>
               ) : (
@@ -534,8 +574,8 @@ export function Video({
             }}
             placeholder={
               ref
-                ? t("描述首帧怎么动（回车生成图生视频）")
-                : t("描述要生成的视频画面，回车即生成（可拖/粘贴首帧图）")
+                ? t("描述首帧怎么动")
+                : t("描述要生成的视频画面（可拖入或粘贴首帧图）")
             }
             rows={1}
             // 可拖高（测试报告 #004）。这个框没有自动长高逻辑，所以放开 resize-y 就够，
@@ -552,15 +592,11 @@ export function Video({
             }}
             title={t("视频模型（看优缺点自己选）")}
           />
-          {selectedModel?.price5s != null && (
-            <span className="text-[11px] text-ink-4 shrink-0">
-              {t("预估约 ¥{price} / 5 秒（按 480p，实扣以服务器为准）", { price: selectedModel.price5s.toFixed(1) })}
-            </span>
-          )}
+          <span className="text-[11px] text-ink-4">{videoPrice(selectedModel?.price5s, t)}</span>
           <button
             data-action-id="runtime.creator.video.submit"
             onClick={onSubmit}
-            disabled={busy}
+            disabled={busy || confirming}
             className="inline-flex items-center gap-1.5 px-4 h-9 rounded-lg bg-accent text-white text-[13px] font-semibold hover:bg-accent-600 disabled:opacity-50 shrink-0"
           >
             {busy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}

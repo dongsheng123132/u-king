@@ -19,24 +19,25 @@ const FALLBACK_RECHARGE_URL = "https://u-claw.org.cn/recharge";
  *  ③ 后端 open_recharge —— Rust 侧再调一次系统浏览器(opener)，仍唤不起才开 webview 子窗口兜底
  *     （⚠️ 支付宝收银台在内嵌 webview 里付不掉，故 webview 已降为最后退路，仅保人工充值入口可见）。
  */
-export async function openRecharge(url?: string | null): Promise<void> {
+export async function openRecharge(url?: string | null): Promise<boolean> {
   const target = url && url.trim() ? url : FALLBACK_RECHARGE_URL;
   try {
     await openUrl(target);
-    return;
-  } catch (e) {
-    console.warn("[recharge] opener 打开失败，改试 shell", e);
+    return true;
+  } catch {
+    console.warn("[recharge] opener 打开失败，改试 shell");
   }
   try {
     await shellOpen(target);
-    return;
-  } catch (e) {
-    console.warn("[recharge] shell 打开失败，改试 webview 兜底", e);
+    return true;
+  } catch {
+    console.warn("[recharge] shell 打开失败，改试 webview 兜底");
   }
   try {
     await invoke("open_recharge", { url: target });
-    return;
-  } catch (e) {
-    console.error("[recharge] 三条路都失败，充值页打不开：", target, e);
+    return true;
+  } catch {
+    // URL 和浏览器异常可能包含钱包密钥。
+    return false;
   }
 }

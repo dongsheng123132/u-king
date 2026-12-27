@@ -40,6 +40,35 @@ shasum -a 256 -c SHA256SUMS    # macOS
 
 打开 U-King 后，按向导选择要安装的工具和模型供应商即可。已有 Node、CLI 或配置不会被静默删除；安装失败会给出过程反馈并尝试修复。
 
+### 虾盘云新手入口
+
+| 想做什么 | 从首页开始 |
+| --- | --- |
+| 直接问 AI | 选 **GPT-6.3 Astra** 或 **Gemini 4 Neon** 打开空白对话。无需安装 CLI，发送后按用量计费。旗舰模型费用较高，日常问答可选 DeepSeek。 |
+| 用 Codex 编程 | 点 **安装或配置 Codex CLI · Astra 6.3**。已装可跳过安装。按提示选择钱包或自己的 Key。确认后会发一条计费测试消息，收到有效回复才替换 Codex 配置。CLI 与桌面版共用配置。 |
+| 充值 | 在 **虾盘云钱包** 核对钱包和余额，点 **充值**。付款后返回应用刷新余额。查询失败时请先重新查询，避免重复付款。 |
+| 做歌曲、视频 | 点 **做歌曲** 或 **做视频**，输入一句描述，确认费用后提交。保留任务号，下载中断时点 **继续查询** 或 **重试下载**。不确定是否下单时先核对账单。 |
+| 找人帮忙 | 点 **技术支持与反馈**，写下操作步骤和报错，可留邮箱或微信号。日志和截图可分别勾选。请先遮挡截图里的隐私信息。 |
+
+**CLI 与技能** 页面提供可复制命令。在 U-King 可执行文件所在目录，把 `{"prompt":"夏日海边"}` 存为 UTF-8 的 `request.json`。按实际文件名调整程序名。以下命令默认拒绝执行，只给确认要付费的那条命令追加 `--yes`。
+
+```bash
+./u-king-mini action run runtime.creator.music.submit --input-file request.json --json --no-input
+./u-king-mini action run runtime.creator.video.submit --input-file request.json --json --no-input
+```
+
+歌曲需要 Node.js 20 或更高版本，可在歌曲页按提示安装。相同钱包和描述优先复用本机任务单。取回已有歌曲时，将请求内容**整体换成** `{"task_id":"原任务号"}`，再给歌曲命令追加 `--yes`，只取回原任务。视频中断请在视频页继续查询。
+
+**预览参数和制作配乐**。先安装或导出创作技能包，在包含 `scripts` 的技能目录打开终端，推荐使用 Node.js 22。以下命令只预览请求，不会生成或扣费。
+
+```bash
+node scripts/gen-music.mjs --prompt "夏日海边，中文流行" --dry-run --json
+node scripts/gen-bgm.mjs --prompt "轻柔钢琴" --dry-run --json
+node scripts/gen-video.mjs --prompt "海边日出，镜头缓缓向前" --dry-run --json
+```
+
+确认付费后再去掉 `--dry-run`。取回已有任务时使用原钱包和同一脚本，例如 `node scripts/gen-music.mjs --task-id TASK_ID --json`，将 `TASK_ID` 替换为原任务号。请勿把密钥粘贴到命令或反馈里。
+
 ## 能做什么
 
 | 场景 | U-King 提供的能力 |

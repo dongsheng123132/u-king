@@ -95,7 +95,7 @@ function loadDraft(): Draft {
 }
 
 export function Feedback({ version, onToast }: { version?: string; onToast: (s: string) => void }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const draft0 = useRef(loadDraft()).current;
   const [message, setMessage] = useState(draft0.message);
   const [shots, setShots] = useState<Shot[]>(draft0.shots.map((path) => ({ path })));
@@ -591,7 +591,7 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
             {t("运行网页脚本会下载协助程序，允许远端在你的电脑上执行命令和读取文件。请先核实支持人员身份，确认操作范围后再决定是否开启。")}
           </p>
           <button
-            onClick={() => void openOfficialPage("https://www.u-claw.org.cn/agent.html", onToast)}
+            onClick={() => void openOfficialPage(`https://www.u-claw.org.cn/agent.html?lang=${lang}`, onToast)}
             className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg border border-accent/40 text-accent text-[13px] font-medium hover:bg-accent/[0.10]"
           >
             <ExternalLink size={14} /> {t("打开远程协助说明")}

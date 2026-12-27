@@ -67,6 +67,7 @@ export function ToolAppView({
   onOpenDshDesktop,
   onToast,
   onGoManage,
+  onFeedback,
   onManageProviders,
   onRefreshDriver,
 }: {
@@ -77,6 +78,7 @@ export function ToolAppView({
   onOpenDshDesktop: () => Promise<boolean>;
   onToast: (s: string) => void;
   onGoManage: () => void;
+  onFeedback: () => void;
   onManageProviders: (editId?: string, tool?: string) => void;
   onRefreshDriver: () => void;
 }) {
@@ -588,7 +590,7 @@ export function ToolAppView({
               )}
               {launchPlan && launchPlan.status !== "ready" && !dshDesktop ? (
                 <div className="w-full max-w-[440px]">
-                  <LaunchBlocked plan={launchPlan} onInstall={onGoManage} />
+                  <LaunchBlocked plan={launchPlan} onInstall={onGoManage} onFeedback={onFeedback} />
                 </div>
               ) : dshDesktop ? (
                 <button

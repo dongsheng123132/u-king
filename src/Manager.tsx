@@ -52,7 +52,7 @@ import { ProviderLogo } from "./components/ProviderLogo";
 import { resolveProviderPresentation } from "./lib/providerPresentation";
 import { CustomProviderModal, IPT, TOOL_LABELS, type TestResult } from "./components/CustomProviderModal";
 import type { ProviderPreset } from "./Wizard";
-import { type ModelGroup, priceyModelHint, codexProtocolHint } from "./lib/models";
+import { type ModelGroup, priceyModelHint, codexProtocolHint, xiapanModelForTool } from "./lib/models";
 import { useXiapanModels } from "./lib/useXiapanModels";
 import { ShareButton } from "./components/ShareCard";
 import { PROVIDER_TEMPLATES, type ProviderTemplate } from "./lib/providerTemplates";
@@ -392,6 +392,7 @@ function modelOptionsFor(
   const add = (id: string, label: string) => {
     const t = id.trim();
     if (!t || seen.has(t)) return;
+    if (p.builtin_recharge && !xiapanModelForTool(t, target)) return;
     seen.add(t);
     out.push({ id: t, label });
   };
@@ -2888,7 +2889,7 @@ function ToolProviderList({
         // 每个工具记住自己选的模型（per-tool key）；Codex 链路默认走 codex_model（如 gpt-5.3-codex）
         const mkey = `${target}:${p.id}`;
         const defaultModel = target === "codex" && p.codex_model ? p.codex_model : p.model;
-        const curModel = modelSel[mkey] ?? ((active && activeModel) || defaultModel);
+        const curModel = modelSel[mkey] ?? ((active && activeModel) || defaultModel || "");
         // Claude Code 只说 Anthropic 协议：没有 Anthropic 端点的供应商（火山方舟等纯 OpenAI
         // 兼容中转）在这个 tab 下是配不上的。**点了才报错**等于让客户自己撞 —— 提前说清楚
         // （issue #359/#322 的另一半：向导那条路已修，per-tool 这条路也别留成暗坑）。
@@ -3351,4 +3352,3 @@ function ModelPicker({
     </div>
   );
 }
-

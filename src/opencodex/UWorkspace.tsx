@@ -124,7 +124,7 @@ export function UWorkspace({ visible = true, onToast, pendingChatPrompt, onConsu
                 {/* onStatus：会话跑起来/跑完/跑挂了都染左侧那个小圆点。
                     会话是 display 保活的 —— 你在看会话 A 时 B 照样在跑。 */}
                 {/* 🔴 常驻挂载的会话不该有导航权：不往 Chat 传任何「跳去别的页」的回调。 */}
-                <Chat sessionId={t.id} initialWorkspace={t.dir} isActive={visible && isActive} onToast={onToast} onInstallClaude={onInstallClaude} onRecharge={onRecharge} taskName={t.name}
+                <Chat sessionId={t.id} initialWorkspace={t.tool === "uking" ? "" : t.dir} isActive={visible && isActive} onToast={onToast} onInstallClaude={onInstallClaude} onRecharge={onRecharge} taskName={t.name}
                   paneMode={paneMode}
                   onKeepAliveChange={(pin) => setPinned(t.id, pin)}
                   onStatus={(s) => setTaskStatus(t.id, s)}

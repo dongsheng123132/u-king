@@ -43,6 +43,7 @@ export type TabId =
   | "termwb"
   | "create"
   | "draw"
+  | "music"
   | "qrmerge"
   | "video"
   | "advanced"

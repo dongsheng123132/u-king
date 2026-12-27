@@ -20,6 +20,7 @@ import type { Engine } from "./types";
 
 type SessionUiState = {
   engine?: Engine;
+  cloudModel?: string;
   draft?: string;
   panelDraft?: string;
   followDriver?: boolean;

@@ -187,17 +187,12 @@ complete_if_confirmed() {
 }
 
 updated_pids() {
-  local ps_out uid process executable
-  ps_out=$(/bin/ps -ww -axo uid=,pid=,comm=) || return 1
-  printf '%s\n' "$ps_out" |
-    while read -r uid process executable; do
-      [ "$uid" = "$EUID" ] && [ "$process" != "$PID" ] && [ "$process" != "$$" ] || continue
-      if [ "$executable" = "$APP/Contents/MacOS/u-king-mini" ] ||
-         [ "$executable" = "$ROOT/rejected.app/Contents/MacOS/u-king-mini" ] ||
-         [ "$executable" = "$ROOT/restore.app/Contents/MacOS/u-king-mini" ]; then
-        printf '%s\n' "$process"
-      fi
-    done
+  local result
+  result=$(run_marker_helper run_bounded "$NEW" running "$APP" "$TOKEN") || return 1
+  printf '%s\n' "$result" | /usr/bin/awk -F= -v old="$PID" -v self="$$" '
+    /^app-pid=[0-9]+$/ && $2 > 1 && $2 != old && $2 != self { print $2 }
+    /^app-scan-complete$/ { complete=1 }
+    END { if (!complete) exit 1 }'
 }
 
 stop_updated_processes() {

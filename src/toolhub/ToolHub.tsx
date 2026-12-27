@@ -203,7 +203,7 @@ export function ToolHub({
   onGoSetup,
   onGoDoctor,
   onGoChat,
-  onRefreshBalance,
+  cloudStart,
   // onGoTermWb —— 2026-10-19 起不再渲染「在工作台开终端」按钮（U-CLI 工作台已撤）。
   // prop 签名保留兼容旧调用方；解构时故意不用，避免 noUnusedLocals 报错。
   onGoTermWb: _onGoTermWb,
@@ -256,7 +256,7 @@ export function ToolHub({
   /** 详情条「交给维护助手」→ App.tsx 的 `setTab("maintenance")`（2026-10-19 起，
    *  UChat/UCLI 工作台入口已收敛为维护助手；不再提供假的「在工作台开终端」按钮）。 */
   onGoChat: () => void;
-  onRefreshBalance: () => void;
+  cloudStart: ReactNode;
   detecting?: boolean;
   historyButton?: ReactNode;
   resume: ReactNode;
@@ -1039,6 +1039,8 @@ export function ToolHub({
         </div>
       </div>
 
+      {cloudStart}
+
       {/* 终端快照「一键重开」条（2026-10-03 收敛 2b 从 MyAI 搬来，渲染逻辑原样）：
           U-King 自升级是硬退出、旧 PTY 活不过去，升级前把开着的终端记成快照，这里给一个轻量的重开入口。
           只在有快照时才出现；不新增任何探测——快照由 App.tsx 启动时读一次（`term_snapshot_pending`）。 */}
@@ -1084,23 +1086,6 @@ export function ToolHub({
           >
             <Download size={13} /> {tr("安装 Claude Code 和必要环境")}
           </button>
-        )}
-        {deviceKey && (
-          <div className="flex items-center gap-2 text-[11.5px] text-ink-3" data-testid="toolhub-wallet">
-            <Wallet size={13} />
-            {deviceKey.balance ? (
-              <>
-                {tr("设备钱包余额 {bal}", { bal: deviceKey.balance.text })}
-                {deviceKey.low_balance && <span className="text-warning-600 dark:text-warning-400">{tr("可能不足一次请求")}</span>}
-                <button className="text-accent hover:underline" onClick={onRecharge}>{tr("充值")}</button>
-              </>
-            ) : (
-              <>
-                {tr("余额暂不可用")}
-                <button className="text-accent hover:underline" onClick={onRefreshBalance}>{tr("重新查询")}</button>
-              </>
-            )}
-          </div>
         )}
       </section>
 

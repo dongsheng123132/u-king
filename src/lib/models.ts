@@ -177,7 +177,7 @@ export function recommendedVisionModel(groups: ModelGroup[] = XIAPAN_MODELS): Mo
 export function codexProtocolHint(p: { id: string; builtin_recharge?: boolean }): string | null {
   // 虾盘云内置：能不能用取决于模型挂在哪条渠道上，不是「国产都不行」
   if (p.builtin_recharge || p.id === "xiapan") {
-    return "Codex 只认 Responses 协议。虾盘云请用 deepseek-v4-flash-codex（默认，已验证，跟 deepseek-v4-flash 同价）—— 填裸名 deepseek-v4-flash 会报 500 convert_request_failed。想更强可选 gpt-5.3-codex，但它贵十几到几十倍（输出那头差得最狠），别当日常。";
+    return "Codex 使用 Responses 接口。虾盘云可选 GPT-6.3 Astra，费用较高。Gemini 4 Neon 请在支持 Chat Completions 的工具中选择。";
   }
   // DeepSeek 官方 2026-07-31 上线 V4-Flash 正式版，原生支持 Responses，裸名就是对的
   if (p.id === "deepseek") {
@@ -190,16 +190,19 @@ export function codexProtocolHint(p: { id: string; builtin_recharge?: boolean })
   return null;
 }
 
+/** 仅筛虾盘云直连候选，手填、BYOK 和本地翻译桥仍按原路由处理。 */
+export function xiapanModelForTool(id: string, target: string): boolean {
+  return target !== "codex" || !/(^|\/)gemini-4-neon($|[-:])/i.test(id.trim());
+}
+
 export function priceyModelHint(id: string): string | null {
   const m = (id || "").trim().toLowerCase();
   if (!m) return null;
   // gpt-5.5 / 5.6 / 6.x 前沿系（sol / terra / luna / astra …）—— 最烧钱的一档，正是把客户余额打穿的元凶
   // 2026-12-15：目录 v6 新增 gpt-6.3-astra / claude-fable-5-2 / gemini-4-neon / grok-4.7 海外旗舰组，一并给贵档提示（复用同一句，已有英文翻译）。
-  if ((/^gpt-5\.[5-9]/.test(m) || /^gpt-[6-9]([.-]|$)/.test(m)) && !m.includes("mini")) {
-    return "⚠️ 海外前沿旗舰，最费额度 —— 满上下文单次可能扣掉几块钱（约国产 DeepSeek 的几十倍），一天能烧掉上百元。日常强烈建议用 DeepSeek / 国产模型，确有需要再用它。";
-  }
-  if (/^claude-(opus|fable)/.test(m) || /^gemini-4-neon/.test(m) || /^grok-4\.[7-9]/.test(m)) {
-    return "⚠️ 海外前沿旗舰，最费额度 —— 满上下文单次可能扣掉几块钱（约国产 DeepSeek 的几十倍），一天能烧掉上百元。日常强烈建议用 DeepSeek / 国产模型，确有需要再用它。";
+  const flagshipGpt = (/^gpt-5\.[5-9]/.test(m) || /^gpt-[6-9]([.-]|$)/.test(m)) && !m.includes("mini");
+  if (flagshipGpt || /^claude-(opus|fable)/.test(m) || /^gemini-4-neon/.test(m) || /^grok-4\.[7-9]/.test(m)) {
+    return "旗舰模型按用量计费，长对话会消耗更多余额。日常问答可选 DeepSeek。";
   }
   // o 系推理模型（o1/o3/o4）也偏贵，给同款提示
   if (/^o[1-9]([.-]|$)/.test(m)) {

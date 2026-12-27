@@ -22,6 +22,7 @@ import { legacyChatKey, promptTitle, rememberChatEngine, savedChatEngine } from 
 import { trimHistoryForPayload } from "./historyTrim";
 import { useViewport } from "../lib/useViewport";
 import { priceyModelHint } from "../lib/models";
+import { isFeatured } from "../lib/featuredModels";
 import { useXiapanModels } from "../lib/useXiapanModels";
 import { copyToClipboard } from "../lib/clipboard";
 import { useDropZone, pathsToText } from "../lib/fileDrop";
@@ -466,7 +467,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     if (inFlightRef.current || isSessionClosing(sessionId)) return;
     setItems(prev => latestGap(prev) === gap ? finishTurn(prev, turnGap(end, gap.stage ?? "await")) : prev);
   }, [sessionId]);
-  const [model, setModel] = useState(DEFAULT_MODEL);
+  const [model, setModel] = useState(() => getSessionUiState(sessionId).cloudModel ?? DEFAULT_MODEL);
   /**
    * Claude / Codex 那侧的模型覆盖。**从 `ChatPanel` 提上来的**（2026-08-18）——
    * 客户要「Claude Code 和 DeepSeek 模型选择合并在一起」，而大脑(engine) 的状态在这一层、
@@ -577,10 +578,12 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   /** 虾盘云的模型清单来自共享的模型目录（`useXiapanModels`：内嵌版 + 线上更新版）；别家就用它在「AI 设置」里填的那个默认模型。 */
   const { groups: xiapanGroups } = useXiapanModels();
   const xiapanId = chatProviders.find((p) => p.builtin_recharge)?.id ?? "xiapan";
+  useEffect(() => {
+    patchSessionUiState(sessionId, { cloudModel: providerId === xiapanId ? model : undefined });
+  }, [sessionId, providerId, xiapanId, model]);
+  const regular = xiapanGroups.flatMap(g => g.items.filter(m => !g.pricey || (uk && isFeatured(m.id))));
   const commonModels = [
-    ...xiapanGroups.filter((g) => !g.pricey)
-      .flatMap((g) => g.items)
-      .map((m) => ({ id: encodeModel(xiapanId, m.id), label: t(m.label) })),
+    ...regular.map((m) => ({ id: encodeModel(xiapanId, m.id), label: t(m.label) })),
     // 客户自己配的那些家。没填 model 的不列 —— 列一个空模型只会打出一个看不懂的 400。
     ...chatProviders
       .filter((p) => !p.builtin_recharge && p.id !== "official" && p.model)
@@ -588,10 +591,11 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   ];
   const pickerList = uk
     ? commonModels
-    : xiapanGroups.filter((g) => !g.pricey).flatMap((g) => g.items).map((m) => ({ id: m.id, label: t(m.label) }));
-  // 贵的 = 目录里标了 `pricey` 的那组（海外旗舰）—— 数据里显式写着，不再靠组名里带不带「全球旗舰」认。
+    : regular.map((m) => ({ id: m.id, label: t(m.label) }));
+  // 首页两款直接列出，其余旗舰保留在「更多」。选择后仍展示费用提醒。
   const pickerPricey = xiapanGroups.filter((g) => g.pricey)
     .flatMap((g) => g.items)
+    .filter(m => !uk || !isFeatured(m.id))
     .map((m) => ({ id: uk ? encodeModel(xiapanId, m.id) : m.id, label: t(m.label) }));
   const pickerValue = uk ? encodeModel(providerId, model) : (panelModel[engine] ?? "");
   // 🔴 当前值可能是目录里已经没有的模型（客户以前选过，后来目录收敛/下线了它；localStorage 里还记着）。
@@ -604,8 +608,6 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     ? {
         value: pickerValue,
         allowFollow: !uk,
-        // 常用 = 前面那些组 + 客户自己的供应商；贵的 = 目录里标了 pricey 的那组
-        //（`lib/models.ts` 里本来就这么分的，我们不另立判据 —— 另立一份就会漂）。
         list: pickerListWithCurrent,
         pricey: pickerPricey,
         onChange: (v: string) => {
@@ -1823,7 +1825,16 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                     approval={{ value: mode, onChange: chooseMode, options: MODES }}
                     model={modelPicker}
                   />
-
+                  {modelPicker && (
+                    <select data-testid="cloud-chat-model" aria-label={t("选择模型")}
+                      className="h-7 min-w-0 max-w-[150px] rounded-lg border border-accent/25 bg-bg-2 px-1 text-xs font-medium text-accent"
+                      value={modelPicker.value} onChange={e => modelPicker.onChange(e.target.value)}>
+                      {modelPicker.list.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+                      {modelPicker.pricey.length > 0 && <optgroup label={t("更多（海外旗舰 · 更费额度）")}>
+                        {modelPicker.pricey.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+                      </optgroup>}
+                    </select>
+                  )}
                 </>
               }
               right={

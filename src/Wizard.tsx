@@ -31,6 +31,8 @@ import { buildMaintenanceTask } from "./lib/maintenanceTask";
 import { copyToClipboard } from "./lib/clipboard";
 import type { DeviceKey, DriverStatus } from "./lib/types";
 import { targetConfigured } from "./lib/ensureDriver";
+import { priceyModelHint } from "./lib/models";
+import { ASTRA as ASTRA_MODEL } from "./lib/featuredModels";
 
 /** 收尾自检走影核动作 —— 和 CLI / MCP 同一条路，不另写一份判据。 */
 const callAction = createTauriActionClient(invoke, {
@@ -230,7 +232,7 @@ export function Wizard({
   /** 仅用户主动选择目录后创建空白会话。 */
   startClaudeChat: React.ReactNode;
   /** 实测因余额不足失败时直达充值并轮询到账 */
-  onRecharge?: (url?: string) => void;
+  onRecharge?: (url?: string) => Promise<boolean>;
 }) {
   const { t } = useI18n();
   const [msgs, setMsgs] = useState<Msg[]>([]);
@@ -250,6 +252,7 @@ export function Wizard({
     queue: string[]; // 待安装工具
     installed: string[]; // 本轮装成功 + 原本就有的
     provider: ProviderPreset | null;
+    useAstra: boolean;
     apiKey: string;
     deviceKey: DeviceKey | null; // 本次选择的设备钱包
     usingDeviceWallet: boolean; // 当前凭据是否来自本机设备钱包（自填 Key 为 false，绝不误覆盖或误导去设备钱包充值）
@@ -265,6 +268,7 @@ export function Wizard({
     queue: [],
     installed: [],
     provider: null,
+    useAstra: false,
     apiKey: "",
     deviceKey: null,
     usingDeviceWallet: false,
@@ -379,6 +383,22 @@ export function Wizard({
   }
 
   async function pickTools(detect: StackDetect) {
+    if (preselect === "codex-astra") {
+      if (detect.codex.found) return pickDriver(true);
+      push({ role: "uking", text: t("安装 Codex 后可选择虾盘云 {model}，也可使用自己的 API Key。", { model: ASTRA_MODEL }) });
+      const choice = await ask([
+        { label: t("装 Codex 命令行版"), value: "codex", tone: "gold" },
+        { label: t("算了，先逛逛"), value: "cancel", tone: "plain" },
+      ]);
+      if (choice !== "codex") {
+        pushUser(t("算了，先逛逛"));
+        push({ role: "uking", text: t("好，随时可以从「我的 AI」页重新开始。") });
+        return;
+      }
+      pushUser(t("装 Codex 命令行版"));
+      ctx.current.queue = ["codex"];
+      return installQueue();
+    }
     if (Array.isArray(preselect)) {
       const catalog = await invoke<{ id: string; installed: boolean }[]>("list_tools");
       const ids = [...new Set(preselect)].filter((id) => TOOL_NAMES[id]);
@@ -958,7 +978,7 @@ export function Wizard({
       });
       return finish();
     }
-    return pickDriver();
+    return pickDriver(preselect === "codex-astra");
   }
 
   // 推荐安装和重试都只检查 Claude。安装成功、账号归属、连接验证是三件不同的事。
@@ -1099,25 +1119,32 @@ export function Wizard({
     return finish();
   }
 
-  async function pickDriver(): Promise<void> {
+  async function pickDriver(offerAstra = false): Promise<void> {
     const scope = targetsFromInstalled();
     if (!scope.length) {
       push({ role: "uking", text: t("还没有可配置的工具，请先到「我的 AI」选择要安装的工具。") });
       return;
     }
-    const ps = await invoke<ProviderPreset[]>("list_providers").catch(() => [] as ProviderPreset[]);
+    const ps = await invoke<ProviderPreset[]>("list_providers", preselect === "codex-astra" ? { tool: "codex" } : undefined).catch(() => [] as ProviderPreset[]);
     // 用户可以把内置驱动（含虾盘云）从列表里移除 —— 移除了就别再推荐它，
     // 否则文案指着一个选项里根本没有的东西，等于我们嘴上说不抢、话术还在抢。
     const hasXiapan = ps.some((p) => p.id === "xiapan");
-    push({
-      role: "uking",
-      text: hasXiapan
-        ? t("现在给 AI 接上大脑 —— 也就是选一家大模型服务。推荐虾盘云：U-King 内置，国内直连、充值即用；也可以用你自己的 DeepSeek / GLM / Kimi Key。")
-        : t("现在给 AI 接上大脑 —— 也就是选一家大模型服务。用你自己的 Key 即可；想用内置的虾盘云，可以到「AI 设置」把它加回列表。"),
-    });
-    push({ role: "uking", text: t("本次配置范围为 {list}。选择云服务后，连通测试会发送一条消息，可能产生费用。", {
-      list: scope.map((id) => TARGET_LABELS[id] ?? id).join(" + "),
-    }) });
+    ctx.current.useAstra = offerAstra && ps.some((p) => p.id === "xiapan" && p.builtin_recharge);
+    if (ctx.current.useAstra) {
+      push({ role: "uking", text: t("使用虾盘云为 Codex 配置 {model}？连通测试和后续使用会消耗余额。", { model: ASTRA_MODEL }) });
+      const hint = priceyModelHint(ASTRA_MODEL);
+      if (hint) push({ role: "uking", text: t(hint) });
+    } else {
+      push({
+        role: "uking",
+        text: hasXiapan
+          ? t("现在给 AI 接上大脑 —— 也就是选一家大模型服务。推荐虾盘云：U-King 内置，国内直连、充值即用；也可以用你自己的 DeepSeek / GLM / Kimi Key。")
+          : t("现在给 AI 接上大脑 —— 也就是选一家大模型服务。用你自己的 Key 即可；想用内置的虾盘云，可以到「AI 设置」把它加回列表。"),
+      });
+      push({ role: "uking", text: t("本次配置范围为 {list}。选择云服务后，连通测试会发送一条消息，可能产生费用。", {
+        list: scope.map((id) => TARGET_LABELS[id] ?? id).join(" + "),
+      }) });
+    }
     const opts: Choice[] = ps
       .filter((p) => p.id !== "official")
       .map((p) => ({
@@ -1127,7 +1154,12 @@ export function Wizard({
       }));
     opts.push({ label: t("还原官方直连"), value: "official", tone: "plain" });
     opts.push({ label: t("暂不配置"), value: "later", tone: "plain" });
-    const v = await ask(opts);
+    const v = await ask(ctx.current.useAstra ? [
+      { label: `Codex · ${ASTRA_MODEL}`, value: "xiapan", tone: "gold" },
+      { label: t("选择其他驱动"), value: "other" },
+      { label: t("暂不配置"), value: "later", tone: "plain" },
+    ] : opts);
+    if (ctx.current.useAstra && v === "other") return pickDriver();
     if (v === "later") {
       pushUser(t("暂不配置"));
       return offerWorkspace();
@@ -1200,7 +1232,9 @@ export function Wizard({
             }
             if (v === "open") {
               pushUser(t("去充值"));
-              await openRecharge(dk.recharge_url);
+              if (!await (onRecharge ?? openRecharge)(dk.recharge_url)) {
+                push({ role: "uking", text: t("充值页未能打开，请检查默认浏览器或联系技术支持。") });
+              }
               continue;
             }
             if (v === "skiprecharge") {
@@ -1247,14 +1281,59 @@ export function Wizard({
     const { queue, installed } = ctx.current;
     // macOS 已装 Claude 时队列为空，Windows 可能只排了终端依赖。不能退回全机工具。
     if (preselect === "all") return installed.includes("claude-code") ? ["claude"] : [];
+    if (preselect === "codex-astra") return installed.includes("codex") ? ["codex"] : [];
     const requested = queue.length ? queue.filter((id) => installed.includes(id)) : installed;
     return [...new Set(requested.flatMap(targetsForTool))];
+  }
+
+  // 虾盘云的对话模型目录不能证明 Codex 的 Responses 可用。先验同一把 Key 和模型，成功后再写一次。
+  async function configureAstra(apiKey: string): Promise<void> {
+    const status = await invoke<{ state_version: string }>("get_driver_status").catch(() => null);
+    if (!status?.state_version) {
+      push({ role: "uking", text: t("检测到设置已变化，已停止操作。请在「我的 AI」确认当前配置。") });
+      return;
+    }
+    push({ role: "uking", text: t("先测试 Codex 的 Responses 接口，收到回复后才会替换现有配置（CLI 和桌面版共用）。") });
+    const choice = await ask([
+      { label: t("确认配置并测试"), value: "confirm", tone: "gold" },
+      { label: t("选择其他驱动"), value: "other" },
+      { label: t("暂不配置"), value: "later", tone: "plain" },
+    ]);
+    if (choice === "other") return pickDriver();
+    if (choice !== "confirm") return offerWorkspace();
+    pushUser(t("确认配置并测试"));
+    setBusy(true);
+    const r = await invoke<TestResult>("test_provider", { providerId: "xiapan", apiKey, model: ASTRA_MODEL, api: "openai" })
+      .catch((e): TestResult => ({ ok: false, api: "openai", latency_ms: 0, reply: null, error: String(e) }));
+    if (!r.ok || !r.reply?.trim()) {
+      setBusy(false);
+      push({ role: "uking", text: t("Responses 测试未通过，已保留原配置。"), tests: [{ label: ASTRA_MODEL, r: { ...r, ok: false, error: r.error || t("服务未返回回复正文") } }] });
+      return retryDriver(isQuotaErr(r.error));
+    }
+    try {
+      const result = await callAction(ACTION.RUNTIME_DRIVER_APPLY, {
+        provider_id: "xiapan", api_key: apiKey, model: ASTRA_MODEL, targets: ["codex"], expected_state_version: status.state_version,
+      }, { confirmed: true });
+      if (!result.ok) throw new Error(result.error.message);
+    } catch (e) {
+      setBusy(false);
+      const err = String(e);
+      push({ role: "uking", text: t("❌ 写配置失败 —— 看起来是：{reason}。\n{err}", { reason: t(humanizeErr(err)), err }) });
+      return pickDriver(true);
+    }
+    setBusy(false);
+    push({ role: "uking", text: t("测试通过，已将 Codex 切换到 {model}。", { model: ASTRA_MODEL }), tests: [{ label: ASTRA_MODEL, r }] });
+    return finish();
   }
 
   async function applyAndTest(): Promise<void> {
     const p = ctx.current.provider!;
     const key = ctx.current.apiKey;
     const targets = targetsFromInstalled();
+
+    if (ctx.current.useAstra && p.id === "xiapan" && targets.length === 1 && targets[0] === "codex") {
+      return configureAstra(key);
+    }
 
     // 纯 OpenAI 兼容的供应商配不了 Claude Code（它只认 Anthropic 接口）——**能力不匹配，
     // 不是失败**。后端多目标时会跳过 claude 把别的配好；这里同步口径，别再对着一个注定
@@ -1433,9 +1512,11 @@ export function Wizard({
         if (v === "recharge") {
           pushUser(t("立即充值"));
           const url = ctx.current.deviceKey?.recharge_url;
-          if (onRecharge) onRecharge(url);
-          else await openRecharge(url);
-          push({ role: "uking", text: t("已为你打开充值页（支持微信/支付宝，自定义金额最低 ¥1）。付完款回来点「我已充好，重新验证」。") });
+          if (await (onRecharge ?? openRecharge)(url)) {
+            push({ role: "uking", text: t("付款后回到这里，点「我已充好，重新验证」。") });
+          } else {
+            push({ role: "uking", text: t("充值页未能打开，请检查默认浏览器或联系技术支持。") });
+          }
           continue;
         }
         if (v === "retest") {

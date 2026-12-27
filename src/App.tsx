@@ -40,6 +40,7 @@ import { Wizard } from "./Wizard";
 import { UWorkspace } from "./opencodex/UWorkspace";
 import { WorkbenchProvider } from "./opencodex/store";
 import { ResumeSession, SessionJump, StartClaudeChat } from "./opencodex/SessionJump";
+import { CloudStart } from "./opencodex/CloudStart";
 import { Sidebar, type TabId } from "./components/Sidebar";
 import { ToolIcon } from "./components/ToolIcon";
 import { TUI_APPS, isTuiAppId } from "./opencodex/apps";
@@ -189,8 +190,8 @@ export function App() {
   // 首屏直接进入「我的 AI」。工具检测可以晚到，但不能覆盖用户或深链已经选好的页面。
   const [tab, setTab] = useState<TabId>("toolhub");
   const [detectingTools, setDetectingTools] = useState(true);
-  // 「AI 创作」深链要落到哪个子页（作图 / 视频 / 海报二维码）。
-  const [createInitialSub, setCreateInitialSub] = useState<"draw" | "video" | "qrmerge" | "skillpack">("draw");
+  // 「AI 创作」深链定位到对应工具。
+  const [createInitialSub, setCreateInitialSub] = useState<"draw" | "music" | "video" | "qrmerge" | "skillpack">("draw");
   // 旧 tab id 安全回退：外部 route_tab、书签、残留深链喂旧 id 时统一落到仍存在的页。
   // 旧 chat/termwb/maintenance 统一落工作台；localllm 落 AI 设置；draw/video/qrmerge 是 AI 创作的子页。
   useEffect(() => {
@@ -206,7 +207,7 @@ export function App() {
     };
     const next = LEGACY_TAB_FALLBACK[tab];
     if (next) setTab(next);
-    if (tab === "draw" || tab === "video" || tab === "qrmerge" || tab === "skillpack") {
+    if (tab === "draw" || tab === "video" || tab === "music" || tab === "qrmerge" || tab === "skillpack") {
       setCreateInitialSub(tab);
       setTab("create");
     }
@@ -516,15 +517,19 @@ export function App() {
 
   const openRechargeAndWatch = useCallback(
     async (url?: string) => {
+      if (!await openRecharge(url)) {
+        flash(tr("充值页未能打开，请检查默认浏览器或联系技术支持。"));
+        return false;
+      }
       lastRechargeOpenAt.current = Date.now();
       rechargeRefreshTimers.current.forEach((id) => window.clearTimeout(id));
       rechargeRefreshTimers.current = [];
-      await openRecharge(url);
       flash(tr("已打开充值页；付款后回到 U-King 会自动刷新，也可以点「刷新余额」"));
       [6000, 18000, 45000].forEach((ms) => {
         const id = window.setTimeout(() => void refreshDeviceKey(true), ms);
         rechargeRefreshTimers.current.push(id);
       });
+      return true;
     },
     [refreshDeviceKey, tr],
   );
@@ -1136,6 +1141,7 @@ export function App() {
                   onOpenDshDesktop={openDshDesktop}
                   onToast={flash}
                   onGoManage={() => setTab("manage")}
+                  onFeedback={() => setTab("feedback")}
                   onManageProviders={(editId, tool) => setProviderMgr({ editId, tool })}
                   onRefreshDriver={refresh}
                 />
@@ -1356,6 +1362,18 @@ export function App() {
                   dshBusy={!!dshProgress}
                   detecting={detectingTools}
                   historyButton={<SessionJump onEnter={() => setTab("workbench")} />}
+                  cloudStart={<CloudStart home={env?.home_dir} wallet={deviceKey}
+                    onEnter={() => setTab("workbench")}
+                    onCodex={() => {
+                      setWizard(w => ({ runId: (w?.runId ?? 0) + 1, preselect: "codex-astra" }));
+                      setTab("setup");
+                    }}
+                    onCreate={page => { setCreateInitialSub(page); setTab("create"); }}
+                    onSupport={() => setTab("feedback")}
+                    onWallet={() => { setManageInitialTab("account"); setTab("manage"); }}
+                    onRecharge={() => void openRechargeAndWatch(deviceKey?.recharge_url)}
+                    onRefresh={() => void refreshDeviceKey()}
+                  />}
                   resume={<ResumeSession onEnter={() => setTab("workbench")} />}
                   tools={tools}
                   driver={driver}
@@ -1379,7 +1397,6 @@ export function App() {
                   onGoSetup={startInstallAll}
                   onGoDoctor={() => setTab("myai")}
                   onGoChat={() => setTab("workbench")}
-                  onRefreshBalance={() => void refreshDeviceKey()}
                   onGoTermWb={() => setTab("workbench")}
                   termSnapshot={termSnapshot}
                   recoveringTermSnapshot={recoveringTermSnapshot}

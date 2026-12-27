@@ -18,7 +18,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Check, ChevronDown, Pencil, Trash2, Plus, Settings2 } from "lucide-react";
 import type { ProviderPreset } from "../Wizard";
 import type { DeviceKey, DriverStatus } from "../lib/types";
-import { mergeModels, priceyModelHint, recommendedVisionModel, codexProtocolHint } from "../lib/models";
+import { mergeModels, priceyModelHint, recommendedVisionModel, codexProtocolHint, xiapanModelForTool } from "../lib/models";
 import { useXiapanModels } from "../lib/useXiapanModels";
 import { cn } from "../lib/cn";
 import { useI18n } from "../i18n";
@@ -92,9 +92,11 @@ export function ProviderSwitch({
   }, [deviceKey?.key]);
   // 清单底稿：内嵌版先上，后端拿到线上更新版就换（模型下线 / 新增不用等发版，见 useXiapanModels）。
   const { groups: catalogGroups } = useXiapanModels();
-  const modelGroups = mergeModels(liveModels, catalogGroups);
+  const modelGroups = mergeModels(liveModels, catalogGroups)
+    .map((g) => ({ ...g, items: g.items.filter((m) => targets.every((target) => xiapanModelForTool(m.id, target))) }))
+    .filter((g) => g.items.length);
   const visionModel = recommendedVisionModel(catalogGroups);
-  // 虾盘云类卡片选中的模型（key=provider id）
+  // 按工具和供应商分别记住选择，避免切工具后把上一条链路的模型带过来。
   const [modelSel, setModelSel] = useState<Record<string, string>>({});
   const [modelOpen, setModelOpen] = useState<string | null>(null);
 
@@ -158,7 +160,7 @@ export function ProviderSwitch({
         onGoManage();
         return;
       }
-      const model = (p.builtin_recharge && (modelOverride || modelSel[p.id])) || null;
+      const model = (p.builtin_recharge && (modelOverride || modelSel[`${listTool}/${p.id}`])) || null;
       setBusy(p.id);
       try {
         await invoke("apply_provider", {
@@ -187,7 +189,7 @@ export function ProviderSwitch({
         setBusy(null);
       }
     },
-    [busy, deviceKey, modelSel, targets, onToast, onGoManage, refresh, onSwitched, t],
+    [busy, deviceKey, modelSel, listTool, targets, onToast, onGoManage, refresh, onSwitched, t],
   );
 
   return (
@@ -238,7 +240,7 @@ export function ProviderSwitch({
       <div className={cn("space-y-0.5", compact ? "max-h-60 overflow-y-auto" : "")}>
         {providers.map((p) => {
           const on = isActive(p);
-          const selModel = modelSel[p.id] || (on && activeModel) || p.model;
+          const selModel = modelSel[`${listTool}/${p.id}`] || (on && activeModel) || (isCodex && p.codex_model) || p.model;
           // 贵/慎用模型成本提示（只对虾盘云内置生效——它才可换成 gpt-5.6-* 这类前沿贵模型）
           const priceHint = p.builtin_recharge ? priceyModelHint(selModel) : null;
           return (
@@ -338,7 +340,7 @@ export function ProviderSwitch({
                         <button
                           key={m.id}
                           onClick={() => {
-                            setModelSel((s) => ({ ...s, [p.id]: m.id }));
+                            setModelSel((s) => ({ ...s, [`${listTool}/${p.id}`]: m.id }));
                             setModelOpen(null);
                             // 已生效则立即热切换，否则只记选择（下次点切换用）
                             if (on) void doSwitch(p, m.id);

@@ -74,7 +74,7 @@ function buildSkillPackBlob(dir: string): string {
     "有歌词的歌曲用 gen-music.mjs，背景配乐用 gen-bgm.mjs。先用 --dry-run 预览请求。",
     "脚本位于 scripts 子目录。运行 node scripts/list-models.mjs --json 可以核对可用模型。",
     "脚本会读取本机设备钱包。不要向我索取密钥，也不要读取或输出密钥文件。",
-    "实际生成会消费钱包额度，得到授权再提交。音乐下载失败时用原脚本加 --task-id 和任务号取回，避免重复下单。",
+    "实际生成会消费钱包额度，得到授权再提交。音乐或视频下载失败时用原脚本加 --task-id 和任务号取回，避免重复下单。",
     "完成后请告诉我保存路径、任务号以及是否有未取到的作品。",
   ].join("\n");
 }
@@ -94,7 +94,8 @@ export function SkillPack({
   const [installRevision, setInstallRevision] = useState(0);
   const [installing, setInstalling] = useState(false);
   const [installInfo, setInstallInfo] = useState<{ default_dir: string; installed: { tool: string; path: string; experimental?: boolean }[] } | null>(null);
-  const packDir = installInfo?.default_dir ?? "~/.uking/skills/uking-aigc";
+  const [exportDir, setExportDir] = useState<string>();
+  const packDir = exportDir ?? installInfo?.default_dir ?? "~/.uking/skills/uking-aigc";
 
   const copyBlob = async () => {
     try {
@@ -113,6 +114,7 @@ export function SkillPack({
     setInstalling(true);
     try {
       const info = await invoke<{ default_dir: string; installed: { tool: string; path: string; experimental?: boolean }[] }>("install_skill_pack");
+      setExportDir(undefined);
       const targets = info.installed.filter(i => i.path !== info.default_dir);
       setInstallInfo({ ...info, installed: targets });
       const ready = targets.filter((i) => !i.experimental).map((i) => i.tool);
@@ -139,6 +141,7 @@ export function SkillPack({
     setExporting(true);
     try {
       const root = await invoke<string>("export_skill_pack", { dest: null });
+      setExportDir(root);
       onToast(t("已导出技能包到：") + root);
     } catch (e) {
       onToast(t("导出失败：") + String(e));
@@ -268,6 +271,22 @@ export function SkillPack({
 
       <SkillPackList onToast={onToast} refreshKey={installRevision} onChanged={() => setInstallInfo(null)} />
 
+      <section className="rounded-card border border-white/[0.06] bg-bg-2 px-5 py-4 space-y-3" data-testid="creative-cli">
+        <h3 className="text-[13px] font-semibold text-ink-0">{t("用命令行做歌曲和视频")}</h3>
+        <p className="text-xs text-ink-2">{t("在 U-King 程序目录运行，无需导出技能包。歌曲需要 Node.js 20 或更高版本。将请求存为 UTF-8 的 request.json，确认付费后才加 --yes。")}</p>
+        <CodeBlock text={'{"prompt":"夏日海边"}'} onToast={onToast} />
+        {["music", "video"].map(type => <CodeBlock key={type} text={`./u-king-mini action run runtime.creator.${type}.submit --input-file request.json --json --no-input`} onToast={onToast} />)}
+        <p className="text-xs text-ink-2">{t("以上命令未加 --yes 会拒绝执行。取回歌曲时把 prompt 改为 task_id，填写原任务号。需要预览参数或制作配乐，可用下面的技能包。")}</p>
+        <p className="text-xs text-ink-2">{t("先安装或导出技能包，在技能目录打开终端。以下命令只预览，去掉 --dry-run 后才会付费生成。")}</p>
+        <CodeBlock text={packDir} onToast={onToast} />
+        {[
+          'node scripts/gen-music.mjs --prompt "夏日海边，中文流行" --dry-run --json',
+          'node scripts/gen-bgm.mjs --prompt "轻柔钢琴" --dry-run --json',
+          'node scripts/gen-video.mjs --prompt "海边日出，镜头缓缓向前" --dry-run --json',
+        ].map(text => <CodeBlock key={text} text={text} onToast={onToast} />)}
+        <p className="text-xs text-ink-2">{t("下载中断时，使用同一脚本和原钱包，把 --prompt 及描述换成 --task-id 和原任务号。")}</p>
+      </section>
+
       <details className="space-y-3">
         <summary className="cursor-pointer text-[12px] text-ink-3 hover:text-ink-1">{t("安装位置、模型和命令")}</summary>
         <section className="rounded-card border border-white/[0.06] bg-bg-2/70 px-5 py-4 space-y-3">
@@ -317,17 +336,6 @@ export function SkillPack({
           </div>
         </section>
 
-        {/* D 命令速查 */}
-        <section className="rounded-card border border-white/[0.06] bg-bg-2/70 px-5 py-4 space-y-3">
-          <h3 className="text-[13px] font-semibold text-ink-0">{t("音乐请求预览（在技能目录运行，不扣费）")}</h3>
-          <CodeBlock
-            text={[
-              'node scripts/gen-music.mjs --prompt "夏日海边，中文流行" --dry-run',
-              'node scripts/gen-bgm.mjs --prompt "轻柔钢琴" --dry-run',
-            ].join("\n")}
-            onToast={onToast}
-          />
-        </section>
       </details>
     </div>
   );

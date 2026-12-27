@@ -2015,6 +2015,41 @@ fn recover_missing_mac_bundle(stage_path: &Path) -> std::io::Result<Option<PathB
     Ok(Some(root.join(name)))
 }
 
+// A system-wide ps can hang during login or high load. Match only the current user's
+// exact executables for this installation, with a bounded caller in the swap script.
+#[cfg(target_os = "macos")]
+fn mac_update_processes(app: &Path, token: &str) -> Option<Vec<i32>> {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+        fn proc_listpids(kind: u32, info: u32, buf: *mut i32, size: i32) -> i32;
+        fn proc_pidpath(pid: i32, buf: *mut u8, size: u32) -> i32;
+    }
+    if !valid_mac_stage_token(token) || app.extension()? != "app" { return None; }
+    let dir = mac_update_parent(app)?;
+    let stage = dir.child(std::ffi::OsStr::new(token), false).ok()?;
+    if !mac_update_owned(&stage.metadata().ok()?) { return None; }
+    let root = app.parent()?.canonicalize().ok()?;
+    let stage = root.join(token);
+    let bundles = [root.join(app.file_name()?), stage.join("rejected.app"), stage.join("restore.app")];
+    let paths = bundles.map(|b| b.join("Contents/MacOS/u-king-mini"));
+    const PROC_UID_ONLY: u32 = 4;
+    let mut pids = vec![0_i32; 16384];
+    let capacity = std::mem::size_of_val(pids.as_slice()) as i32;
+    // SAFETY: libproc returns byte counts. Both buffers are writable for the full size passed.
+    let bytes = unsafe { proc_listpids(PROC_UID_ONLY, geteuid(), pids.as_mut_ptr(), capacity) };
+    if bytes <= 0 || bytes >= capacity { return None; }
+    pids.truncate(bytes as usize / std::mem::size_of::<i32>());
+    let mut exe = [0_u8; 4096];
+    pids.retain(|&pid| {
+        if pid <= 1 { return false; }
+        // A process that exited in the meantime has no path to match.
+        let len = unsafe { proc_pidpath(pid, exe.as_mut_ptr(), exe.len() as u32) };
+        len > 0 && paths.iter().any(|path| Some(path.as_os_str().as_bytes()) == exe.get(..len as usize))
+    });
+    Some(pids)
+}
+
 /// Dir-fd-confined marker CLI used by `mac-update-swap.sh` so shell swap/rollback and Rust
 /// first-start confirmation share the exact same `O_DIRECTORY | O_NOFOLLOW` + ownership checks.
 #[cfg(target_os = "macos")]
@@ -2022,6 +2057,12 @@ pub(crate) fn run_mac_update_marker_cli(args: &[String]) -> i32 {
     let ok = match args.first().map(String::as_str) {
         Some("probe") if args.len() == 1 => {
             println!("uking-mac-update-marker-v1");
+            true
+        }
+        Some("running") if args.len() == 3 => {
+            let Some(pids) = mac_update_processes(Path::new(&args[1]), &args[2]) else { return 1 };
+            for pid in pids { println!("app-pid={pid}"); }
+            println!("app-scan-complete");
             true
         }
         Some("swap-bundles") if args.len() == 4 => {

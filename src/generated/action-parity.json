@@ -1084,6 +1084,65 @@
         },
         {
           "surface": "cli",
+          "target": "cli:action run runtime.creator.music.submit --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_creator_music_submit"
+        }
+      ],
+      "description": "With explicit approval, give a prompt to spend device wallet credit or a task_id alone to retrieve a song without a new order. Identical prompts reuse the wallet's local receipt. If delivery fails, keep the task ID and retry retrieval only. Requires Node.js 20 or later.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "always",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": true,
+        "timeout_ms": 1250000
+      },
+      "id": "runtime.creator.music.submit",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "prompt": {
+            "description": "Paid song description, up to 2000 characters. Omit for retrieval.",
+            "type": "string"
+          },
+          "task_id": {
+            "description": "Original song task ID. Omit for generation.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "task_id",
+          "files"
+        ],
+        "type": "object"
+      },
+      "title": "Generate or retrieve a song"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "desktop",
+          "target": "tauri:command/action_run"
+        },
+        {
+          "surface": "cli",
           "target": "cli:action run runtime.creator.video.submit --json --no-input"
         },
         {
@@ -4793,7 +4852,7 @@
   "application": {
     "id": "org.u-king.desktop",
     "name": "U-King",
-    "version": "1.6.3"
+    "version": "1.6.4"
   },
   "conformance_targets": [
     "AP-1",
@@ -4801,7 +4860,7 @@
   ],
   "generated_from": {
     "generator": "U-King Action Registry host projection",
-    "revision": "1.6.3"
+    "revision": "1.6.4"
   },
   "spec_version": "0.5.0",
   "state": {

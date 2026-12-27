@@ -30,6 +30,7 @@ mod envfp;
 mod feedback;
 mod metrics;
 mod model_catalog;
+mod music;
 mod video;
 mod vision;
 mod fs;
@@ -1584,6 +1585,29 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
             },
             None,
         ),
+        actions::with_progress(actions::write(
+            actions::CREATOR_MUSIC_SUBMIT,
+            "Generate or retrieve a song",
+            "With explicit approval, give a prompt to spend device wallet credit or a task_id alone to retrieve a song without a new order. Identical prompts reuse the wallet's local receipt. If delivery fails, keep the task ID and retry retrieval only. Requires Node.js 20 or later.",
+            1_250_000,
+            "required",
+            serde_json::json!({
+                "prompt": { "type": "string", "description": "Paid song description, up to 2000 characters. Omit for retrieval." },
+                "task_id": { "type": "string", "description": "Original song task ID. Omit for generation." }
+            }),
+            &[],
+            &["task_id", "files"],
+            |_, input, progress| {
+                let (prompt, task_id) = match (input.get("prompt"), input.get("task_id")) {
+                    (Some(serde_json::Value::String(p)), None) => (p.as_str(), None),
+                    (None, Some(serde_json::Value::String(id))) => ("", Some(id.as_str())),
+                    _ => return Err("invalid_input: 只填写 prompt 或 task_id 其中一项".into()),
+                };
+                // 到达 handler 前已通过动作层的显式确认检查。桌面和 CLI 共用提交锁与任务单。
+                action_json(music::run(prompt, task_id, true, |id| progress(&format!("task_id={id}")))?.delivered()?)
+            },
+            None,
+        )),
         // 按次收费的出片只有这一条提交入口。`action_parity_call` 会把其 execution_id
         // 送进 run_video_generation，落为服务端 idempotency_key；重试不会重复扣费。
         actions::with_progress(actions::write(
@@ -3836,6 +3860,16 @@ mod device_wallet_sync_tests {
 #[cfg(test)]
 mod action_parity_adapter_tests {
     use super::*;
+
+    #[test]
+    fn song_action_rejects_unconfirmed_or_ambiguous_requests() {
+        use serde_json::json;
+        let call = |input| actions::run(actions::CREATOR_MUSIC_SUBMIT, input).unwrap_err();
+        assert!(call(json!({"prompt":"demo"})).contains("confirmation_required"));
+        assert!(call(json!({"confirm":true,"prompt":"demo","task_id":"demo"})).contains("invalid_input"));
+        assert!(call(json!({"confirm":true})).contains("invalid_input"));
+        assert!(call(json!({"confirm":true,"task_id":"../demo"})).contains("任务号"));
+    }
 
     #[test]
     fn image_recovery_requires_confirmation_rejects_urls_and_does_not_generate() {
@@ -8741,6 +8775,8 @@ pub fn run() {
             export_qr_merge,
             export_skill_pack,
             install_skill_pack,
+            music::run_music,
+            music::prepare_music_runtime,
             generate_video,
             resume_video,
             list_video_history,
