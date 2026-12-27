@@ -637,9 +637,9 @@ export function Sidebar({
         </div>
       )}
 
-      {/* 版本与设置/官网：干净单行 */}
+      {/* 长版本号或译文过宽时，设置和官网整体换行。 */}
       <div className={cn("px-3.5 border-t border-white/[0.08]", short ? "py-2" : "py-2.5")}>
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 whitespace-nowrap">
           <button
             onClick={() => onShowChangelog?.()}
             className="flex items-center gap-1 text-[11px] text-ink-3 hover:text-accent transition-colors"
@@ -648,7 +648,7 @@ export function Sidebar({
             <History size={11} />
             <span className="font-mono">v{version}</span>
           </button>
-          <div className="flex items-center gap-2.5">
+          <div className="ml-auto flex items-center gap-2.5">
             <button
               onClick={() => (onOpenSettings ? onOpenSettings() : onSelect("manage"))}
               className="flex items-center gap-1 text-[11px] text-ink-3 hover:text-accent transition-colors"
