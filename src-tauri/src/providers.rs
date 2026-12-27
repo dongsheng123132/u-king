@@ -9971,6 +9971,8 @@ fn image_transfer_fetches_once_and_rejects_http_errors_and_short_bodies() {
                 assert!(start.elapsed() < Duration::from_secs(10));
                 std::thread::sleep(Duration::from_millis(10));
             };
+            // macOS 上连接可能继承监听端的非阻塞模式，读取请求头时应等待下方的超时。
+            socket.set_nonblocking(false).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
