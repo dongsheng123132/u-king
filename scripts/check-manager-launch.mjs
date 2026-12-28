@@ -1,8 +1,10 @@
 /** Browser binding checks with fake Tauri calls; native PTY behavior is checked separately. */
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+const { chromium } = createRequire(import.meta.url)('playwright');
 import { mkdirSync } from 'node:fs';
-const url = process.env.UKING_DEV_URL || 'http://localhost:1430/';
+const url = process.env.UKING_DEV_URL || 'https://fixture.invalid/';
 const folder = 'C:/Users/demo/中文 项目 100% & !';
 const tools = [
   { id: 'claude-code', name: 'Claude Code CLI', installed: true, launch_cmd: 'claude', launch_app: '', config_target: 'claude', kind: 'deep' },
@@ -18,14 +20,25 @@ const tools = [
   { id: 'grok-build', name: 'Grok Build', installed: true, launch_cmd: 'grok', launch_app: '', config_target: null, kind: 'standalone' },
   { id: 'harness-doctor', name: 'Harness Doctor', installed: true, launch_cmd: 'harness-doctor --target all --no-ports', launch_app: '', config_target: null, kind: 'utility' },
   { id: 'cline', name: 'Cline CLI', installed: true, launch_cmd: 'cline', launch_app: '', config_target: null, kind: 'standalone' },
+  ...['codex', 'pi', 'antigravity-cli'].map(id => ({ id, name: id, installed: false, launch_cmd: id, launch_app: '', config_target: null, kind: 'standalone' })),
+  ...['codex-app', 'workbuddy'].map(id => ({ id, name: id, installed: true, launch_cmd: '', launch_app: id, config_target: null, kind: 'standalone' })),
   ...['clawx'].map(id => ({ id, name: id, installed: false, launch_cmd: '', launch_app: id, config_target: null, kind: 'standalone' })),
 ].map(t => ({ action: 'install', target: '', ...t, launch_mode: t.launch_app ? 'gui_app' : 'embedded_pty', hidden: false, summary: t.name }));
-const browser = await chromium.launch();
+const browser = await chromium.launch({ channel: process.env.UKING_TEST_CHANNEL });
 const errors = [];
 let page;
 try {
   page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
-  page.setDefaultTimeout(30000);
+  if (!process.env.UKING_DEV_URL) {
+    const dist = path.resolve('dist');
+    await page.route('**/*', route => {
+      const u = new URL(route.request().url());
+      const file = path.resolve(dist, '.' + (u.pathname === '/' ? '/index.html' : decodeURIComponent(u.pathname)));
+      if (u.origin !== 'https://fixture.invalid' || !file.startsWith(dist + path.sep)) return route.abort();
+      return route.fulfill({ path: file });
+    });
+  }
+  page.setDefaultTimeout(10000);
   page.setDefaultNavigationTimeout(30000);
   page.on('pageerror', e => errors.push(String(e)));
   await page.addInitScript(({ tools, folder }) => {
@@ -89,7 +102,8 @@ try {
     const toggle = page.getByTestId(group);
     if (await toggle.count()) await toggle.click();
   }
-  for (const id of ['kimi-code', 'mimo-code', 'codebuddy-code', 'qoder-cn', 'clawx']) {
+  assert.equal(await tile('clawx').count(), 0, 'ClawX must stay out of new installs');
+  for (const id of ['kimi-code', 'mimo-code', 'codebuddy-code', 'qoder-cn']) {
     const icon = tile(id).locator('[data-icon-source="brand"] img');
     await icon.waitFor();
     await icon.evaluate(img => img.decode());
@@ -109,28 +123,33 @@ try {
   await page.getByRole('button', { name: '在这里打开', exact: true }).click();
   await page.waitForFunction(() => window.testCalls.some(c => c.cmd === 'term_open_external'));
   assert.deepEqual(await page.evaluate(() => window.testCalls.find(c => c.cmd === 'term_open_external').args), { cwd: folder, cmd: 'hermes' });
-  await tile('claude-app').dblclick();
-  await page.waitForFunction(() => window.testCalls.some(c => c.cmd === 'action_parity_call' && c.args.request.action_id === 'runtime.tool.launch' && c.args.request.input.tool_id === 'claude-app'));
-  assert.equal(await page.getByTestId('launch-folder-dialog').count(), 0, 'Desktop app should launch directly');
+  for (const id of ['claude-app', 'codex-app', 'workbuddy']) {
+    await tile(id).dblclick();
+    await page.waitForFunction(tool => window.testCalls.some(c => c.cmd === 'action_parity_call' && c.args.request.action_id === 'runtime.tool.launch' && c.args.request.input.tool_id === tool), id);
+    assert.equal(await page.getByTestId('launch-folder-dialog').count(), 0, id + ' should launch directly');
+  }
   await tile('mimo-code').click();
   await page.getByTestId('toolhub-config-guide').click();
   await page.waitForFunction(() => window.testCalls.some(c => c.args?.url === 'https://mimo.mi.com/docs/zh-CN/tokenplan/integration/mimo-code'));
   await page.getByTestId('toolhub-batch-toggle').click();
-  await tile('mimo-code').click(); await tile('codebuddy-code').click(); await tile('qoder-cn').click();
+  const batch = ['codex', 'pi', 'antigravity-cli'];
+  for (const id of batch) await tile(id).click();
   await page.getByTestId('toolhub-batch-install').click();
   await page.getByText('所选软件安装流程已结束。', { exact: false }).waitFor();
   const calls = await page.evaluate(() => window.testCalls);
-  assert.deepEqual(calls.filter(c => c.cmd === 'install_tool').map(c => c.args.toolId), ['mimo-code', 'codebuddy-code', 'qoder-cn']);
+  assert.deepEqual(calls.filter(c => c.cmd === 'install_tool').map(c => c.args.toolId), batch);
   assert.equal(calls.filter(c => c.cmd === 'apply_provider').length, 0, 'Batch install must preserve existing providers');
-  assert.ok(await page.evaluate(() => window.testTools.find(tool => tool.id === 'mimo-code')?.installed), 'MiMo must be detected after installation');
-  mkdirSync('shots/manager-check', { recursive: true });
-  await page.screenshot({ path: 'shots/manager-check/install-result.png' });
+  for (const id of batch) assert.ok(await page.evaluate(key => window.testTools.find(tool => tool.id === key)?.installed, id), id + ' must be detected after installation');
+  if (process.env.UKING_PREVIEW) {
+    mkdirSync(process.env.UKING_PREVIEW, { recursive: true });
+    await page.screenshot({ path: path.join(process.env.UKING_PREVIEW, 'install-result.png') });
+  }
   await page.goto(url + '?pane=terminal&cwd=' + encodeURIComponent(folder) + '&cmd=hermes', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.testCalls.some(c => c.cmd === 'term_open'));
   const pty = await page.evaluate(() => window.testCalls.filter(c => c.cmd === 'term_open'));
   assert.ok(pty.some(c => c.args.cwd === folder && c.args.initialCmd === 'hermes'), 'Terminal window must pass cwd and initial command to native PTY');
   assert.equal(errors.length, 0, errors.join('\n'));
-  console.log('PASS: restored installed agents visible, MiMo detected after install, official sign-in label, Hermes folder launch, desktop launch, ordered batch install, preserved config, terminal cwd and initial command');
+  console.log('PASS: restored installed agents visible, retired tools preserved for existing users, official sign-in label, Hermes folder launch, desktop launch, ordered batch install, preserved config, terminal cwd and initial command');
 } catch (error) {
   console.error('UI errors:', errors);
   console.error((await page?.textContent('body').catch(() => '') || '').slice(0, 1400));

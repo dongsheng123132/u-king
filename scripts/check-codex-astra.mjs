@@ -63,7 +63,7 @@ async function check(mode) {
             if (mode === "support-en" && !window.acceptFeedback) throw new Error("HTTP 503");
             return "123";
           case "get_driver_status": return { active: { codex: "official" }, state_version: "v1", codex_own_key: true };
-          case "list_tools": return [{ id: "codex", action: "install", name: "Codex", config_target: "codex", installed, target: "codex", desc: "demo" }];
+          case "list_tools": return [{ id: "codex", action: "install", name: "Codex CLI", config_target: "codex", installed, target: "codex", desc: "demo" }];
           case "list_providers": return [{ id: "xiapan", name: "Demo", builtin_recharge: true, key_hint: "demo-key" }, { id: "official", name: "Official" }];
           case "detect_stack": return { git: yes, node: yes, npm: yes, claude: yes, codex: installed ? yes : { found: false }, codex_app: true };
           case "install_tool":
@@ -174,6 +174,8 @@ async function check(mode) {
     await click("draw");
     assert.equal(await page.getByTestId("create-group-image").getAttribute("aria-pressed"),"true");
     await page.waitForFunction(()=>localStorage.getItem("uking.studio.last")===null);
+    await page.getByPlaceholder(/描述要画的画面/).waitFor();
+    await snap("draw");
     expected.push(["recent","tts"]);
     return finish();
   }
@@ -195,6 +197,11 @@ async function check(mode) {
     assert.match(await picker.locator("option:checked").innerText(), mode === model ? /GPT-6\.3 Astra/ : mode === "deepseek-flash" ? /DeepSeek/ : /Gemini 4 Neon/);
     assert.equal(await picker.locator(`option[value="xiapan::${mode}"]`).count(), 1);
     assert.deepEqual(await calls(), []);
+    if (process.env.UKING_PREVIEW && mode === "deepseek-flash") {
+      await page.setViewportSize({width:1120,height:760});
+      await editor.fill("帮我写一条周六市集的招募通知，语气轻松，控制在 80 字以内。");
+      await page.screenshot({path:path.join(process.env.UKING_PREVIEW, "chat.png"), animations:"disabled"});
+    }
     await editor.fill("demo");
     await editor.press("Control+Enter");
     await waitCall("chat");

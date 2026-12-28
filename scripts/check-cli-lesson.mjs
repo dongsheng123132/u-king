@@ -38,7 +38,7 @@ async function fixture(mode, search = "") {
         switch (cmd) {
           case "get_env": return { platform: "macos", home_dir: "/fixture", installed: true };
           case "get_setup_state": return { next_step: "done" };
-          case "get_driver_status": return { active: { claude: "official", codex: "official" }, state_version: "v1", claude_own_key: true, codex_own_key: true };
+          case "get_driver_status": return { clawx_model: mode === "configured" ? "demo-model" : null, active: { claude: "official", codex: "official" }, state_version: "v1", claude_own_key: true, codex_own_key: true };
           case "get_device_key": return { key: "demo", charged: true, balance: { text: "¥ 10.00" } };
           case "detect_stack": return { node: {found:true}, npm: {found:true}, git: {found:true}, claude: {found:installed}, codex: {found:false} };
           case "install_tool": installed = true; calls.push([cmd,args.toolId]); return { ok:true, tool:args.toolId, version:"demo", attempts:1 };
@@ -96,6 +96,7 @@ try {
   for (const id of ["codex-app","workbuddy","clawx"]) assert.ok(!(await tiles(fresh)).includes(id));
   await fresh.getByTestId("toolhub-batch-toggle").click();
   await fresh.getByTestId("lesson-toggle").click();
+  await capture(fresh, "new");
   assert.deepEqual(await calls(fresh), []);
   await fresh.getByTestId("lesson-install").click();
   await fresh.getByRole("button",{name:"继续终端练习"}).click();
@@ -105,6 +106,14 @@ try {
   await fresh.getByText("对话工作台", {exact:true}).first().waitFor();
   assert.equal(await fresh.getByText("ClawX",{exact:true}).count(),0);
   await fresh.close();
+
+  const configured = await fixture("configured");
+  await configured.getByTestId("toolhub-group-recommended").waitFor();
+  assert.ok(!(await tiles(configured)).includes("clawx"));
+  await configured.getByRole("button",{name:/AI 设置/}).first().click();
+  await configured.getByText("ClawX",{exact:true}).first().waitFor();
+  assert.deepEqual(await calls(configured), []);
+  await configured.close();
 
   const old = await fixture("old");
   await old.getByTestId("toolhub-tile").first().waitFor();
