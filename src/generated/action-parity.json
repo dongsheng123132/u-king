@@ -1110,6 +1110,14 @@
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "ambience": {
+            "description": "Automatic local sound effects (default) or off.",
+            "enum": [
+              "auto",
+              "off"
+            ],
+            "type": "string"
+          },
           "kind": {
             "enum": [
               "reel",
@@ -1130,6 +1138,14 @@
             "enum": [
               "9:16",
               "16:9"
+            ],
+            "type": "string"
+          },
+          "speech_model": {
+            "description": "Standard (default) or higher-priced HD narration.",
+            "enum": [
+              "minimax-speech-2.8-turbo",
+              "minimax-speech-2.8-hd"
             ],
             "type": "string"
           },
@@ -1267,6 +1283,14 @@
             ],
             "type": "string"
           },
+          "speech_model": {
+            "description": "Standard (default) or higher-priced HD narration.",
+            "enum": [
+              "minimax-speech-2.8-turbo",
+              "minimax-speech-2.8-hd"
+            ],
+            "type": "string"
+          },
           "text": {
             "description": "Script idea, narration, or one comic shot per line. Use scene | speech to separate them.",
             "type": "string"
@@ -1327,6 +1351,14 @@
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "ambience": {
+            "description": "Automatic local sound effects (default) or off.",
+            "enum": [
+              "auto",
+              "off"
+            ],
+            "type": "string"
+          },
           "expected_state_version": {
             "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
             "type": "string"
@@ -1349,6 +1381,14 @@
             "enum": [
               "9:16",
               "16:9"
+            ],
+            "type": "string"
+          },
+          "speech_model": {
+            "description": "Standard (default) or higher-priced HD narration.",
+            "enum": [
+              "minimax-speech-2.8-turbo",
+              "minimax-speech-2.8-hd"
             ],
             "type": "string"
           },

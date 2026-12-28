@@ -44,6 +44,10 @@ export function estimateCost(model, durationSec, resolution) {
   return Math.round(base * durMult * resMult * 100) / 100;
 }
 
+// Integer units of 0.00001 CNY. Only these two tiers are offered in the studio.
+export const DEFAULT_SPEECH = "minimax-speech-2.8-turbo";
+export const SPEECH_RATES = Object.freeze({ [DEFAULT_SPEECH]: 20, "minimax-speech-2.8-hd": 35 });
+
 export function billableChars(text) {
   let count = 0;
   for (const ch of text) count += /\p{Script=Han}/u.test(ch) ? 2 : 1;

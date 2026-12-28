@@ -144,3 +144,15 @@ test("ASR accepts a non-streamed response and preserves an existing transcript",
   assert.equal(readFileSync(result.file, "utf8"), result.text);
   assert.equal(readFileSync(join(dir, "demo.txt"), "utf8"), "existing");
 });
+
+test("HD voice preview and synthesis use the same model", t => {
+  const { run, posts } = fixture(t, "tts");
+  const model = "minimax-speech-2.8-hd";
+  run("ok", ["--model"], false);
+  const plan = run("ok", ["--model", model, "--dry-run"]);
+  assert.equal(plan.model, model);
+  assert.equal(plan.estimate_cny, 0.0014);
+  assert.deepEqual(posts(), []);
+  assert.equal(run("ok", ["--model", model]).model, model);
+  assert.deepEqual(posts().map(p => p.model), [model]);
+});

@@ -36,7 +36,8 @@
 //    是把确定的事变回不确定。gen-asr 的位置是「转写别人给的音视频」，不是这里。
 import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, statSync, mkdirSync, mkdtempSync, rmSync, appendFileSync, existsSync } from "node:fs";
-import { billableChars } from "./xiapan-api.mjs";
+import { billableChars, DEFAULT_SPEECH, SPEECH_RATES } from "./xiapan-api.mjs";
+import { camera, captions, comicAss, measureSpeech, weather, writeRain } from "./reel-finish.mjs";
 import { assetStore } from "./reel-assets.mjs";
 import { publish, validMedia } from "./xiapan-files.mjs";
 import { resolveKey } from "./xiapan-http.mjs";
@@ -120,11 +121,14 @@ let generatorEnv = localEnv;
 // 配音重试（R5 会审裁定）：仅当 gen-tts 标记 retriable=true 时重试，同参数不换音色；
 // 最多 2 次重试（共 3 次尝试），退避 1s/3s。400/401/402/未知结果一律不重试。
 function sleepMs(ms) { return new Promise((r) => setTimeout(r, ms)); }
-async function runTtsWithRetry(generate, text, voice) {
+async function runTtsWithRetry(generate, text, voice, model) {
+  const args = ["--text", text, "--voice", voice];
+  // Preserve existing receipt fingerprints for default narration.
+  if (model !== DEFAULT_SPEECH) args.push("--model", model);
   let last = null;
   for (let attempt = 0; attempt <= 2; attempt++) {
     if (attempt > 0) logE(`  配音重试 ${attempt}/2（${["", "1s 后", "3s 后"][attempt]}）…`);
-    const r = await generate("tts", ["--text", text, "--voice", voice]);
+    const r = await generate("tts", args);
     if (r.ok) return r;
     last = r;
     if (r.retriable !== true) break; // 明确不可重试或未知结果（可能已扣费）→ 不重试
@@ -166,6 +170,13 @@ function mixBgm(video, bgm, out) {
     "-filter_complex", "[0:a]volume=1.0[voice];[1:a]volume=0.3[music];[voice][music]amix=inputs=2:duration=first:dropout_transition=0[aout]",
     "-map", "0:v", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
     "-metadata", `comment=${tag}`, "-shortest", out], "混入背景音乐");
+}
+function analyze(file) {
+  const probe = spawnSync("ffmpeg", ["-nostdin", "-hide_banner", "-nostats", "-i", file,
+    "-af", "aformat=channel_layouts=stereo,silencedetect=n=-43dB:d=0.18,ebur128=peak=true:framelog=verbose",
+    "-f", "null", "-"], { env: localEnv, timeout: 60000, windowsHide: true, encoding: "utf8", maxBuffer: 4*1024*1024 });
+  if (probe.status !== 0) throw new Error("配音响度分析失败，请检查本机 FFmpeg。");
+  return measureSpeech(probe.stderr);
 }
 function durationOf(f) {
   const r = spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f], { env: localEnv, timeout: 15000, windowsHide: true, encoding: "utf8" });
@@ -210,7 +221,7 @@ function loadShots(args) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   QUIET = !!args.quiet; JSONMODE = !!args.json;
-  if (args.help || process.argv.includes("-h")) { console.log("node gen-reel.mjs --shot <画面::运动> 或 --storyboard <分镜文件> [--mode still|video] [--ratio 9:16|16:9] [--work 续作目录] [--dry-run] [--json]"); return; }
+  if (args.help || process.argv.includes("-h")) { console.log("node gen-reel.mjs --shot <画面::运动> 或 --storyboard <分镜文件> [--mode still|video] [--ratio 9:16|16:9] [--speech-model minimax-speech-2.8-turbo|minimax-speech-2.8-hd] [--ambience auto|off] [--work 续作目录] [--dry-run] [--json]"); return; }
   PROGRESS = typeof args.progress === "string" ? args.progress : "";
 
   const { cfg, shots } = loadShots(args);
@@ -231,6 +242,11 @@ async function main() {
   const bgmPrompt = (typeof args["bgm-prompt"] === "string" && args["bgm-prompt"]) || cfg.bgm_prompt || "";
   const concurrency = Math.max(1, Math.min(4, parseInt(args.concurrency, 10) || 2));
   const mode = args.mode ?? cfg.mode;
+  const speechModel = args["speech-model"] ?? (cfg.speech_model === undefined ? DEFAULT_SPEECH : cfg.speech_model);
+  if (typeof speechModel !== "string" || !Object.hasOwn(SPEECH_RATES, speechModel))
+    fail("配音模型只支持 minimax-speech-2.8-turbo 或 minimax-speech-2.8-hd。", 2);
+  const ambience = args.ambience ?? (cfg.ambience === undefined ? (mode ? "auto" : "off") : cfg.ambience);
+  if (!["auto", "off"].includes(ambience)) fail("环境声只支持 auto 或 off。", 2);
   if (mode !== undefined && !["still", "video"].includes(mode)) fail("mode 只能是 still 或 video。", 2);
   const ratio = args.ratio ?? cfg.ratio ?? (mode ? "9:16" : "16:9");
   if (!["9:16", "16:9"].includes(ratio)) fail("画幅请选择 9:16 或 16:9。", 2);
@@ -284,6 +300,8 @@ async function main() {
   if (dialogue && narration) fail("分角色对白和全片旁白请任选一种。", 2);
   const i2v = !!(mode || args.i2v || globalRef || shots.some(s => s.cast?.length));
   const wantSub = !args["no-subtitle"] && (args.subtitle || cfg.subtitle !== false) && Boolean(dialogue || narration);
+  const scenes = shots.map(shot => ambience === "auto" && !audioPreview ? weather(shot) : { rain: false, steps: false });
+  const hasRain = scenes.some(scene => scene.rain);
   const blockers = [];
   if (!audioPreview && mode !== "still" && resolution === "1080p")
     blockers.push("虾盘云视频支持 480p 和 720p，请调整分辨率。");
@@ -295,8 +313,12 @@ async function main() {
   else {
     if (wantSub && !/\s+subtitles\s/.test(filters)) blockers.push("字幕需要带 libass 的 FFmpeg 完整版。");
     if (mode === "still" && !/\s+zoompan\s/.test(filters)) blockers.push("运镜需要 FFmpeg 的 zoompan 滤镜。");
+    if (mode && (dialogue || narration) && (!filters.includes(" ebur128 ") || !filters.includes(" silencedetect ")))
+      blockers.push("自动配音处理需要 FFmpeg 的 ebur128 和 silencedetect 滤镜。");
+    if (hasRain && !filters.includes(" alimiter ")) blockers.push("环境声混音需要 FFmpeg 的 alimiter 滤镜。");
+    if (mode && !filters.includes(" fade ")) blockers.push("淡出需要 FFmpeg 的 fade 滤镜。");
     const encoders = inspect("-encoders");
-    for (const codec of ["libx264", ...(dialogue || narration || bgm || bgmPrompt ? ["aac"] : [])])
+    for (const codec of ["libx264", ...(dialogue || narration || bgm || bgmPrompt || hasRain ? ["aac"] : [])])
       if (!encoders.includes(" " + codec + " ")) blockers.push("FFmpeg 缺少编码器 " + codec);
   }
   if (!audioPreview) for (const ref of references) {
@@ -304,6 +326,7 @@ async function main() {
   }
   if (bgm && (!existsSync(bgm) || !durationOf(bgm))) blockers.push("背景音频缺失或无法读取。");
   const plan = {
+    speech_model: speechModel, ambience, rain_shots: scenes.filter(scene => scene.rain).length,
     mode: mode || "legacy", ratio, resolution, shots: shots.length, dialogue_lines: dialogue,
     billable_chars: billableChars(narration) + shots.flatMap(s => s.lines || []).reduce((sum, l) => sum + billableChars(l.text), 0),
     image_count: audioPreview || !i2v ? 0 : shots.length,
@@ -340,7 +363,7 @@ async function main() {
       let cursor = 0;
       for (const ln of s.lines || []) {
         const v = characters[ln.speaker]?.voice || voice;
-        const r = await runTtsWithRetry(generate, ln.text, v);
+        const r = await runTtsWithRetry(generate, ln.text, v, speechModel);
         if (!r.ok) {
           if (args["allow-silent-lines"]) { warnings.push("silent_line_" + (i + 1)); continue; }
           throw new Error("第" + (i + 1) + "镜配音失败，" + r.error);
@@ -349,21 +372,31 @@ async function main() {
         if (!dur) throw new Error("配音无法读取，请检查原订单。");
         if (parts.length) cursor += LINE_GAP;
         const speaker = mode && ["A", "B"].includes(ln.speaker) ? "" : ln.speaker;
-        parts.push({ file: r.file, start: cursor, dur, text: (speaker ? speaker + "：" : "") + ln.text });
+        parts.push({ file: r.file, start: cursor, dur, ...(mode ? analyze(r.file) : {}), text: (speaker ? speaker + "：" : "") + ln.text });
         cursor += dur;
       }
       const requested = Number(s.duration ?? baseDuration);
       // 静帧不受视频模型时长上限约束。长句保留全长，动态镜头超长则在买视频前暂停。
       const sec = Math.max(MIN_SHOT, Math.round(requested), Math.ceil(cursor + 0.3));
       if (mode !== "still" && sec > MAX_SHOT) throw new Error("第" + (i + 1) + "镜对白太长，请拆镜后继续。");
+      // Give the shot a moment to settle when there is already spare room.
+      if (mode === "still" && i > 0 && parts.length) {
+        const delay = Math.min(0.22, (sec - cursor) / 4);
+        for (const line of parts) line.start += delay;
+      }
       shotDur.push(sec);
       shotAudio.push(parts);
     }
-    let narrationFile;
+    let narrationFile, narrationDuration, narrationStats;
     if (narration) {
-      const result = await runTtsWithRetry(generate, narration, voice);
+      const result = await runTtsWithRetry(generate, narration, voice, speechModel);
       if (!result.ok) throw new Error("旁白生成失败，" + result.error);
       narrationFile = result.file;
+      narrationDuration = durationOf(narrationFile);
+      // Fail before ordering the images if the planned timeline cannot hold the narration.
+      if (!narrationDuration || narrationDuration > shotDur.reduce((a, b) => a + b, 0) + 0.05)
+        throw new Error("全片旁白过长或无法读取，请调整剧本。");
+      if (mode) narrationStats = analyze(narrationFile);
     }
 
     logE("【2/5】准备分镜画面");
@@ -392,12 +425,8 @@ async function main() {
       if (mode === "still") {
         // 先按画幅居中裁切。用两倍宽高、全色度取样减少 zoompan 整像素取整带来的跳动。
         const frames = duration * 30;
-        const t = "on/" + (frames - 1);
-        const zoom = "1+0.09*(0.5-0.5*cos(PI*(" + (i % 2 ? "1-" + t : t) + ")))";
-        const vf = "scale=" + 2*w + ":" + 2*h + ":force_original_aspect_ratio=increase,crop=" + 2*w + ":" + 2*h +
-          ",setsar=1,format=yuv444p,zoompan=z='" + zoom + "':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=" + frames +
-          ":s=" + w + "x" + h + ":fps=30";
-        ff(["-i", stills[i], "-vf", vf, "-frames:v", String(frames), "-c:v", "libx264", "-preset", "veryfast",
+        const vf = camera(w, h, frames, i, shot.motion);
+        ff(["-i", stills[i], "-vf", vf, "-frames:v", String(frames), "-c:v", "libx264", "-crf", "16", "-preset", "veryfast",
           "-pix_fmt", "yuv420p", file], "第" + (i + 1) + "镜运镜");
         return file;
       }
@@ -415,10 +444,11 @@ async function main() {
 
     logE("【4/5】对齐台词和字幕");
     const subtitles = [];
-    let timeline = 0;
+    let timeline = 0, subtitleLines = 0, narrationGain = "0";
     for (const [i, file] of clips.entries()) {
       const sec = durationOf(file);
       if (!sec) throw new Error("无法读取第" + (i + 1) + "镜。");
+      scenes[i].seconds = sec;
       const parts = shotAudio[i];
       if (parts.length) {
         const last = parts.at(-1);
@@ -429,8 +459,12 @@ async function main() {
         // 音轨和字幕共用同一份毫秒偏移，避免逐句重新编码 MP3 的填充误差。
         for (const [k, line] of parts.entries()) {
           inputs.push("-i", line.file);
-          filters.push("[" + (k + 1) + ":a]adelay=" + Math.round(1000 * line.start) + ":all=1[a" + k + "]");
-          subtitles.push({ start: timeline + line.start, end: timeline + line.start + line.dur, text: line.text });
+          const adjust = mode ? "aformat=channel_layouts=stereo,volume=" + line.gain + "dB," : "";
+          filters.push("[" + (k + 1) + ":a]" + adjust + "adelay=" + Math.round(1000 * line.start) + ":all=1[a" + k + "]");
+          const start = timeline + line.start;
+          if (mode) subtitles.push(...captions({ ...line, start }));
+          else subtitles.push({ start, end: start + line.dur, text: line.text });
+          subtitleLines++;
         }
         filters.push(parts.map((_, k) => "[a" + k + "]").join("") + "amix=inputs=" + parts.length + ":normalize=0,apad[aout]");
         ff([...inputs, "-filter_complex", filters.join(";"), "-map", "0:v", "-map", "[aout]",
@@ -440,10 +474,17 @@ async function main() {
       timeline += sec;
     }
     if (narrationFile) {
-      const total = durationOf(narrationFile);
+      const total = narrationDuration;
       if (!total || total > timeline + 0.05) throw new Error("全片旁白过长或无法读取，请调整剧本。");
-      const per = total / sentences.length;
-      sentences.forEach((text, k) => subtitles.push({ start: k * per, end: (k + 1) * per, text }));
+      subtitleLines = sentences.length;
+      if (mode) {
+        const { gain, pauses } = narrationStats;
+        narrationGain = gain;
+        subtitles.push(...captions({ text: narration, start: 0, dur: total, pauses }));
+      } else {
+        const per = total / sentences.length;
+        sentences.forEach((text, k) => subtitles.push({ start: k * per, end: (k + 1) * per, text }));
+      }
     }
     if (bgmPrompt) {
       const result = await generate("bgm", ["--prompt", bgmPrompt]);
@@ -457,7 +498,20 @@ async function main() {
     params.push("--out", join(scratch, "joined.mp4"), "--resolution", w + "x" + h);
     if (dialogue) params.push("--keep-audio");
     else if (narrationFile || bgm) params.push("--audio", narrationFile || bgm);
-    if (wantSub && subtitles.length) {
+    if (mode) params.push("--fade-at", String(Math.max(0, timeline - 0.30)));
+    if (mode && narrationFile) params.push("--audio-gain", narrationGain);
+    if (hasRain) {
+      const rain = join(scratch, "rain.pcm");
+      writeRain(rain, scenes);
+      params.push("--rain-pcm", rain);
+    }
+    if (wantSub && mode) {
+      if (!subtitles.length || subtitles.length < subtitleLines || subtitles.some(c => Math.round(c.end * 100) <= Math.round(c.start * 100)))
+        throw new Error("字幕未完整覆盖对白，已停止交付。");
+      const ass = join(scratch, "lines.ass");
+      writeFileSync(ass, comicAss(subtitles, vertical), "utf8");
+      params.push("--subtitle", ass);
+    } else if (wantSub && subtitles.length) {
       const srt = join(scratch, "lines.srt");
       const lines = subtitles.map((s, i) => [
         i + 1, srtTime(s.start) + " --> " + srtTime(s.end), s.text.replace(/[\r\n]+/g, " "), ""
@@ -476,14 +530,19 @@ async function main() {
       { encoding: "utf8", env: localEnv, timeout: 15000, windowsHide: true });
     const streams = probe.status === 0 ? JSON.parse(probe.stdout).streams : [];
     const video = streams.find(s => s.codec_type === "video");
-    if (video?.width !== w || video?.height !== h || ((hasVoice || bgm) && !streams.some(s => s.codec_type === "audio")))
+    if (video?.width !== w || video?.height !== h || ((hasVoice || bgm || hasRain) && !streams.some(s => s.codec_type === "audio")))
       throw new Error("成片的画幅或音轨不完整，已停止交付。");
     const duration = Number(video.duration);
+    if (mode && (hasVoice || hasRain || bgm)) {
+      const audioDuration = Number(streams.find(s => s.codec_type === "audio")?.duration);
+      if (!audioDuration || audioDuration < duration - 0.25)
+        throw new Error("成片音轨意外提前结束，已停止交付。");
+    }
     if (!validMedia(final, "video") || !duration || Math.abs(duration - timeline) > 0.25 + shots.length * 0.08)
       throw new Error("合成后的时长或文件异常，已停止交付。");
     const bytes = statSync(final).size;
     return { ok: true, ...plan, file: publish(final, out), clips: clips.length, duration, bytes,
-      subtitles: wantSub ? subtitles.length : 0, degraded: Boolean(warnings.length), warnings,
+      subtitles: wantSub ? subtitleLines : 0, caption_count: wantSub ? subtitles.length : 0, degraded: Boolean(warnings.length), warnings,
       work: persistent || args.keep ? work : undefined, elapsed: Math.round((Date.now() - t0) / 1000) + "s" };
   } finally {
     if (!args.keep) rmSync(persistent ? scratch : work, { recursive: true, force: true });

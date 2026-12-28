@@ -241,10 +241,10 @@ export type ActionInputMap = {
   "runtime.crash.inspect": Record<string, never>;
   "runtime.creator.image.retry_download": { expected_state_version?: string; id: number; retry_token: string; };
   "runtime.creator.music.submit": { expected_state_version?: string; prompt?: string; task_id?: string; };
-  "runtime.creator.plan": { kind: "reel" | "tts" | "script"; mode?: "still" | "video"; ratio?: "9:16" | "16:9"; text: string; voice?: "Cherry" | "Marcus"; };
+  "runtime.creator.plan": { ambience?: "auto" | "off"; kind: "reel" | "tts" | "script"; mode?: "still" | "video"; ratio?: "9:16" | "16:9"; speech_model?: "minimax-speech-2.8-turbo" | "minimax-speech-2.8-hd"; text: string; voice?: "Cherry" | "Marcus"; };
   "runtime.creator.reel.script": { expected_state_version?: string; kind?: "script"; text: string; };
-  "runtime.creator.reel.submit": { expected_state_version?: string; kind?: "reel"; mode?: "still" | "video"; ratio?: "9:16" | "16:9"; text: string; voice?: "Cherry" | "Marcus"; };
-  "runtime.creator.tts.submit": { expected_state_version?: string; kind?: "tts"; text: string; voice?: "Cherry" | "Marcus"; };
+  "runtime.creator.reel.submit": { ambience?: "auto" | "off"; expected_state_version?: string; kind?: "reel"; mode?: "still" | "video"; ratio?: "9:16" | "16:9"; speech_model?: "minimax-speech-2.8-turbo" | "minimax-speech-2.8-hd"; text: string; voice?: "Cherry" | "Marcus"; };
+  "runtime.creator.tts.submit": { expected_state_version?: string; kind?: "tts"; speech_model?: "minimax-speech-2.8-turbo" | "minimax-speech-2.8-hd"; text: string; voice?: "Cherry" | "Marcus"; };
   "runtime.creator.video.submit": { expected_state_version?: string; image?: string; model?: string; prompt: string; };
   "runtime.desktop.pin": { expected_state_version?: string; };
   "runtime.device.key_adopt": { expected_state_version?: string; key: string; };

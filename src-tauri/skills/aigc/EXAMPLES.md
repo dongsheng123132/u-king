@@ -110,6 +110,7 @@ node scripts/gen-video.mjs --prompt "让这张图里的猫动起来" --image cat
 node scripts/gen-reel.mjs --storyboard sb.json --work project --out film.mp4 --dry-run --json
 ```
 
+- 高清配音在分镜顶层设 `"speech_model":"minimax-speech-2.8-hd"`，或使用 `--speech-model minimax-speech-2.8-hd`。默认标准音质。关闭本机环境声可加 `--ambience off`。回执的 `subtitles` 是覆盖的对白数，`caption_count` 是实际短字幕条数。
 - 预览检查角色、镜头、素材及环境。正式生成需预算授权，移除 `--dry-run` 即会扣费。旧脚本不填 mode 默认会调用视频模型。新版 `still` 只生成插画和语音，`video` 还会以插画为首帧逐镜生成视频。
 - 同一项目保留 `--work` 目录，按素材内容和钱包复用。修改单镜后用原命令续作。回执不明时停止，先查订单，不自动改模型或跳镜。缺少任一镜或拼接失败时不能交付。最终检查 ok、shots、clips、subtitles、duration 和 file。
 - `--preview-with-audio` 以色块代替图片和视频，**配音和配乐仍会收费**。已有音轨可用 `--bgm`。用 `--narration` 指定整段旁白时不要同时写分镜对白。

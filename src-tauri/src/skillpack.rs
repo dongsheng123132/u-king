@@ -36,6 +36,7 @@ const AIGC: Pack = Pack {
         ("scripts/gen-image.mjs", include_str!("../skills/aigc/scripts/gen-image.mjs")),
         ("scripts/gen-video.mjs", include_str!("../skills/aigc/scripts/gen-video.mjs")),
         ("scripts/creator.mjs", include_str!("../skills/aigc/scripts/creator.mjs")),
+        ("scripts/reel-finish.mjs", include_str!("../skills/aigc/scripts/reel-finish.mjs")),
         ("scripts/reel-assets.mjs", include_str!("../skills/aigc/scripts/reel-assets.mjs")),
         ("scripts/gen-reel.mjs", include_str!("../skills/aigc/scripts/gen-reel.mjs")),
         ("scripts/gen-batch.mjs", include_str!("../skills/aigc/scripts/gen-batch.mjs")),

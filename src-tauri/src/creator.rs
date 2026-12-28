@@ -22,10 +22,12 @@ fn kind_for(id: &str) -> Option<&'static str> {
 fn fields(id: &str) -> Value {
     let mut obj = json!({"text":{"type":"string","description":"Script idea, narration, or one comic shot per line. Use scene | speech to separate them."}});
     if id != CREATOR_SCRIPT {
+        obj["speech_model"] = json!({"type":"string","enum":["minimax-speech-2.8-turbo","minimax-speech-2.8-hd"],"description":"Standard (default) or higher-priced HD narration."});
         obj["voice"] = json!({"type":"string","enum":["Cherry","Marcus"],"description":"Female (default) or male voice."});
     }
     if id == CREATOR_PLAN || id == CREATOR_REEL {
         obj["mode"] = json!({"type":"string","enum":["still","video"],"description":"Local motion (default) or paid video per shot."});
+        obj["ambience"] = json!({"type":"string","enum":["auto","off"],"description":"Automatic local sound effects (default) or off."});
         obj["ratio"] = json!({"type":"string","enum":["9:16","16:9"]});
     }
     obj["kind"] = match kind_for(id) {

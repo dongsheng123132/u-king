@@ -108,6 +108,12 @@ function main() {
   if (/[^\p{L}\p{N} ._-]/u.test(font)) fail("字体名称无效。", 2);
   const fontSize = Math.max(8, Math.min(96, parseInt(args["font-size"], 10) || (h > w ? 9 : 15)));
 
+  const rain = args["rain-pcm"];
+  const gain = Number(args["audio-gain"] ?? 0);
+  const fade = Number(args["fade-at"] ?? 0);
+  if (!Number.isFinite(gain) || gain < -100 || gain > 12 || !Number.isFinite(fade) || fade < 0)
+    fail("音量或淡出参数无效。", 2);
+  if (rain && (typeof rain !== "string" || !existsSync(rain))) fail("缺少环境声文件。", 2);
   const work = mkdtempSync(join(tmpdir(), "uking-stitch-"));
   let result = null, errored = null;
   try {
@@ -129,20 +135,40 @@ function main() {
 
     // 字幕接在 concat 之后（整片一条时间轴），不是逐段烧。
     let vLabel = "[vcat]";
-    if (srt) {
+    if (srt && srt.toLowerCase().endsWith(".ass")) {
+      copyFileSync(srt, join(work, "lines.ass"));
+      chain.push("[vcat]subtitles=lines.ass[vsub]");
+      vLabel = "[vsub]";
+    } else if (srt) {
       // 字幕滤镜只接受固定相对路径，避免盘符、单引号或目录名变成滤镜语法。
       copyFileSync(srt, join(work, "lines.srt"));
       chain.push(`[vcat]subtitles=lines.srt:force_style='FontName=${font},FontSize=${fontSize},PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,BorderStyle=3,Outline=1,Shadow=0,MarginV=20'[vsub]`);
       vLabel = "[vsub]";
     }
 
+    if ("fade-at" in args) {
+      chain.push(vLabel + "fade=t=out:st=" + fade + ":d=0.30[vfade]");
+      vLabel = "[vfade]";
+    }
     const staged = join(work, "joined.mp4");
     const cmd = ["-nostdin", "-y"];
     for (const f of inputs) cmd.push("-i", resolve(f));
-    if (audio) cmd.push("-i", resolve(audio));
+    let audioLabel = keepAudio ? "[acat]" : "";
+    if (audio) {
+      cmd.push("-i", resolve(audio));
+      chain.push("[" + inputs.length + ":a]aformat=channel_layouts=stereo,volume=" + gain + "dB,apad[voice]");
+      audioLabel = "[voice]";
+    }
+    if (rain) {
+      cmd.push("-f", "s16le", "-ar", "44100", "-ac", "2", "-i", resolve(rain));
+      const index = inputs.length + Number(Boolean(audio));
+      const mix = audioLabel ? "amix=inputs=2:duration=first:normalize=0," : "";
+      chain.push(audioLabel + "[" + index + ":a]" + mix + "alimiter=limit=0.94:level=false:latency=1[mixed]");
+      audioLabel = "[mixed]";
+    }
     cmd.push("-filter_complex", chain.join(";"), "-map", vLabel);
-    if (keepAudio) cmd.push("-map", "[acat]", "-c:a", "aac", "-b:a", "192k");
-    else if (audio) cmd.push("-map", `${inputs.length}:a`, "-af", "apad", "-shortest", "-c:a", "aac", "-b:a", "192k");
+    if (audioLabel) cmd.push("-map", audioLabel, "-c:a", "aac", "-b:a", "192k");
+    if (audio) cmd.push("-shortest");
     cmd.push("-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "20", staged);
 
     logE(`拼接 ${inputs.length} 段 → ${w}x${h}@${fps}fps${keepAudio ? "，保留各段音轨" : audio ? "，配音 " + audio : ""}${srt ? "，烧字幕" : ""}…`);
