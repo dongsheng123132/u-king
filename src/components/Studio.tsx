@@ -124,7 +124,7 @@ export default function Studio({ kind, onToast, onRecharge }: {
           </select>
           {voice === "LittleGirl" && <span className="self-center text-xs text-ink-2">{t("童声语速较慢，适合短台词。")}</span>}
         </div>
-        <details key={kind} className="group/advanced text-[13px] text-ink-2">
+        <details key={"advanced-" + kind} className="group/advanced text-[13px] text-ink-2">
           <summary data-testid="studio-advanced" className="w-fit cursor-pointer hover:text-ink-0">
             {t("高级设置")}{hd && <span className="ml-2 font-medium text-accent group-open/advanced:hidden">{t("高清音质 HD")}</span>}
           </summary>
