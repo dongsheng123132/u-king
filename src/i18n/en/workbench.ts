@@ -3,6 +3,7 @@ export const workbench: Record<string, string> = {
   "创作与技能": "Create & skills",
   "收起核对结果": "Hide results",
   "查看本轮结果": "Review this turn",
+  "超时前模型接口正在重试，请检查网络和模型服务状态。": "The model request was retrying before timeout. Check your connection and model service. ",
   "本地核对不调用模型，不重跑任务。": "Local checks do not call a model or rerun the task.",
   "记录有缺失或冲突，无法确认结果。": "Records are missing or inconsistent. The result is unconfirmed.",
   "工具未返回完整结果，请先核对原文件。": "A tool did not finish reporting. Check the original file first.",

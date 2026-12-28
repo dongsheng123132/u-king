@@ -263,22 +263,44 @@ fn should_remember_session(code: Option<i32>, stalled: bool, interrupted: bool, 
     interrupted && saw_output
 }
 
+// 工作台的 API_TIMEOUT_MS 和 Bash 最长运行时间均为 10 分钟。
+// 允许 CLI 先报错或交回工具结果，再给管道收尾留 30 秒。
+const CLAUDE_LONG_WAIT: Duration = Duration::from_secs(600 + 30);
+
+fn claude_progress(raw: &Value, events: &[Value], current: Duration) -> Option<Duration> {
+    let inner = if raw["type"] == "stream_event" { &raw["event"] } else { raw };
+    if inner["type"] == "system" && inner["subtype"] == "api_retry" {
+        return None;
+    }
+    let normal = Duration::from_secs(STALL_SECS);
+    let mut limit = if inner["type"] == "result" { normal } else { current };
+    for ev in events {
+        limit = match ev["kind"].as_str() {
+            Some("session" | "tool_end") => CLAUDE_LONG_WAIT,
+            Some("tool_input") if ev["name"] == "Bash" => CLAUDE_LONG_WAIT,
+            Some("text" | "text_done" | "tool_start" | "tool_input") => normal,
+            _ => limit,
+        };
+    }
+    Some(limit)
+}
+
 /// 收尾事件（`done`）的构造 —— 纯函数，**只有一个出口**。
 ///
 /// 抽出来的理由：`hint` 是「什么时候许带、带什么」的判断，藏在一个 60 行的 `run_turn` 里
 /// 就没法回归（要验它得真起一个 claude 进程、还得让上游配合报错）。抽成纯函数后，
 /// 「超时不带」「成功不带」「真聊太长（探针没命中）不带」「命中配置才带」四条都能钉住。
 fn settle_event(
-    stalled: bool,
+    stalled: Option<u64>,
     interrupted: bool,
     code: Option<i32>,
     err_text: String,
     ctx_hint: Option<(String, String, String)>,
 ) -> Value {
-    if stalled {
+    if let Some(seconds) = stalled {
         return serde_json::json!({
             "kind": "done", "status": "timeout",
-            "stall_secs": STALL_SECS,
+            "stall_secs": seconds,
         });
     }
     if interrupted {
@@ -486,27 +508,27 @@ fn run_turn(
     let mut pending_sid: Option<String> = None;
     // 有没有真的出过内容（文本/工具）。中断前只出过 init 的那些轮，不算「这条会话有东西」。
     let mut saw_output = false;
+    let mut limit = Duration::from_secs(STALL_SECS);
+    let mut retrying = false;
     if let Some(so) = stdout {
         for line in BufReader::new(so).lines().map_while(Result::ok) {
-            let line = line.trim();
-            // 🔴 `api_retry` 不算「还活着」—— 它证明的恰恰是**上游没接住**。
-            // 在这里给它打卡的代价，是「5 分钟静默即挂」的保护当场失效：一次重试把死线
-            // 往后推一次，`max_retries:10` 就能把它推成十几二十分钟（2026-11-02 客户那轮
-            // 实测 26 分 11 秒、0 token，界面从头到尾一动不动，最后还只得到一句「我没认出」）。
-            // 其余行（含空行 / 非 JSON）照旧算活着 —— 它们才是「那头还在干活」的证据。
-            if !line.contains("api_retry") {
-                wd.beat();
-            }
-            if line.is_empty() {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
-                continue; // 非 JSON 行（极少）忽略
             };
             if v["type"] == "result" && !state.completed() {
                 on_event.capture_result(&v);
             }
-            for ev in state.map_event(&v) {
+            let events = state.map_event(&v);
+            let progress = claude_progress(&v, &events, limit);
+            // 重试期间的状态通知、心跳不能重置静默计时或清掉重试提示。
+            if !retrying || !events.is_empty() || matches!(v["type"].as_str(),
+                Some("stream_event" | "assistant" | "user" | "result" | "content_block_delta"))
+            {
+                wd.observe_claude(progress);
+                retrying = progress.is_none();
+                limit = progress.unwrap_or(Duration::from_secs(STALL_SECS));
+            }
+            for ev in events {
                 reply.observe(&ev);
                 tlog.on_event(
                     ev.get("kind").and_then(|k| k.as_str()).unwrap_or(""),
@@ -586,7 +608,12 @@ fn run_turn(
     };
     // 部分 CLI 在 result 报错后仍以 0 退出，不能据此把失败显示成成功。
     let effective_code = if !state.completed() && code == Some(0) { None } else { code };
-    let mut done = settle_event(wd.stalled(), interrupted, effective_code, err_text, ctx_hint);
+    let mut done = settle_event(
+        wd.stalled().then(|| wd.idle_secs()), interrupted, effective_code, err_text, ctx_hint,
+    );
+    if wd.stalled() && retrying {
+        done["api_retry"] = Value::Bool(true);
+    }
     reply.finish(&done, state.completed());
     if let Some(obj) = done.as_object_mut() {
         obj.insert("billing".into(), serde_json::json!(billing));
@@ -1101,6 +1128,34 @@ mod thread_identity_tests {
 mod settle_event_tests {
     use super::*;
 
+    #[test]
+    fn claude_wait_tracks_protocol_and_ignores_only_real_retries() {
+        use serde_json::json;
+        let normal = Duration::from_secs(300);
+        let long = Duration::from_secs(630);
+        let mut state = ProtocolState::new(true);
+        let mut step = |raw: Value, current| {
+            claude_progress(&raw, &state.map_event(&raw), current)
+        };
+        assert_eq!(step(json!({"type":"system","subtype":"init"}), normal), Some(long));
+        let retry = json!({"type":"system","subtype":"api_retry"});
+        assert_eq!(step(retry.clone(), long), None);
+        assert_eq!(step(json!({"type":"stream_event","event":retry}), long), None);
+        let text = json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"api_retry"}});
+        assert_eq!(step(text, long), Some(normal));
+        for (name, limit) in [("Bash", long), ("Read", normal)] {
+            let tool = json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"demo","name":name,"input":{}}
+            ]}});
+            assert_eq!(step(tool, normal), Some(limit));
+            let end = json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"demo","content":"demo"}
+            ]}});
+            assert_eq!(step(end, normal), Some(long));
+        }
+        assert_eq!(step(json!({"type":"result","subtype":"success"}), long), Some(normal));
+    }
+
     fn hint() -> Option<(String, String, String)> {
         Some(("/h/.claude/settings.json".into(), "CLAUDE_CODE_MAX_CONTEXT_TOKENS".into(), "4000".into()))
     }
@@ -1109,7 +1164,7 @@ mod settle_event_tests {
     /// 界面才有依据说「不是聊天记录太长」。
     #[test]
     fn context_limit_hint_rides_along_with_the_error() {
-        let ev = settle_event(false, false, Some(1), "Prompt is too long".into(), hint());
+        let ev = settle_event(None, false, Some(1), "Prompt is too long".into(), hint());
         assert_eq!(ev["status"], "error");
         assert_eq!(ev["hint"]["kind"], "context_limit");
         assert_eq!(ev["hint"]["value"], "4000");
@@ -1120,7 +1175,7 @@ mod settle_event_tests {
     /// 真聊太长（探针没命中）⇒ 不带 hint，界面保持原来的分类建议。
     #[test]
     fn genuine_long_conversation_gets_no_hint() {
-        let ev = settle_event(false, false, Some(1), "Prompt is too long".into(), None);
+        let ev = settle_event(None, false, Some(1), "Prompt is too long".into(), None);
         assert_eq!(ev["status"], "error");
         assert!(ev.get("hint").is_none(), "配置正常时不许乱指配置");
     }
@@ -1128,16 +1183,16 @@ mod settle_event_tests {
     /// 成功 / 中断 / 超时都不该带 hint —— 它们根本不是这个病。
     #[test]
     fn other_outcomes_never_carry_the_hint() {
-        let ok = settle_event(false, false, Some(0), String::new(), hint());
+        let ok = settle_event(None, false, Some(0), String::new(), hint());
         assert_eq!(ok["status"], "ok");
         assert!(ok.get("hint").is_none());
 
-        let interrupted = settle_event(false, true, None, "x".into(), hint());
+        let interrupted = settle_event(None, true, None, "x".into(), hint());
         assert_eq!(interrupted["status"], "interrupted");
 
-        let timeout = settle_event(true, false, None, String::new(), hint());
+        let timeout = settle_event(Some(630), false, None, String::new(), hint());
         assert_eq!(timeout["status"], "timeout");
-        assert_eq!(timeout["stall_secs"], STALL_SECS);
+        assert_eq!(timeout["stall_secs"], 630);
         assert!(timeout.get("hint").is_none());
     }
 }

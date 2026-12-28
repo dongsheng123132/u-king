@@ -598,6 +598,19 @@ try {
   console.log("passed React input bursts, 3 x 130");
   await checkPanelRecovery();
   await checkDoneOrdering();
+  const slow = await open("claude");
+  await send(slow, "demo slow reply");
+  await finish(slow, [{ kind: "session" }, { kind: "done", status: "timeout", stall_secs: 630 }], null);
+  assert.match(await recovery(slow).innerText(), /上轮在等待回复时超时.*630 秒/s);
+  assert.doesNotMatch(await recovery(slow).innerText(), /模型接口正在重试/);
+  await send(slow, "demo retry");
+  await finish(slow, [{ kind: "session" }, { kind: "done", status: "timeout", stall_secs: 300, api_retry: true }], null);
+  assert.match(await recovery(slow).innerText(), /300 秒.*模型接口正在重试/s);
+  await reload(slow);
+  assert.match(await recovery(slow).innerText(), /模型接口正在重试/);
+  await slow.close();
+  console.log("passed Claude extended wait and retry timeout");
+
   const panel = await open("claude");
   await send(panel, "demo 写文件");
   await finish(panel, [

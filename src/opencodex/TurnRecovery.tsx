@@ -11,6 +11,7 @@ export type TurnGap = {
   status: "pending" | "timeout" | "interrupted" | "incomplete";
   stage?: Stage;
   seconds?: number;
+  apiRetry?: boolean;
   turnId?: string;
   received?: number;
   expected?: number;
@@ -22,6 +23,7 @@ export type TurnGap = {
 export function validStoredGap(gap?: TurnGap) {
   return gap === undefined || (!!gap && ["pending", "timeout", "interrupted", "incomplete"].includes(gap.status)
     && (gap.stage === undefined || ["startup", "tool", "await", "stream"].includes(gap.stage))
+    && (gap.apiRetry === undefined || typeof gap.apiRetry === "boolean")
     && (gap.seconds === undefined || validCount(gap.seconds))
     && (gap.received === undefined || validCount(gap.received))
     && (gap.expected === undefined || validCount(gap.expected))
@@ -34,11 +36,12 @@ export function pendingTurn() {
   return { status: "pending" as const, turnId, received: 0 };
 }
 
-export type TurnEnd = { kind: string; status?: string; message?: string; stall_secs?: number; received?: number; expected?: number; uncertain?: boolean; finalText?: string };
+export type TurnEnd = { kind: string; status?: string; message?: string; stall_secs?: number; api_retry?: boolean; received?: number; expected?: number; uncertain?: boolean; finalText?: string };
 export function turnGap(event: TurnEnd, stage: Stage): TurnGap | undefined {
   switch (event.status) {
     case "ok": return undefined;
     case "timeout": return { status: "timeout", stage, uncertain: event.uncertain, received: event.received,
+      apiRetry: event.api_retry === true,
       seconds: validCount(event.stall_secs) ? event.stall_secs : undefined };
     case "interrupted":
     case "cancelled": return { status: "interrupted", uncertain: event.uncertain, received: event.received };
@@ -284,6 +287,7 @@ export function TurnRecovery({ gap, draft, engine = "chat", taskId, restore, has
         </button>
       </div>
       {gap.seconds && gap.seconds > 0 ? t("已等待 {seconds} 秒，没有新进展。", { seconds: gap.seconds }) + " " : null}
+      {gap.apiRetry && t("超时前模型接口正在重试，请检查网络和模型服务状态。")}
       {t("本地核对不调用模型，不重跑任务。")}
       {open && <TurnReview gap={gap} taskId={taskId} engine={engine} hasOpenTools={hasOpenTools}
           hasOutput={hasOutput} files={files} draft={draft}>

@@ -43,12 +43,7 @@ pub(crate) const GUARD_PROMPT: &str = "\
 3. 说人话：少贴命令和路径，多说「我在做什么 / 做完了什么 / 你现在能拿到什么」。
 4. 做完了要给出成品文件的完整路径，别只说「已生成」。";
 
-/// 「多久没动静算它挂了」。判据是**静默时长**，不是总时长 —— 一个正经的大活跑二十分钟是合理的
-/// （它一路都在吐事件），但五分钟一个字节都没有，那边基本就是死了。
-///
-/// 为什么是 5 分钟：我们给 claude 的 Bash 工具设了 3 分钟硬上限（`BASH_MAX_TIMEOUT_MS`），
-/// 正常静默不会超过三分多；流式又开着 partial 事件，模型在想的时候也一直有动静。
-/// 留 5 分钟余量既够宽容，又不至于让人干等。
+/// 默认静默上限。Claude 等待模型和执行长命令时另给内层超时留出收尾时间。
 pub(crate) const STALL_SECS: u64 = 300;
 
 // ---------------------------------------------------------------------------
@@ -169,6 +164,26 @@ fn stop_before_spawn_and_stale_stop_never_launch_or_cancel_another_turn() {
     }
 }
 
+struct IdleWindow {
+    last: Instant,
+    limit: Duration,
+}
+
+impl IdleWindow {
+    fn expired(&self) -> bool {
+        self.last.elapsed() >= self.limit
+    }
+
+    fn observe(&mut self, progress: Option<Duration>) {
+        if let Some(limit) = progress {
+            self.last = Instant::now();
+            self.limit = limit;
+        } else {
+            self.limit = self.limit.min(Duration::from_secs(STALL_SECS));
+        }
+    }
+}
+
 /// 静默看门狗 —— 「多久没动静就把整棵进程树收掉」。
 ///
 /// **两个大脑共用一份**：claude 和 codex 的卡死形态一模一样（在等一个永远不会结束的子进程），
@@ -177,7 +192,7 @@ fn stop_before_spawn_and_stale_stop_never_launch_or_cancel_another_turn() {
 /// pc-***（2026-08-03）就是死在没有这条线上：客户问「帮我调试一下这个软件」，claude 在 Bash 里
 /// 起了项目的 `serve --port 8790`（永不退出），把自己挂死 25 分钟，UI 上只有一个转圈。
 pub(crate) struct Watchdog {
-    beat: Arc<Mutex<Instant>>,
+    beat: Arc<Mutex<IdleWindow>>,
     finished: Arc<AtomicBool>,
     stalled: Arc<AtomicBool>,
 }
@@ -190,7 +205,7 @@ impl Watchdog {
     /// 调用方那个 `lines()` 循环自然收尾 —— 不需要额外的跨线程唤醒。
     fn spawn(stop: process::Stop, stall: Duration) -> Self {
         let wd = Self {
-            beat: Arc::new(Mutex::new(Instant::now())),
+            beat: Arc::new(Mutex::new(IdleWindow { last: Instant::now(), limit: stall })),
             finished: Arc::new(AtomicBool::new(false)),
             stalled: Arc::new(AtomicBool::new(false)),
         };
@@ -198,8 +213,11 @@ impl Watchdog {
         std::thread::spawn(move || {
             while !finished.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
-                let idle = beat.lock().map(|b| b.elapsed()).unwrap_or_default();
-                if idle > stall && !finished.swap(true, Ordering::AcqRel) {
+                // 在同一把锁内核对最后进展与当前阶段的时限，避免误杀刚恢复的任务。
+                let expired = beat.lock().is_ok_and(|b| {
+                    b.expired() && !finished.swap(true, Ordering::AcqRel)
+                });
+                if expired {
                     stalled.store(true, Ordering::Relaxed);
                     stop.cancel();
                     return;
@@ -209,11 +227,25 @@ impl Watchdog {
         wd
     }
 
-    /// 收到一行输出就打一次卡。**空行/非 JSON 行也要打** —— 它们同样证明那头还没死。
+    /// 固定时限的驱动只更新最后进展时间。
     pub fn beat(&self) {
         if let Ok(mut b) = self.beat.lock() {
-            *b = Instant::now();
+            b.last = Instant::now();
         }
+    }
+
+    /// Some 表示真实进展；None 表示上游重试，只收紧时限，不刷新起点。
+    fn observe_claude(&self, progress: Option<Duration>) {
+        if let Ok(mut b) = self.beat.lock() {
+            if self.finished.load(Ordering::Acquire) {
+                return;
+            }
+            b.observe(progress);
+        }
+    }
+
+    fn idle_secs(&self) -> u64 {
+        self.beat.lock().map(|b| b.last.elapsed().as_secs()).unwrap_or_default()
     }
 
     /// 这一轮收尾了，看门狗下班（别让它在后台空转到超时）。
@@ -434,7 +466,7 @@ impl TurnLog {
                 format!("工具执行:{}", tool.unwrap_or("?"))
             }
             // 工具回来了 —— 接下来这段是**等模型下一步**（pc-*** 最后那 17 分钟就在这儿）
-            "tool_end" => "等模型回话".into(),
+            "session" | "tool_end" => "等模型回话".into(),
             // 消息正在流 —— 这段静默是**流中断档**（pc-*** 那 21 分钟就在这儿）
             "text" | "text_done" => "消息流中".into(),
             _ => self.phase.clone(),
@@ -638,9 +670,46 @@ mod turnlog_tests {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod watchdog_tests {
     use super::*;
+
+    #[test]
+    fn retry_does_not_buy_another_wait_window() {
+        let last = Instant::now() - Duration::from_secs(301);
+        let mut window = IdleWindow { last, limit: Duration::from_secs(630) };
+        assert!(!window.expired());
+        window.observe(None);
+        window.observe(None);
+        assert_eq!(window.last, last);
+        assert!(window.expired());
+        window.observe(Some(Duration::from_secs(300)));
+        assert!(!window.expired());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_reply_survives_five_minutes_but_retries_cannot_keep_process_alive() {
+        let (mut child, stop) = process::spawn(std::process::Command::new("/bin/sleep").arg("15"))
+            .expect("spawn silent child");
+        let wd = Watchdog::spawn(stop, Duration::from_secs(STALL_SECS));
+        wd.observe_claude(Some(Duration::from_secs(630)));
+        // 模拟已等 301 秒，跨过一次真实的看门狗轮询。
+        wd.beat.lock().unwrap().last = Instant::now() - Duration::from_secs(301);
+        std::thread::sleep(Duration::from_millis(450));
+        assert!(child.try_wait().unwrap().is_none());
+        wd.observe_claude(None);
+        let killed = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            child.try_wait().unwrap().is_some()
+        });
+        if !killed {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        assert!(killed && wd.stalled());
+        assert!(wd.idle_secs() >= 301);
+    }
 
     /// 起一个**真的会挂住**的子进程，用 1 秒死线的看门狗盯它，断言它真被收走了。
     ///
