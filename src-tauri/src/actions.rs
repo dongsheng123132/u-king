@@ -330,6 +330,8 @@ pub const CRASH_INSPECT: &str = "runtime.crash.inspect";
 /// Codex 代理自愈全被刻意关掉了 —— 而降权是**静默**的，从界面上跟「调度器坏了」长得一模一样。
 /// 没有这条动作，排障的人会去查调度器、查配置、查上游，而真相只是「你开了两个」。
 pub const INSTANCE_INSPECT: &str = "runtime.instance.inspect";
+pub const LESSON_PREPARE: &str = "runtime.lesson.prepare";
+pub const LESSON_INSPECT: &str = "runtime.lesson.inspect";
 pub const STACK_INSPECT: &str = "runtime.stack.inspect";
 /// 虾盘云模型目录（哪些模型、哪个收图、默认/满血档）+ 它来自内嵌/缓存/线上哪一环。
 /// 前端「换模型」下拉和后端 `providers.rs` 的识图声明读的是同一份（`model_catalog.rs`）。

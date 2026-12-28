@@ -125,6 +125,10 @@ export const ACTION = {
   RUNTIME_INSTANCE_INSPECT: "runtime.instance.inspect",
   /** Append-only local record of what happened on this machine: which Action Core actions ran (from GUI / CLI / MCP) and which tools the AI called, with outcome and timing. Paths and commands are redacted before they are written. Records U-King actions only — never keyboard, windows, clipboard or other processes. Local only, never uploaded. */
   RUNTIME_JOURNAL_INSPECT: "runtime.journal.inspect",
+  /** Check the original notes and report the non-empty text output path. Never runs the model. */
+  RUNTIME_LESSON_INSPECT: "runtime.lesson.inspect",
+  /** Create three fictional notes in a new U-King-Labs folder. Never overwrite existing files. */
+  RUNTIME_LESSON_PREPARE: "runtime.lesson.prepare",
   /** The curated shelf of open-weight models U-King can download, plus which quantisations of each are already on this disk. The shelf itself is hot-delivered (server first, embedded copy as fallback) so it can be refreshed without shipping an exe. Sizes carried here are approximate by design — the exact quantisation list and byte sizes are asked of the model host at download time, because those change upstream and a stale number would blow up the customer's disk. Reads only. */
   RUNTIME_LOCALLLM_CATALOG: "runtime.localllm.catalog",
   /** Fetch one quantisation of a shelf model into the download folder, resuming a half-finished file rather than starting over, and verifying the finished bytes against the size the host reported. Idempotent: an already-complete file is skipped, so re-running costs nothing. A model is tens of GB — this can run for hours on a home connection. */
@@ -252,6 +256,8 @@ export type ActionInputMap = {
   "runtime.identity.publish": { expected_state_version?: string; };
   "runtime.instance.inspect": Record<string, never>;
   "runtime.journal.inspect": { days?: number; };
+  "runtime.lesson.inspect": { lesson_id: string; };
+  "runtime.lesson.prepare": { expected_state_version?: string; lesson_id: string; };
   "runtime.localllm.catalog": { model_id?: string; refresh?: boolean; };
   "runtime.localllm.download": { dir?: string; expected_state_version?: string; model_id: string; quant: string; };
   "runtime.localllm.inspect": Record<string, never>;
@@ -346,6 +352,8 @@ export type ActionOutputMap = {
   "runtime.identity.publish": Record<string, unknown>;
   "runtime.instance.inspect": Record<string, unknown>;
   "runtime.journal.inspect": Record<string, unknown>;
+  "runtime.lesson.inspect": Record<string, unknown>;
+  "runtime.lesson.prepare": Record<string, unknown>;
   "runtime.localllm.catalog": Record<string, unknown>;
   "runtime.localllm.download": Record<string, unknown>;
   "runtime.localllm.inspect": Record<string, unknown>;

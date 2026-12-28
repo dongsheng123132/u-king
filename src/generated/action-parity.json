@@ -1205,6 +1205,118 @@
     {
       "bindings": [
         {
+          "surface": "desktop",
+          "target": "tauri:command/action_run"
+        },
+        {
+          "surface": "cli",
+          "target": "cli:action run runtime.lesson.prepare --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_lesson_prepare"
+        }
+      ],
+      "description": "Create three fictional notes in a new U-King-Labs folder. Never overwrite existing files.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "always",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 10000
+      },
+      "id": "runtime.lesson.prepare",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "lesson_id": {
+            "description": "16 hexadecimal digits per attempt. Reuse on retry.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "lesson_id"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "cwd",
+          "output",
+          "pristine"
+        ],
+        "type": "object"
+      },
+      "title": "Prepare the CLI practice folder"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "desktop",
+          "target": "tauri:command/action_run"
+        },
+        {
+          "surface": "cli",
+          "target": "cli:action run runtime.lesson.inspect --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_lesson_inspect"
+        }
+      ],
+      "description": "Check the original notes and report the non-empty text output path. Never runs the model.",
+      "effects": {
+        "audit_required": false,
+        "class": "read",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "low"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 10000
+      },
+      "id": "runtime.lesson.inspect",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "lesson_id": {
+            "description": "The 16-digit hexadecimal ID used to prepare the lesson.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "lesson_id"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "cwd",
+          "output",
+          "pristine"
+        ],
+        "type": "object"
+      },
+      "title": "Check the CLI practice folder"
+    },
+    {
+      "bindings": [
+        {
           "surface": "cli",
           "target": "cli:action run runtime.hermes_browser.inspect --json --no-input"
         },

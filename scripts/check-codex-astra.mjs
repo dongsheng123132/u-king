@@ -110,7 +110,7 @@ async function check(mode) {
     await page.close();
     console.log("passed", mode);
   };
-  if ([model, "gemini-4-neon"].includes(mode)) {
+  if (["deepseek-flash", model, "gemini-4-neon"].includes(mode)) {
     assert.equal(await page.getByTestId("cloud-music").isVisible(), false);
     const visible = await page.getByTestId("cloud-start").evaluate(el => [...el.querySelectorAll("button")].every(b => {
       const r = b.getBoundingClientRect();
@@ -125,7 +125,7 @@ async function check(mode) {
     await editor.waitFor();
     const picker = page.getByTestId("cloud-chat-model");
     assert.equal(await picker.inputValue(), "xiapan::" + mode);
-    assert.match(await picker.locator("option:checked").innerText(), mode === model ? /GPT-6\.3 Astra/ : /Gemini 4 Neon/);
+    assert.match(await picker.locator("option:checked").innerText(), mode === model ? /GPT-6\.3 Astra/ : mode === "deepseek-flash" ? /DeepSeek/ : /Gemini 4 Neon/);
     assert.equal(await picker.locator(`option[value="xiapan::${mode}"]`).count(), 1);
     assert.deepEqual(await calls(), []);
     await editor.fill("demo");
@@ -245,7 +245,7 @@ async function check(mode) {
 
 try {
   const modes = process.argv.slice(2);
-  for (const mode of modes.length ? modes : [model, "gemini-4-neon", "recharge", "blocked", "support", "support-en", "no-node", "music", "video", "cli", "clean", "existing", "byok", "blank", "cancel"]) await check(mode);
+  for (const mode of modes.length ? modes : ["deepseek-flash", model, "gemini-4-neon", "recharge", "blocked", "support", "support-en", "no-node", "music", "video", "cli", "clean", "existing", "byok", "blank", "cancel"]) await check(mode);
 } finally {
   await browser.close();
 }

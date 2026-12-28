@@ -54,6 +54,7 @@ import { AnchoredMenu } from "./components/AnchoredMenu";
 import { ACTION, createTauriActionClient } from "./generated/action-client";
 import type { SettingsTab } from "./Manager";
 import { getLaunchPref } from "./toolhub/launchPref";
+import { CliLesson } from "./toolhub/CliLesson";
 import { LaunchFolderDialog } from "./toolhub/LaunchFolderDialog";
 import { ensureDefaultDriver } from "./lib/ensureDriver";
 
@@ -185,7 +186,10 @@ export function App() {
     localStorage.getItem("uking.theme") === "dark" ? "dark" : "light",
   );
   // 对话式安装向导：runId 每次 +1 强制重开新会话
-  const [wizard, setWizard] = useState<{ runId: number; preselect: string | string[] | null } | null>(null);
+  const [lessonTool, setLessonTool] = useState("");
+  const [lessonOpen, setLessonOpen] = useState(false);
+  const [lessonAttempt, setLessonAttempt] = useState<string | null>(null);
+  const [wizard, setWizard] = useState<{ lesson?: boolean; runId: number; preselect: string | string[] | null } | null>(null);
   // 左侧边栏：workbench=工作台（对话+终端）/ create=AI 创作 / toolhub=我的 AI / manage=AI 设置。
   // 首屏直接进入「我的 AI」。工具检测可以晚到，但不能覆盖用户或深链已经选好的页面。
   const [tab, setTab] = useState<TabId>("toolhub");
@@ -406,8 +410,8 @@ export function App() {
       readDriver(),
     ]);
     setEnv(e);
-    // 过滤掉后端标记 hidden 的工具（Codex CLI / OpenClaw CLI）—— 全应用统一只见可见工具
-    const t = raw.filter((x) => !x.hidden);
+    // Only trim the install catalogue. Keep installed tools, account detection and repair paths.
+    const t = raw.filter((x) => !x.hidden && (x.installed || !RETIRED_INSTALLS.has(x.id)));
     setTools(t);
     window.dispatchEvent(new Event("uking:stack-updated"));
     setDetectingTools(false);
@@ -885,9 +889,10 @@ export function App() {
 
   const startWizard = () => setWizard((w) => ({ runId: (w?.runId ?? 0) + 1, preselect: null }));
   // "all" 保留旧入口参数。只装 Claude Code 和必要环境，已有账号保持原样。
-  const startInstallAll = () => {
+  const startInstallAll = () => beginSetup(false);
+  const beginSetup = (lesson: boolean) => {
     setTab("setup");
-    setWizard((w) => ({ runId: (w?.runId ?? 0) + 1, preselect: "all" }));
+    setWizard((w) => ({ runId: (w?.runId ?? 0) + 1, preselect: "all", lesson }));
   };
 
   // 一键接虾盘云：用设备内置 Key 把已装的 AI 工具接到虾盘云（国内直连）。
@@ -1363,6 +1368,15 @@ export function App() {
                   detecting={detectingTools}
                   historyButton={<SessionJump onEnter={() => setTab("workbench")} />}
                   cloudStart={<CloudStart home={env?.home_dir} wallet={deviceKey}
+                    lesson={<CliLesson tools={tools} detecting={detectingTools} open={lessonOpen}
+                      choice={lessonTool} setChoice={setLessonTool}
+                      describe={tool => {
+                        const label = configurationLabelFor(tool, driver);
+                        const source = label ? tr(label) : tool.config_target && driver?.active?.[tool.config_target] === "xiapan" ? tr("虾盘云") : null;
+                        return [source, currentModelFor(tool, driver)].filter(Boolean).join(" · ");
+                      }}
+                      setOpen={setLessonOpen} attempt={lessonAttempt} setAttempt={setLessonAttempt}
+                      install={() => beginSetup(true)} manage={() => setTab("manage")} onUseFolder={launchTool} />}
                     onEnter={() => setTab("workbench")}
                     onCodex={() => {
                       setWizard(w => ({ runId: (w?.runId ?? 0) + 1, preselect: "codex-astra" }));
@@ -1447,6 +1461,7 @@ export function App() {
                   <Wizard
                     key={wizard.runId}
                     preselect={wizard.preselect}
+                    lesson={wizard.lesson}
                     targetsForTool={(id) => toolTargets(tools.find((tool) => tool.id === id) ?? { id })}
                     onFinished={refresh}
                     onHandoffToAssistant={(prompt) => {
@@ -2049,27 +2064,9 @@ export function toolTargets(t: Pick<ToolInfo, "id" | "config_target">): string[]
  */
 export const LAB_TOOLS = new Set<string>();
 
-/**
- * 「我的 AI → 可安装」区的**推荐名单**（有序，按这个顺序摆）。2026-10-03 收敛方案 §3.2。
- *
- * 🔴 **暂定**：入选凭的是「深度接入 + 能配模型 + 有回归」，**不是凭用量**——我们手上还没有
- * 每工具的安装尝试数 / 成功率 / 活跃会话数。证据表（方案 §5 第 3 步）出来后按真实数据重排，
- * 到时只改这一个数组，ToolHub 不用动。别因为「我喜欢它」往里加。
- *
- * 2026-11-29 客户反馈「龙虾（ClawX）安装没了」：它原来只躺在默认折叠的「更多 AI 工具」里，
- * 小白根本翻不到，体感就是被下架。这里把 `clawx` 放进推荐组，让「OpenClaw 桌面版（ClawX）」
- * 在「我的 AI → 可安装」默认展开区直接露出；**只是露出，不是默认装**——`Wizard.tsx` 的
- * 「一键全装」队列仍然不含 ClawX，用户点这张卡片才走 `openTool`（已装直开、没装再装）。
- *
- * 准入规矩（方案 §3.2 末）：**没有用量证据的新工具一律先进「更多 AI 工具」折叠区，不进推荐。**
- * 例外：agy（Antigravity CLI）是 2026-12-11 老板点名的「三大巨头齐全」，明确要求进推荐组，
- * 按产品决策破例；后续如无用量再考虑降级。
- * 已装的工具自动从推荐组里消失（组内只列未装的），推荐全装完则整组不出现。
- *
- * 纯展示分组，后端 `tools.rs::TOOL_SPECS` 一个没动；只在「分类 = 全部」且非多选时生效，
- * 用户主动筛选 / 多选时一律平铺，什么都不藏。导出给 `toolhub/ToolHub.tsx`。
- */
-export const RECOMMENDED_TOOLS: readonly string[] = ["claude-code", "codex", "antigravity-cli", "hermes", "dsh", "pi", "clawx"];
+// Keep the first row focused. Pi, Hermes and DSH remain under more tools.
+export const RECOMMENDED_TOOLS: readonly string[] = ["claude-code", "codex", "antigravity-cli"];
+const RETIRED_INSTALLS = new Set(["workbuddy", "codex-app", "clawx", "openclaw"]);
 
 /**
  * 「日常软件」——不是 AI 编程工具，在「可安装」区单独折叠成一组（方案 §3.2 ③）。

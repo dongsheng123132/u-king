@@ -8,6 +8,7 @@
 import { useState } from "react";
 import { useTermGroup, getTermThemeId, setGlobalTermTheme, TERM_THEMES, type TermRestore, type TermThemeId } from "./opencodex/term/useTermGroup";
 import { Check, Lightbulb, Palette, Plus, RotateCw, X } from "lucide-react";
+import { TerminalLesson } from "./toolhub/CliLesson";
 import { TermGuide } from "./components/TermGuide";
 import { useI18n } from "./i18n";
 import "@xterm/xterm/css/xterm.css";
@@ -20,6 +21,7 @@ export function TerminalPage({
   onConsumedCmd,
   cwd,
   initialCmd,
+  lesson,
   pendingRestores,
   onRestoreFailed,
   onConsumedRestores,
@@ -30,6 +32,7 @@ export function TerminalPage({
   onConsumedCmd: () => void;
   cwd?: string;
   initialCmd?: string;
+  lesson?: string;
   /** 自升级后的会话快照：逐条打开成独立终端标签。 */
   pendingRestores?: TermRestore[] | null;
   onRestoreFailed?: (failed: TermRestore[]) => void;
@@ -46,6 +49,9 @@ export function TerminalPage({
     onRestoreFailed,
     onConsumedRestores,
   });
+
+  // Do not show paste instructions after switching to a plain shell tab.
+  const lessonActive = lesson && tabs.some(tab => tab.key === activeKey && tab.title === initialCmd && !tab.dead);
 
   // 新手引导卡：默认显示（只给小白），× 永久关闭，之后靠小灯泡重新展开
   const [guideHidden, setGuideHidden] = useState(() => {
@@ -123,10 +129,10 @@ export function TerminalPage({
           </button>
         </div>
         <span className="text-ink-4 text-[10.5px] hidden md:inline shrink-0 mr-1">
-          {tr("已注入工具路径，openclaw / hermes / claude / codex 可直接运行")}
+          {lesson ? tr("练习目录") + " · " + cwd?.split(/[\\/]/).pop() : tr("已注入工具路径，openclaw / hermes / claude / codex 可直接运行")}
         </span>
         {/* 新手引导开关：关闭后可在这里重新展开 */}
-        {guideHidden && (
+        {!lesson && guideHidden && (
           <button
             onClick={() => setGuideHidden(false)}
             className="inline-flex items-center justify-center w-6 h-6 rounded text-ink-3 hover:text-ink-1 hover:bg-white/[0.06] shrink-0"
@@ -168,7 +174,8 @@ export function TerminalPage({
         </div>
       </div>
       {/* 新手引导卡：默认显示（只给小白），× 永久关闭；不破坏终端，终端自动让位 */}
-      {!guideHidden && <TermGuide onRun={runInActive} onClose={dismissGuide} />}
+      {lesson && lessonActive && <TerminalLesson id={lesson} />}
+      {!lesson && !guideHidden && <TermGuide onRun={runInActive} onClose={dismissGuide} />}
       {/* 终端宿主（各终端容器绝对定位叠在这里，靠 display 切换）*/}
       <div ref={hostRef} className="relative flex-1 min-h-0">
         {dropOver && (

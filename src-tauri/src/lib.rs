@@ -34,6 +34,7 @@ mod music;
 mod video;
 mod vision;
 mod fs;
+mod cli_lesson;
 mod guard;
 mod hardware;
 mod identity;
@@ -1639,6 +1640,24 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
             },
             None,
         )),
+        actions::write(
+            actions::LESSON_PREPARE,
+            "Prepare the CLI practice folder",
+            "Create three fictional notes in a new U-King-Labs folder. Never overwrite existing files.",
+            10_000, "required",
+            serde_json::json!({ "lesson_id": { "type": "string", "description": "16 hexadecimal digits per attempt. Reuse on retry." } }),
+            &["lesson_id"], &["cwd", "output", "pristine"],
+            |_, input, _| cli_lesson::run(&input, true), None,
+        ),
+        actions::readonly_req(
+            actions::LESSON_INSPECT,
+            "Check the CLI practice folder",
+            "Check the original notes and report the non-empty text output path. Never runs the model.",
+            10_000,
+            serde_json::json!({ "lesson_id": { "type": "string", "description": "The 16-digit hexadecimal ID used to prepare the lesson." } }),
+            &["lesson_id"], &["cwd", "output", "pristine"],
+            |_, input, _| cli_lesson::run(&input, false),
+        ),
         actions::readonly(
             actions::HERMES_BROWSER_INSPECT,
             "Inspect Hermes browser takeover",
@@ -7061,8 +7080,21 @@ fn artifact_protocol(path: &str) -> tauri::http::Response<Vec<u8>> {
 /// 各开各的窗，2026-09-06 修：工具启动改走本命令后，全部 cwd 为空，若只按目录去重会把第二个
 /// 工具的启动命令静默吞掉。
 #[tauri::command]
-async fn open_terminal_window(app: AppHandle, cwd: Option<String>, cmd: Option<String>) -> Result<&'static str, String> {
-    let dir = cwd.unwrap_or_default();
+async fn open_terminal_window(app: AppHandle, cwd: Option<String>, cmd: Option<String>, lesson_id: Option<String>) -> Result<&'static str, String> {
+    let dir = if let Some(id) = lesson_id.clone() {
+        if !matches!(cmd.as_deref(), Some("claude" | "codex")) {
+            return Err("不支持的练习工具".into());
+        }
+        let state = tauri::async_runtime::spawn_blocking(move ||
+            cli_lesson::run(&serde_json::json!({ "lesson_id": id }), false)
+        ).await.map_err(|e| e.to_string())??;
+        if state["pristine"] != true {
+            return Err("此目录已有其他文件，请先核对结果或新建练习。".into());
+        }
+        state["cwd"].as_str().ok_or("无效的练习目录")?.to_owned()
+    } else {
+        cwd.unwrap_or_default()
+    };
     // label 只能是 [A-Za-z0-9-_]，中文目录直接当 label 会被 Tauri 拒 —— 用稳定哈希。
     // 哈希输入是 dir + '\0' + cmd：先启动 codex 再启动 opencode 时 cwd 都是空，
     // 只哈希 dir 会撞 label，第二个 cmd 就被当成「已开窗口」直接吞掉。
@@ -7086,6 +7118,9 @@ async fn open_terminal_window(app: AppHandle, cwd: Option<String>, cmd: Option<S
             .collect::<String>()
     };
     let mut url = format!("index.html?pane=terminal&cwd={}", enc(&dir));
+    if let Some(id) = lesson_id {
+        url.push_str(&format!("&lesson={}", enc(&id)));
+    }
     if let Some(c) = cmd.as_deref().filter(|c| !c.trim().is_empty()) {
         url.push_str(&format!("&cmd={}", enc(c)));
     }

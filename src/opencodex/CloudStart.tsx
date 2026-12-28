@@ -1,13 +1,14 @@
 import { ArrowUpRight, Clapperboard, Code2, Headphones, MessagesSquare, Music2, Terminal, Wallet } from "lucide-react";
 import { useI18n } from "../i18n";
-import { ASTRA, NEON } from "../lib/featuredModels";
+import { ASTRA, NEON, DEEPSEEK_FLASH } from "../lib/featuredModels";
 import type { DeviceKey } from "../lib/types";
 import { useXiapanModels } from "../lib/useXiapanModels";
 import { patchSessionUiState } from "./sessionSaveBus";
 import { useWorkbench } from "./store";
 
-export function CloudStart({ home, wallet, onEnter, onCodex, onCreate, onSupport, onWallet, onRecharge, onRefresh }: {
+export function CloudStart({ home, wallet, lesson, onEnter, onCodex, onCreate, onSupport, onWallet, onRecharge, onRefresh }: {
   home?: string;
+  lesson: React.ReactNode;
   wallet: DeviceKey | null;
   onEnter: () => void;
   onCodex: () => void;
@@ -45,20 +46,26 @@ export function CloudStart({ home, wallet, onEnter, onCodex, onCreate, onSupport
         </div>
         <button className={link} data-testid="cloud-support" onClick={onSupport}><Headphones size={14} />{t("技术支持与反馈")}</button>
       </div>
-      <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+      <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1">
+        <h2 className="text-sm font-semibold text-ink-0">{t("直接对话")}</h2>
+        <p className="text-xs leading-relaxed text-ink-2">{t("直接聊天无需安装。发送后按用量计费，旗舰模型费用较高。")}</p>
+      </div>
+      <div className="mt-2 grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr))]">
         {[
+          { id: DEEPSEEK_FLASH, title: "DeepSeek Flash", hint: t("日常提问、整理文字"), Icon: MessagesSquare },
           { id: ASTRA, title: "GPT-6.3 Astra", hint: t("写代码、查错误、做方案"), Icon: Code2 },
           { id: NEON, title: "Gemini 4 Neon", hint: t("看图、读资料、做分析"), Icon: MessagesSquare },
         ].filter(item => available(item.id)).map(({ id, title, hint, Icon }) => (
           <button key={id} data-testid={`cloud-${id}`} disabled={!state.loaded || state.loadFailed} onClick={() => start(id)}
-            className="flex items-center gap-3 rounded-xl border border-accent/20 bg-accent/[0.04] p-3 text-left hover:border-accent/60 disabled:opacity-60">
-            <Icon size={19} className="shrink-0 text-accent" />
-            <span className="flex-1"><strong className="block text-sm text-ink-0">{title}</strong><span className="text-xs text-ink-2">{hint}</span></span>
-            <span className="inline-flex items-center gap-1 text-xs font-medium text-accent">{t("开始对话")}<ArrowUpRight size={14} /></span>
+            aria-label={t("开始对话") + " · " + title}
+            className="flex items-center gap-2 rounded-xl border border-accent/20 bg-bg-1 p-3 text-left hover:border-accent/60 disabled:opacity-60">
+            <Icon size={17} className="shrink-0 text-accent" />
+            <span className="min-w-0 flex-1"><strong className="block text-sm text-ink-0">{title}</strong><span className="text-xs text-ink-2">{hint}</span></span>
+            <ArrowUpRight size={15} className="shrink-0 text-accent" />
           </button>
         ))}
       </div>
-      {(available(ASTRA) || available(NEON)) && <p className="mt-2 text-xs leading-relaxed text-ink-3">{t("直接聊天无需安装。发送后按用量计费，旗舰模型费用较高。")}</p>}
+      {lesson}
       <div className="-mx-2 mt-2 flex flex-wrap items-center gap-x-2">
         {available(ASTRA) && <button className={link} data-testid="cloud-codex" onClick={onCodex}><Terminal size={14} />{t("安装或配置 Codex CLI · Astra 6.3")}</button>}
         <details>

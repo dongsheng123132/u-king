@@ -217,6 +217,7 @@ export function Wizard({
   onHandoffToAssistant,
   onGoToolhub,
   startClaudeChat,
+  lesson = false,
   onRecharge,
 }: {
   /** 从工具市场点进来时预选的工具 id */
@@ -231,6 +232,7 @@ export function Wizard({
   onGoToolhub?: () => void;
   /** 仅用户主动选择目录后创建空白会话。 */
   startClaudeChat: React.ReactNode;
+  lesson?: boolean;
   /** 实测因余额不足失败时直达充值并轮询到账 */
   onRecharge?: (url?: string) => Promise<boolean>;
 }) {
@@ -424,13 +426,9 @@ export function Wizard({
       return installQueue();
     }
 
-    const needCodexCli = !detect.codex.found;
-    const needCodexApp = IS_WINDOWS && !detect.codex_app;
-    // Codex 一次装齐：命令行版（AI 互调 `codex exec` 靠它，跨平台）+ 桌面版（仅 Windows）。
-    // 二者共用 ~/.codex 驱动配置，装完切一次驱动两边生效。
-    const codexTools = [...(needCodexCli ? ["codex"] : []), ...(needCodexApp ? ["codex-app"] : [])];
-    const codexLabel =
-      codexTools.length === 2 ? t("装 Codex（命令行 + 桌面版）") : needCodexApp ? t("装 Codex 桌面版") : t("装 Codex 命令行版");
+    // Existing desktop accounts share Codex settings, but are never queued as a dependency.
+    const codexTools = detect.codex.found ? [] : ["codex"];
+    const codexLabel = t("装 Codex 命令行版");
 
     const opts: Choice[] = [];
     if (!detect.claude.found) opts.push({ label: t("装 Claude Code"), value: "claude-code", tone: "gold" });
@@ -459,29 +457,11 @@ export function Wizard({
       }
     }
 
-    if (detect.claude.found && detect.codex.found && !needCodexApp) {
+    if (detect.claude.found && detect.codex.found) {
       push({ role: "uking", text: t("Claude Code 和 Codex 都已经在了，直接进入驱动配置（改底层 API 指向国内）。") });
       return pickDriver();
     }
-    if (detect.claude.found && detect.codex.found && needCodexApp) {
-      push({
-        role: "uking",
-        text: t("Claude Code 和 Codex CLI 都在了。还可以装 Codex 桌面版（图形界面，跟 CLI 共用同一份驱动配置），或直接配驱动。"),
-      });
-      const v0 = await ask([
-        { label: t("装 Codex 桌面版"), value: "codex-app", tone: "gold" },
-        { label: t("跳过，直接配驱动"), value: "skip", tone: "plain" },
-      ]);
-      if (v0 === "skip") {
-        pushUser(t("直接配驱动"));
-        return pickDriver();
-      }
-      pushUser(t("装 Codex 桌面版"));
-      ctx.current.queue = ["codex-app"];
-      return installQueue();
-    }
-
-    push({ role: "uking", text: t("想装哪个？我推荐 Claude Code（最强编程 agent），装好后用国内驱动直连，不用翻墙。") });
+    push({ role: "uking", text: t("选择要安装的命令行工具，安装后可选择兼容的国内模型服务。") });
     const v = await ask(opts);
     if (v === "skip") {
       pushUser(t("跳过安装，直接配驱动"));
@@ -1031,7 +1011,7 @@ export function Wizard({
     await runReadinessCheck();
     push({
       role: "uking",
-      text: t("下一步，选择一个项目文件夹，打开新的 Claude Code 对话。你可以先问「这个文件夹里有什么？」。只有点发送后才会开始对话。"),
+      text: lesson ? t("返回「我的 AI」新建练习目录，用示例文件试一次终端。") : t("下一步，选择一个项目文件夹，打开新的 Claude Code 对话。你可以先问「这个文件夹里有什么？」。只有点发送后才会开始对话。"),
     });
     onFinished?.();
     setOfferChat(true);
@@ -1079,7 +1059,7 @@ export function Wizard({
     });
     if (!onGoToolhub) return;
     const v = await ask([
-      { label: t("去「我的 AI」启动工具"), value: "go", tone: "gold" },
+      { label: lesson ? t("继续终端练习") : t("去「我的 AI」启动工具"), value: "go", tone: "gold" },
       { label: t("先不用，我自己逛逛"), value: "stay", tone: "plain" },
     ]);
     if (v === "stay") {
@@ -1616,10 +1596,11 @@ export function Wizard({
         <div className="shrink-0 border-t border-white/[0.08] bg-bg-1/95 px-5 py-3.5 space-y-2.5">
           {offerChat && (
             <div className="flex flex-wrap items-center gap-3">
+              {lesson && <button className="h-9 rounded-lg bg-accent px-4 text-sm text-white" onClick={onGoToolhub}>{t("继续终端练习")}</button>}
               {startClaudeChat}
-              <button className="text-xs text-ink-2 hover:text-accent" onClick={onGoToolhub}>
+              {!lesson && <button className="text-xs text-ink-2 hover:text-accent" onClick={onGoToolhub}>
                 {t("先回「我的 AI」")}
-              </button>
+              </button>}
             </div>
           )}
           {choices && (

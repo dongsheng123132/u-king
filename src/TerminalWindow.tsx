@@ -20,7 +20,7 @@ import { startFileDrop } from "./lib/fileDrop";
 export function TerminalWindow() {
   const [launch] = useState(() => {
     const q = new URLSearchParams(location.search);
-    return { cwd: q.get("cwd") || undefined, cmd: q.get("cmd") || undefined };
+    return { lesson: q.get("lesson") || undefined, cwd: q.get("cwd") || undefined, cmd: q.get("cmd") || undefined };
   });
 
   useEffect(() => {
@@ -35,7 +35,7 @@ export function TerminalWindow() {
 
   return (
     <div className="h-screen w-screen bg-bg-0 overflow-hidden">
-      <TerminalPage active cwd={launch.cwd} initialCmd={launch.cmd} pendingCmd={null} onConsumedCmd={() => {}} />
+      <TerminalPage active lesson={launch.lesson} cwd={launch.cwd} initialCmd={launch.cmd} pendingCmd={null} onConsumedCmd={() => {}} />
     </div>
   );
 }

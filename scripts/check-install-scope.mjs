@@ -120,6 +120,7 @@ async function fixture({ id, target, existing, wallet, mode }) {
 async function install(id, target, existing, wallet = false) {
   const page = await fixture({ id, target, existing, wallet });
   try {
+    if (["pi", "hermes"].includes(id)) await page.getByTestId("toolhub-group-more").click();
     await page.getByTestId("toolhub-tile").first().click();
     await page.getByTestId("toolhub-install-btn").first().click();
     const names = { pi: "pi", "antigravity-cli": "Antigravity CLI（agy）", hermes: "Hermes Agent", "claude-code": "Claude Code CLI", codex: "Codex CLI" };
