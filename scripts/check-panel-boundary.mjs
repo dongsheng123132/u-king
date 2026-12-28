@@ -28,7 +28,9 @@
  *
  * 用法：先 `pnpm dev`，再 `node scripts/check-panel-boundary.mjs`（换端口用 UKING_DEV_URL=）。
  */
-import { chromium } from "playwright";
+import ts from "typescript";
+import { createRequire } from "node:module";
+const { chromium } = createRequire(import.meta.url)("playwright");
 import { writeFileSync, unlinkSync, readFileSync } from "node:fs";
 
 const URL = process.env.UKING_DEV_URL || "http://localhost:1430/";
@@ -52,7 +54,7 @@ const SHIM = () => {
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
 };
 
-const PROBE_NAME = "__panel-boundary-probe.html";
+const PROBE_NAME = `__panel-boundary-probe-${process.pid}.html`;
 const PROBE_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>panel boundary probe</title></head>
 <body style="margin:0"><div id="root"></div><script type="module">
 import React from "react";
@@ -114,7 +116,7 @@ createRoot(document.getElementById("root")).render(
 </script></body></html>`;
 
 const fails = [];
-writeFileSync(PROBE_NAME, PROBE_HTML);
+writeFileSync(PROBE_NAME, PROBE_HTML, { flag: "wx" });
 process.on("exit", () => {
   try {
     unlinkSync(PROBE_NAME);
@@ -123,7 +125,7 @@ process.on("exit", () => {
   }
 });
 
-const browser = await chromium.launch();
+const browser = await chromium.launch({ channel: process.env.UKING_TEST_CHANNEL });
 
 /** 跑一档：挂上 →（必要时）卸载 → 回答「谁接管了、侧栏还在不在」。 */
 async function run(mode, when) {
@@ -194,63 +196,32 @@ console.log(`\n[retry] 「重试」只重挂这一块，不是 reload 整个 U-K
   await r.page.close();
 }
 
-// —— 静态一刀：新加的页别再漏包边界 ——
-// 运行期跑道只能证明「边界能兜」，证明不了「每个入口都包了」。这一条盯后者：
-// 真正会复发的方式不是边界坏掉，是有人加了个新 tab 忘了包。
-console.log(`\n[静态] 面板入口是否都包上了…`);
-{
-  const app = readFileSync("src/App.tsx", "utf8");
-  const split = readFileSync("src/opencodex/SplitArea.tsx", "utf8");
-  const want = [
-    ["src/App.tsx", app, "MaintenanceAssistant", 1],
-    ["src/App.tsx", app, "TerminalPage", 1],
-    ["src/App.tsx", app, "ToolAppView", 1],
-    ["src/opencodex/SplitArea.tsx", split, "ChatPanel", 1],
-    ["src/opencodex/SplitArea.tsx", split, "SplitContainer", 1],
-  ];
-  for (const [file, src, comp] of want) {
-    // 粗判：组件出现处往前 400 字符内要能看到 PanelBoundary 开标签
-    const at = src.indexOf(`<${comp}`);
-    if (at < 0) {
-      fails.push(`[静态] ${file} 里找不到 <${comp}> —— 跑道过期了，去对一下这个文件`);
-      continue;
-    }
-    if (!src.slice(Math.max(0, at - 400), at).includes("<PanelBoundary"))
-      fails.push(`[静态] ${file} 的 <${comp}> 没包在 PanelBoundary 里 —— 它崩了会带走整个界面`);
+// 直接检查 JSX 祖先关系，避免把邻居的边界当成本页的保护。
+const app = ts.createSourceFile("App.tsx", readFileSync("src/App.tsx", "utf8"), ts.ScriptTarget.Latest);
+const chrome = new Map([["TitleBar", "titlebar"], ["Sidebar", "sidebar"], ["StatusLine", "statusline"]]);
+const pages = new Set([...chrome.keys(), "UWorkspace", "TerminalPage", "ToolAppView", "ToolHub", "DoctorCard", "Create", "Manager", "Wizard"]);
+const seen = new Set();
+let boundaries = 0;
+function visit(node, boundary) {
+  const tag = ts.isJsxElement(node) ? node.openingElement : ts.isJsxSelfClosingElement(node) ? node : null;
+  const name = tag?.tagName.getText(app);
+  if (name === "PanelBoundary") {
+    boundaries++;
+    boundary = tag;
   }
-  const n = (app.match(/<PanelBoundary/g) || []).length;
-  // 2026-10-19：UWorkspace 常驻挂载点撤掉（换 MaintenanceAssistant），App.tsx 现有 7 处
-  // （titlebar / sidebar / maintenance / tui / terminal / statusline / key={tab} 页边界）。
-  if (n < 7) fails.push(`[静态] App.tsx 只有 ${n} 处 PanelBoundary，少于已知的 7 个挂载点`);
-  if (!fails.some((f) => f.startsWith("[静态]"))) console.log(`     ✓ App.tsx ${n} 处 + SplitArea.tsx 四个面板，入口都包上了`);
-}
-
-// —— 常驻框架件：标题栏 / 侧栏 / 状态条 ——
-// 🔴 2026-08-19 查出：这三个在每一页都常驻，却一个都没包边界。上面那条「面板入口」
-// 的检查天然照不到它们 —— 它只认「页」，而这三件不是页。于是「爆炸半径已压到一个面板」
-// 这句结论在这三件上**从来不成立**，跑道还一直报绿。
-//
-// 半径为什么是整屏：它们在 tab 切换之外，抛错直接冒到 main.tsx 的根 ErrorBoundary
-// → 整棵树被换成全屏兜底页 = 客户说的「U-King 自己重启了」。
-// 尤其侧栏渲染的是动态数据（已装小程序、dock、升级状态），一份坏清单就能白掉整个界面。
-console.log(`\n[静态] 常驻框架件（标题栏/侧栏/状态条）有没有各自的边界…`);
-{
-  const app = readFileSync("src/App.tsx", "utf8");
-  for (const [comp, name] of [["TitleBar", "titlebar"], ["Sidebar", "sidebar"], ["StatusLine", "statusline"]]) {
-    const at = app.indexOf(`<${comp}`);
-    if (at < 0) {
-      fails.push(`[常驻] src/App.tsx 里找不到 <${comp}> —— 跑道过期了，去对一下这个文件`);
-      continue;
-    }
-    const before = app.slice(Math.max(0, at - 700), at);
-    if (!before.includes(`<PanelBoundary name="${name}"`))
-      fails.push(`[常驻] <${comp}> 没包在 name="${name}" 的边界里 —— 它崩了会带走整个界面`);
-    // 形态也要对：常驻件套上占满高度的大卡，等于「没白屏但也没法用」——兜底本身不能是第二种坏掉
-    else if (!before.includes('variant="chrome"'))
-      fails.push(`[常驻] <${comp}> 的边界没用 variant="chrome"，大卡会把它旁边的内容顶掉`);
+  if (pages.has(name)) {
+    seen.add(name);
+    const prop = key => boundary?.attributes.properties.find(p => p.name?.text === key)?.initializer?.text;
+    if (!boundary) fails.push(`<${name}> 缺少 PanelBoundary`);
+    else if (chrome.has(name) && (prop("name") !== chrome.get(name) || prop("variant") !== "chrome"))
+      fails.push(`<${name}> 需要独立的常驻栏边界`);
   }
-  if (!fails.some((f) => f.startsWith("[常驻]"))) console.log(`     ✓ 三件常驻框架件各有一个 chrome 形态的边界`);
+  ts.forEachChild(node, child => visit(child, boundary));
 }
+visit(app);
+for (const name of pages) if (!seen.has(name)) fails.push(`请核对 App.tsx 的 <${name}> 挂载点`);
+if (boundaries < 7) fails.push(`App.tsx 的 PanelBoundary 仅剩 ${boundaries} 处`);
+console.log(`[静态] 检查了 ${seen.size} 个页面与常驻栏，${boundaries} 处边界`);
 
 await browser.close();
 if (fails.length) {

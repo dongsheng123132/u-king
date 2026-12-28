@@ -14,7 +14,11 @@ const browser = await chromium.launch({ channel: process.env.UKING_TEST_CHANNEL 
 const errors = [];
 
 async function fixture(options = {}) {
-  const page = await browser.newPage({ viewport: { width: 1024, height: 690 } });
+  const page = await browser.newPage({
+    viewport: { width: 1024, height: 690 },
+    // 使用 Windows 的 DOM 渲染路径，直接读出 xterm 文本。
+    ...(options.lite === "ask" ? { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" } : {}),
+  });
   page.setDefaultTimeout(6000);
   page.on("pageerror", (error) => errors.push(error.message));
   await page.route("**/*", (route) => {
@@ -84,6 +88,9 @@ async function fixture(options = {}) {
             }
             window.finishApproval(args.approved);
             return null;
+          case "term_open":
+            setTimeout(() => args.onData.onmessage([...new TextEncoder().encode("report.docx")]), 50);
+            return "demo-pty";
           case "produced_file_info":
             window.outputs.push(args.path);
             return { exists: true, openable: true, size: 1024 };
@@ -138,6 +145,26 @@ try {
     await lite.getByRole("button", { name: /写 Word 纪要/ }).first().click();
     const editor = lite.locator("textarea:visible").last();
     assert.match(await editor.inputValue(), /docx/);
+    if (setting === "ask") {
+      const terminal = lite.getByTitle("U-CLI（终端）", { exact: true });
+      await terminal.click();
+      const row = lite.locator(".xterm-rows:visible > div").filter({ hasText: "report.docx" }).first();
+      await row.waitFor();
+      await lite.getByTitle("U-Chat（对话）", { exact: true }).click();
+      assert.equal(await row.isVisible(), false);
+      assert.match(await editor.inputValue(), /docx/);
+      await terminal.click();
+      await row.waitFor();
+      assert.deepEqual(await lite.evaluate(() => window.calls.filter(c => ["term_open", "term_close"].includes(c))), ["term_open"]);
+      const box = await row.boundingBox();
+      const x = box.x + 10, y = box.y + box.height / 2;
+      await lite.mouse.move(x, y);
+      await lite.waitForSelector(".xterm-cursor-pointer");
+      await lite.mouse.click(x, y);
+      await lite.waitForFunction(() => window.opened.length);
+      assert.deepEqual(await lite.evaluate(() => window.opened.splice(0)), ["D:/demo/画册/report.docx"]);
+      await lite.getByTitle("收起面板", { exact: true }).click();
+    }
     await editor.fill("/Excel");
     await lite.getByRole("button", { name: /做 Excel 表格.*日常办公/ }).click();
     assert.match(await editor.inputValue(), /xlsx/);
@@ -299,7 +326,7 @@ try {
   await warning.waitFor();
   await disk.close();
   assert.deepEqual(errors, []);
-  console.log("Session navigation passed: smart and strict approvals, expiry, Word/Excel cards, shortcuts, startup, history, overlays, IME, reload, order, rail, first use, read retry, busy disk, save warning");
+  console.log("Session navigation passed: terminal reuse and file link, smart and strict approvals, expiry, Word/Excel cards, shortcuts, startup, history, overlays, IME, reload, order, rail, first use, read retry, busy disk, save warning");
 } finally {
   await browser.close();
 }

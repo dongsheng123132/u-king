@@ -18,24 +18,19 @@ import { openOfficialPage } from "./officialPage";
 import { openRecharge } from "./lib/recharge";
 import type { DeviceKey, DriverStatus, EffectiveConfig } from "./lib/types";
 import {
-  CheckCircle2,
-  ChevronRight,
   Cpu,
   Download,
   FolderTree,
   LifeBuoy,
-  MoreHorizontal,
   PanelTopClose,
-  PlugZap,
   RefreshCw,
   ShieldCheck,
   Sparkles,
   Terminal as TerminalIcon,
-  Trash2,
   Wand2,
 } from "lucide-react";
 import type { SubTab } from "./lib/creationGroups";
-import { Wizard, TOOL_NAMES } from "./Wizard";
+import { Wizard } from "./Wizard";
 // 工作台：U-Chat（Claude Code / 内置轻助手自动兜底）+ 终端 + 会话列表。
 // 维护助手（MaintenanceAssistant）已合并进工作台（装机/故障交接统一新开内置轻助手会话），不再保留双套聊天框。
 import { CreatorLink, CreatorRoute } from "./opencodex/CreatorSkill";
@@ -52,7 +47,6 @@ import { ApplyScopeDialog } from "./components/ApplyScopeDialog";
 import { PanelBoundary } from "./components/PanelBoundary";
 import type { LaunchPlan } from "./components/LaunchBlocked";
 import { DoctorCard } from "./components/DoctorCard";
-import { AnchoredMenu } from "./components/AnchoredMenu";
 import { ACTION, createTauriActionClient } from "./generated/action-client";
 import type { SettingsTab } from "./Manager";
 import { getLaunchPref } from "./toolhub/launchPref";
@@ -65,16 +59,8 @@ import { ensureDefaultDriver } from "./lib/ensureDriver";
 const callAction = createTauriActionClient(invoke, { surface: "gui" });
 const GITHUB_REPO_URL = "https://github.com/dongsheng123132/u-king";
 
-// 懒加载「条件渲染、非首屏」的页面 —— 首屏只解析外壳 + 当前页，其余按需拉各自 chunk。
-// 治「打开慢」（原本一次性 eager import 全部页面塞进 1.6MB 主包），并缩小首屏解析面（降低
-// Mac 内存压力/黑屏面）。命名导出映射成 default 给 React.lazy。首屏 myai（内联）/setup（Wizard）
-// 保持 eager，避免首屏 Suspense 闪烁。
-// 2026-10-19 轻量维护助手批次：Create/Draw/QrMerge/Video（创作产品）与 Advanced/UsbToolDisk
-// 两条产品线入口已摘、页面已删 —— 不再 lazy import。
-// 2026-11-29：维护助手整页已并进工作台 U-Chat，`MaintenanceAssistant.tsx` 不再被任何地方 import
-// （文件暂留，等 1.4.18 清）；别再把它当「首屏 eager」列在这里。
+// 非首屏页面按需加载，装机和故障交接共用工作台。
 const Manager = lazy(() => import("./Manager").then((m) => ({ default: m.Manager })));
-// 「AI 创作」独立页（作图 / 视频 / 海报二维码）：工作台里不再嵌创作面板，创作走这一页。
 const Create = lazy(() => import("./Create").then((m) => ({ default: m.Create })));
 const CodexZone = lazy(() => import("./CodexZone").then((m) => ({ default: m.CodexZone })));
 const Tutorial = lazy(() => import("./Tutorial").then((m) => ({ default: m.Tutorial })));
@@ -230,18 +216,7 @@ export function App() {
   useEffect(() => {
     if (tab !== "manage") setManageInitialTab("tools");
   }, [tab]);
-  /**
-   * 「自己管高度」的页面（测试报告 #005：AI 创作区出现两条滚动条）。
-   *
-   * Draw / Video / QrMerge 都是**内部自己滚**的三段式布局（顶栏 + 可滚内容 + 钉底输入框），
-   * 高度写死成 `h-[calc(100vh-7rem)]`。可它们外面还套着一个 `overflow-y-auto` + `py-6` 的 main，
-   * 再加上「AI 创作」自己的标签条 —— 加起来必然超出一屏，于是外层**又长出一条滚动条**：
-   * 客户看到的就是右边缘并排两条，滚哪条都只动半个页面。
-   *
-   * 解法不是去调那个 7rem 魔法数（调了也只在这一种窗口尺寸下对），而是把高度链接通：
-   * 这些页所在的 main 不滚、不留 py-6，页面本体改 `h-full` 从父级拿确定高度。
-   * （2026-10-19：创作三页已删；维护助手同样是自管高度的三段式，沿用这条通道。）
-   */
+  // 作图与工作台各自滚动，外层不再加第二条滚动条。
   const selfHeightTab = tab === "workbench" || tab === "create";
   // 「发一句话」handoff：页面里「让 AI 帮你…」→ 存这里 + 切到工作台 → UWorkspace 自动新开轻助手会话。
   const [pendingChatPrompt, setPendingChatPrompt] = useState<{ prompt: string; engine?: Engine; passportId?: string } | null>(null);
@@ -295,14 +270,7 @@ export function App() {
   // （2026-09-06 修「新建后不挂到当前工具」）；不传 = 无单一工具上下文（如「我的AI」页）。
   const [providerMgr, setProviderMgr] = useState<{ editId?: string; tool?: string } | null>(null);
   // 半成品状态引导（装了工具没配驱动 / 配了没充值 等）
-  const [setupState, setSetupState] = useState<{
-    has_tool: boolean;
-    has_driver: boolean;
-    charged: boolean;
-    clawx_needs_xiapan: boolean;
-    next_step: string;
-    hint: string;
-  } | null>(null);
+  const [setupState, setSetupState] = useState<SetupState | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -991,6 +959,15 @@ export function App() {
     );
   }
 
+  // 只为已装的 Windows 版本保留手动修复，所有入口共用检测和确认。
+  const clawx = env?.platform === "windows" && tools.find(t => t.id === "clawx" && t.installed);
+  const clawxRepair = clawx && (
+    <button data-testid="clawx-repair" disabled={!!clawxProgress} onClick={() => void openTool(clawx, true)}
+      className="inline-flex shrink-0 items-center gap-1 h-8 rounded-lg border border-ink-5/30 px-2 text-xs text-ink-2 hover:text-accent disabled:opacity-50">
+      <RefreshCw size={12} /> {tr("重装 / 修复")}
+    </button>
+  );
+
   return (
     <div className="h-full flex flex-col">
       {/* ★ 矮屏不渲染这条自定义标题栏。
@@ -1218,15 +1195,8 @@ export function App() {
                   ? "max-w-6xl mx-auto space-y-6"
                   : "max-w-5xl mx-auto space-y-6"
           }>
-            {/* 🔴 状态条也在边界外过：它渲染升级状态 / 装机引导 / 充值提醒，全是后端数据驱动，
-                而它在每一页顶部常驻 —— 崩一次就是整屏。它跟下面的页边界必须分开：
-                合在一起的话，状态条炸会把当前页一起吃掉，等于半径没压。 */}
             <PanelBoundary name="statusline" variant="chrome">
             <StatusLine
-              // 工具中心(myai)是「日常用」页，动态/学院是「浏览」页 —— 都不催装机，隐藏装机引导横幅
-              //（升级横幅仍保留）。装机引导只在装机向导(setup)/Codex专区(codex)/AI设置(manage)露出。
-              // 例外：「该充值了」是开始使用前的最后一步 —— 一键安装完即落 myai，必须在这里也提醒，
-              //（否则装完落地页吞掉充值入口，客户反馈「提醒不够」）。
               setupState={
                 tab === "localllm" || tab === "feedback" || tab === "xiapan" || tab === "skills" ||
                 (setupState?.next_step === "recharge" && (tab === "toolhub" || !deviceKey?.balance || deviceKey.charged || usingOwnKey))
@@ -1237,27 +1207,15 @@ export function App() {
                       : null
                     : setupState
               }
-              // 升级入口已收敛到「侧栏底部（深浅色切换旁）」那一个常驻按钮（见 Sidebar）——
-              // 它在所有页都在，包含第一页和 U-Workspace，一处即可、不再到处弹横幅（用户要求「别那么多地方显示」）。
-              // 所以这里不再给 StatusLine 升级横幅（StatusLine 只剩装机引导/右键目录）。
-              update={null}
               usingOwnKey={usingOwnKey}
               openedDir={env?.opened_dir ?? null}
               onAction={onStatusAction}
-              onUpdate={doSelfUpdate}
-              updating={updating}
-              updatePct={updatePct}
-              onDismissUpdate={() => {
-                if (update) localStorage.setItem("uking.updateDismissedVersion", update.latest);
-              }}
               onConnectClawx={() => {
                 setClawxDismissed(true); // 点了就收起横幅；applyXiapan 会自探把 ClawX 一起接上
                 void applyXiapan();
               }}
               onDismissClawx={() => setClawxDismissed(true)}
               clawxDismissed={clawxDismissed}
-              // 2026-10-22（用户口径「除非必要，不然不要安装」）：撤掉「装作图能力」这条推荐横幅 ——
-              // 技能包是要往 AI 工具目录里塞文件的非必要安装，不再主动劝；需要的人自己去技能包页装。
             />
             </PanelBoundary>
 
@@ -1291,9 +1249,6 @@ export function App() {
                 onToggleTheme={() => setTheme((m) => (m === "dark" ? "light" : "dark"))}
                 onRecheckUpdate={recheck}
                 checkingUpdate={checking}
-                // tools 只为读真实安装态（Manager::realInstalled，渲染「未安装」徽章）。
-                // 装 / 启动 / 卸载 2026-09-04 搬去了「我的 AI」页，本页不再传 onInstallTool/
-                // onLaunchTool（那两条唯一实现 openTool/launchTool 仍在下面 MyAI 那处调用）。
                 tools={tools}
                 // 「我的 AI」首页免费模型导流卡跳过来时指定打开「免费算力」分区，其余入口
                 // 仍走默认 "tools"（manageInitialTab 初值不变）。
@@ -1350,25 +1305,14 @@ export function App() {
                 onToast={flash}
               />
             ) : tab === "toolhub" ? (
-              // 「我的 AI」——2026-10-22 晚用户拍板：**恢复 1.4.9 这套瓷砖墙布局**（他原话
-              // 「之前的我的 AI 布局就不错，没看到你现在的好在哪里」）。新版那一页已删除；
-              // 只保留三样有实际价值的后台改动：省 token 三刀（默认技能包 0 / 摘旧指针 /
-              // 历史 2.4 万）、magpie 可装、技能包清理安全修复。本页新增的只有一行底座账单。
               <>
-                {env?.platform === "windows" && clawxLaunchFailed && tools.find((t) => t.id === "clawx" && t.installed) && (
+                {clawxLaunchFailed && clawxRepair && (
                   <section className="mb-4 flex items-center justify-between gap-3 rounded-card border border-warning-500/40 bg-warning-500/[0.10] px-4 py-3">
                     <div className="flex items-center gap-2 text-[13px] text-warning-700 dark:text-warning-400">
                       <ToolIcon tool="clawx" size={22} active />
                       <span>{tr("ClawX 没能打开。重装一次通常就能修好（会话和模型配置都还在）")}</span>
                     </div>
-                    <button
-                      data-testid="clawx-repair"
-                      disabled={!!clawxProgress}
-                      onClick={() => { const t = tools.find((t) => t.id === "clawx"); if (t) void openTool(t, true); }}
-                      className="inline-flex items-center gap-1 px-3 h-8 rounded-lg border border-warning-500/40 text-[12px] text-warning-700 dark:text-warning-400 hover:text-accent disabled:opacity-50"
-                    >
-                      <RefreshCw size={12} /> {tr("重装 / 修复")}
-                    </button>
+                    {clawxRepair}
                   </section>
                 )}
                 <ToolHub
@@ -1419,7 +1363,6 @@ export function App() {
                   onGoSetup={startInstallAll}
                   onGoDoctor={() => setTab("myai")}
                   onGoChat={() => setTab("workbench")}
-                  onGoTermWb={() => setTab("workbench")}
                   termSnapshot={termSnapshot}
                   recoveringTermSnapshot={recoveringTermSnapshot}
                   failedTermRestoreCount={failedTermRestores?.length ?? 0}
@@ -1440,28 +1383,19 @@ export function App() {
                 />
               </>
             ) : tab === "myai" ? (
-              <MyAI
-                driver={driver}
-                tools={tools}
-                deviceKey={deviceKey}
-                setupState={setupState}
-                usingOwnKey={usingOwnKey}
-                onLaunch={launchTool}
-                onOpen={openTool}
-                onRepairClawx={(t) => void openTool(t, true)}
-                clawxBusy={!!clawxProgress}
-                onUninstall={uninstallTool}
-                onGoInstall={() => setTab("setup")}
-                onInstallAll={startInstallAll}
-                onGoManage={() => setTab("manage")}
-                onApplyXiapan={applyXiapan}
-                onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)}
-                onSelfUpdate={doSelfUpdate}
-                onManageProviders={(editId) => setProviderMgr({ editId })}
-                onRefreshDriver={refresh}
-                // 2026-10-03 收敛 2b：本页降为「我的 AI」的子页「体检 · 升级」，顶部给一条回去的路。
-                onBackToHub={() => setTab("toolhub")}
-              />
+              <div className="space-y-4">
+                <button data-testid="myai-back-to-hub" onClick={() => setTab("toolhub")}
+                  className="text-[12.5px] text-accent hover:text-accent-600">
+                  {tr("← 返回我的 AI")}
+                </button>
+                <DoctorCard collapsedByDefault onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)} onSelfUpdate={doSelfUpdate} />
+                {clawxRepair && <div className="flex items-center gap-2 text-sm text-ink-2">
+                  <ToolIcon tool="clawx" size={18} active /> ClawX {clawxRepair}
+                </div>}
+                <button onClick={() => setTab("manage")} className="flex items-center gap-2 text-[13px] text-accent hover:text-accent-600">
+                  <Cpu size={15} />{tr("AI 设置")} · {tr("换模型 · 余额 · 用自己的 Key")}
+                </button>
+              </div>
             ) : (
               <>
                 <DriverBar driver={driver} deviceKey={deviceKey} onStart={startWizard} onInstallAll={startInstallAll} onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)} />
@@ -1482,7 +1416,7 @@ export function App() {
                   />
                 )}
                 {!wizard && (
-                  <ToolMarket tools={tools} onOpen={openTool} onLaunch={launchTool} onRepairClawx={(t) => void openTool(t, true)} clawxBusy={!!clawxProgress} />
+                  <ToolMarket tools={tools} onOpen={openTool} onLaunch={launchTool} clawxRepair={clawxRepair} />
                 )}
               </>
             )}
@@ -1628,74 +1562,27 @@ function clawxPct(msg: string): number {
 
 /* ---------------- 状态行（合并三横幅，最多显示一条）---------------- */
 
-type SetupState = { has_tool: boolean; has_driver: boolean; charged: boolean; clawx_needs_xiapan: boolean; next_step: string; hint: string };
-type UpdateInfo = { current: string; latest: string; has_update: boolean; notes: string; download_url: string };
+type SetupState = { clawx_needs_xiapan: boolean; next_step: string; hint: string };
 
 function StatusLine({
   setupState,
-  update,
   usingOwnKey,
-  updating,
-  updatePct,
   openedDir,
   onAction,
-  onUpdate,
-  onDismissUpdate,
   onConnectClawx,
   onDismissClawx,
   clawxDismissed,
-  aigcNudge,
-  onGoAigc,
-  onDismissAigc,
 }: {
   setupState: SetupState | null;
-  update: UpdateInfo | null;
   /** 用户在用自己的 Key → 不弹「去配驱动 / 接入虾盘云」这类推虾盘云的引导条（铁律：不抢用户 Key）。 */
   usingOwnKey?: boolean;
-  updating: boolean;
-  updatePct: number | null;
   openedDir: string | null;
   onAction: () => void;
-  onUpdate: () => void;
-  onDismissUpdate: () => void;
   onConnectClawx: () => void;
   onDismissClawx: () => void;
   clawxDismissed: boolean;
-  /** @deprecated 2026-10-22：用户口径「除非必要，不然不要安装」——「装作图能力」推荐条已撤，
-   *  本组件里的分支保留但不再有任何调用方传 true。 */
-  aigcNudge?: boolean;
-  onGoAigc?: () => void;
-  onDismissAigc?: () => void;
 }) {
   const { t } = useI18n();
-  // 优先级：有新版（最重要，升级即修 bug）> 装机引导 > 右键打开的目录。
-  // 注意：升级必须排在装机引导前 —— 否则处于「装了没配驱动/没充值」半成品态的客户
-  // 永远被装机引导挡住、看不到升级提示（v0.8.3 实锤的真 bug，全量客户受影响）。
-  if (update) {
-    // 刻意做得比其它状态条更轻：细一圈、素色边框、小字号——「有新版」是个可选项，
-    // 不该长得比「没配驱动连不上」还醒目。不升级也要能完全正常用。
-    return (
-      <div className="flex items-center gap-2.5 rounded-card border border-white/[0.08] bg-white/[0.02] px-3.5 py-1.5 text-[12px] animate-fade-in">
-        <span className="flex-1 text-ink-3">
-          {t("新版本")} <span className="text-ink-1 font-medium">v{update.latest}</span> {t("可用")}
-          <span className="text-ink-4"> · {t("当前")} v{update.current}</span>
-        </span>
-        <button
-          onClick={onUpdate}
-          disabled={updating}
-          className="px-2.5 h-6 rounded-md border border-accent/30 text-accent text-[11px] font-medium hover:bg-accent/[0.08] shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
-        >
-          {updating ? (updatePct != null ? t("升级中 {pct}%", { pct: updatePct }) : t("升级中…")) : t("一键升级")}
-        </button>
-        {!updating && (
-          <button onClick={onDismissUpdate} className="text-ink-4 hover:text-ink-2 text-[11px] shrink-0">
-            {t("稍后")}
-          </button>
-        )}
-      </div>
-    );
-  }
-
   // 用户在用自己的 Key 时，不弹「去配驱动」引导 —— 那步会把他们推去接虾盘云（覆盖自备 Key）。
   // 充值提醒仍保留：只有真配了虾盘云却没充值才会到 recharge 态，不误伤自备 Key 用户。
   const guiding =
@@ -1747,29 +1634,6 @@ function StatusLine({
           {t("接入虾盘云")}
         </button>
         <button onClick={onDismissClawx} className="text-ink-4 hover:text-ink-2 text-[11px] shrink-0">
-          {t("不用了")}
-        </button>
-      </div>
-    );
-  }
-
-  // 全部就绪后：主动推荐「给 AI 装作图/视频能力」—— 技能包按钮埋在「更多」里没人点，
-  // 这里在全流程走完时露一条，一键直达。排在装机/驱动/充值/ClawX 之后（那些更紧急），
-  // 只在 next_step=done 时由 App 计算传入，故不会与引导横幅打架。用户点「去装」或「不用了」都不再弹。
-  if (aigcNudge) {
-    return (
-      <div className="flex items-center gap-3 rounded-card border border-accent/25 bg-accent/[0.06] px-4 py-2.5 text-[13px] animate-fade-in">
-        <Sparkles size={15} className="shrink-0 text-accent" />
-        <span className="flex-1 text-ink-1">
-          {t("让你的 AI 会「画图 / 做视频」—— 一键把")} <b className="text-ink-0">{t("AI 作图能力")}</b>{t("装给 Claude / ClawX，装完直接说「帮我画张图」")}
-        </span>
-        <button
-          onClick={onGoAigc}
-          className="px-3 h-7 rounded-md bg-accent text-white text-[12px] font-medium hover:bg-accent-600 shrink-0"
-        >
-          {t("去装作图能力")}
-        </button>
-        <button onClick={onDismissAigc} className="text-ink-4 hover:text-ink-2 text-[11px] shrink-0">
           {t("不用了")}
         </button>
       </div>
@@ -1917,110 +1781,6 @@ function DriverBar({
   );
 }
 
-
-/* ---------------- 虾盘云首次引导卡（领Key → 接驱动 → 充值，配好即消失）---------------- */
-
-function XiapanGuide({
-  setupState,
-  deviceKey,
-  hasTool,
-  usingOwnKey,
-  onApplyXiapan,
-  onRecharge,
-  onGoInstall,
-}: {
-  setupState: SetupState | null;
-  deviceKey: DeviceKey | null;
-  hasTool: boolean;
-  usingOwnKey?: boolean;
-  onApplyXiapan: () => void;
-  onRecharge: () => void;
-  onGoInstall: () => void;
-}) {
-  const { t } = useI18n();
-  // 用户在用自己的 AI（官方登录 / 自备 Key）→ **什么都不显示**。
-  //
-  // 2026-08-21 删掉了原来那张「检测到你自己的 AI 配置」绿卡（用户：「这个我感觉应该也是不要的」）。
-  // 它说的是实话，但那是一句**不需要说的实话** —— 客户自己配好了 AI 正在用，
-  // 我们跳出来汇报「我发现了，我不会动它」，对他没有任何新信息，只是占掉首屏一整块。
-  //
-  // 🔴 但**必须在这里就 return，不能让它掉进下面的三步引导**。那条引导第二步会推
-  // 「一键配好 → 把这台电脑的专属 Key 写进已装工具」，对一个自备 Key 的客户就是
-  // 劝他把自己的配置换掉 —— 删一张卡片顺手把红线（绝不抢用户 Key，宪法第 10 条）
-  // 也删了。想改用虾盘云的入口在「AI 设置」里，那是他主动去点的地方。
-  if (usingOwnKey) return null;
-  const hasDriver = !!setupState?.has_driver;
-  const charged = !!setupState?.charged || !!deviceKey?.charged;
-  // 全就绪（装了 + 接了驱动 + 充了）→ 不显示
-  if (hasTool && hasDriver && charged) return null;
-
-  const steps = [
-    // 文案跟着主推走：上面首屏推的是 Claude Code + Hermes，这里还写 ClawX / Codex 就是
-    // 同一个页面上两处互相打架的说法（真机截图查出来的，类型和构建都不会报）。
-    { done: hasTool, label: t("免费装工具"), desc: t("Claude Code + Hermes，一键装到电脑"), action: hasTool ? null : { text: t("去装机"), fn: onGoInstall } },
-    { done: hasDriver, label: t("自动配模型"), desc: t("把这台电脑的专属 Key 写进已装工具"), action: hasDriver || !hasTool ? null : { text: t("一键配好"), fn: onApplyXiapan } },
-    { done: charged, label: t("充值开通 AI"), desc: deviceKey ? t("¥20起充 · 到账后点刷新余额确认 · 不用不扣") : t("充值后即可聊天、写代码、画图"), action: charged || !hasDriver ? null : { text: t("去充值"), fn: onRecharge } },
-  ];
-  const nextIdx = steps.findIndex((s) => !s.done);
-  const next = nextIdx >= 0 ? steps[nextIdx] : null;
-
-  // 2026-09-06 Astra UI 规格 B1：扁平化视觉重排——取消渐变和内层三张卡框，改成
-  // 平底 bg-1 + accent/25 描边；三步收成一条横向状态行，只留外层一颗当前步按钮。
-  // 护栏（usingOwnKey → null、全就绪 → null）在上面，本次一个字没动。
-  return (
-    <section className="rounded-card border border-accent/25 bg-bg-1 px-4 py-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <span className="grid place-items-center w-9 h-9 rounded-xl bg-accent/[0.18] shrink-0">
-              <PlugZap size={18} className="text-accent" />
-            </span>
-            <h2 className="text-[15px] font-semibold text-ink-0">{t("开始用 AI 还差几步")}</h2>
-          </div>
-          <p className="mt-1.5 text-[12px] text-ink-3">
-            {t("装工具、配模型全免费；充值只用于调用 AI，余额永久有效、不用不扣。")}
-          </p>
-        </div>
-        {next?.action && (
-          <button
-            onClick={next.action.fn}
-            className="inline-flex h-9 items-center justify-center rounded-xl bg-accent px-5 text-[13px] font-semibold text-white hover:bg-accent-600 transition-colors"
-          >
-            {next.action.text}
-          </button>
-        )}
-      </div>
-      <div className="mt-4 flex flex-col min-[560px]:flex-row min-[560px]:items-center gap-4">
-        {steps.map((s, i) => (
-          <div key={i} className="flex items-center gap-2">
-            <span
-              className={cn(
-                "grid place-items-center w-5 h-5 rounded-full text-[10px] font-bold shrink-0",
-                s.done
-                  ? "bg-success-500 text-white"
-                  : i === nextIdx
-                  ? "bg-accent text-white"
-                  : "bg-ink-5/20 text-ink-3",
-              )}
-            >
-              {s.done ? <CheckCircle2 size={11} /> : i + 1}
-            </span>
-            <span
-              className={cn(
-                "text-[12px]",
-                s.done ? "text-success-400" : i === nextIdx ? "text-accent font-semibold" : "text-ink-3",
-              )}
-            >
-              {s.label}
-            </span>
-            {i < steps.length - 1 && <span className="hidden min-[560px]:inline text-ink-5/40 mx-1">›</span>}
-          </div>
-        ))}
-      </div>
-    </section>
-  );
-}
-
 /* ---------------- 我的 AI（日常态：打开已装工具）---------------- */
 
 /** 工具 → apply_provider target（决定切驱动写哪个工具的底层配置）。
@@ -2057,45 +1817,17 @@ export function toolTargets(t: Pick<ToolInfo, "id" | "config_target">): string[]
   }
 }
 
-/**
- * 「实验室」工具 —— 不算「已安装」主网格，已装的单收一条紧凑分区（2026-07-27 做减法）。
- *
- * 现在集合**是空的**（2026-10-04）：最后一个成员 open365（自家电脑管家，品类是安全卫士替代品，
- * 不是 AI 工具）随工具目录删减下架了。机制（主网格摘出 / 「实验室」分类 / 紧凑分区）先留着，
- * 下次有「没毕业」的工具再往里放；空集时 ToolHub 的「实验室」分类标签不显示。
- *
- * 历史（别照旧版注释理解）：这个集合原来还含 obsidian / uu-remote / doubao / qwenwork /
- * workbuddy（纯第三方或闭源消费级应用），2026-10-02 提交 `3c01af392` 挪进了主列表，
- * 之后 obsidian / doubao / qwenwork / workbuddy 也随 2026-10-04 的删减下架。
- *
- * 导出给 `toolhub/ToolHub.tsx`：「我的 AI」的「实验室」分类标签复用同一张名单，
- * 不在那边另起一份、又漂一次（宪法第 8 条）。
- */
-export const LAB_TOOLS = new Set<string>();
-
 // Keep the first row focused. Pi, Hermes and DSH remain under more tools.
 export const RECOMMENDED_TOOLS: readonly string[] = ["claude-code", "codex", "antigravity-cli"];
 const RETIRED_INSTALLS = new Set(["workbuddy", "codex-app", "clawx", "openclaw"]);
 
-/**
- * 「日常软件」——不是 AI 编程工具，在「可安装」区单独折叠成一组（方案 §3.2 ③）。
- *
- * 现在只剩 uu-remote（纯第三方，点了只是跳官网下载页，不接 U-King 的模型配置）：
- * 2026-10-04 零用量删减把 obsidian / doubao / qwenwork / workbuddy / open365 从工具目录摘掉了，
- * 这个分组保留，只是成员少了。**纯展示分组**：`LAB_TOOLS` 管「已装主网格」的归属和
- * 「实验室」分类标签，`DAILY_APPS` 只管「可安装」区分到哪一组。导出给 `toolhub/ToolHub.tsx`。
- */
 export const DAILY_APPS = new Set(["uu-remote"]);
 
 /**
  * 工具 id → 后端 `discover_tools` 用的探测名（`ToolDiscovery.name`）。
  *
  * 前端 `t.id` 跟后端探测名有两处不一样（claude-code→claude，codex-cli→codex），
- * 其余 id 本来就同名。抽成函数是因为 `MyAI`（已装网格）和 `toolhub/ToolHub.tsx`
- * （AI 工具中心）都要按同一条规则去 `driver.discovered` 里找「装在哪 / 版本号」，
- * 两处各写一份 ternary 迟早会漂（这条本来就在 MyAI 里，这次只是抽出来给第二个
- * 调用方用，逻辑一个字没改）。
- */
+ * 其余 id 同名。 */
 export function discoveryNameFor(id: string): string {
   return id === "claude-code" ? "claude" : id === "codex-cli" ? "codex" : id;
 }
@@ -2137,8 +1869,8 @@ export function needsEffectiveReadback(t: ToolInfo): boolean {
  *  ② `effective`——`runtime.provider.effective` 回读该工具**自己的**配置文件得到的结论
  *  （按 `ToolInfo.config_target` 索引，只有 `readable` 为真才采信）。
  *  **不猜**：两处都拿不到就返回 null，显示一个错的模型名比不显示更坏
- *  （客户会照着它去排查一个不存在的配置）。同上，从 MyAI 抽出来给 ToolHub 复用。
- *  `effective` 不传 = 只看 `DriverStatus`（MyAI 没有回读数据，行为同改动前）。 */
+ *  （客户会照着它去排查一个不存在的配置）。
+ *  `effective` 不传 = 只看 `DriverStatus`。 */
 export function configurationLabelFor(t: Pick<ToolInfo, "config_target">, driver: DriverStatus | null): string | null {
   const target = t.config_target;
   if (!target) return null;
@@ -2207,482 +1939,17 @@ export function canUninstallTool(tool: Pick<ToolInfo, "id" | "launch_app">): boo
   return tool.launch_app !== "dsh-desktop" && UNINSTALLABLE.has(tool.id);
 }
 
-/**
- * 「更多」菜单——2026-09-06 Astra UI 规格 B2：已装卡片只留一个主动作（打开/打开终端），
- * 换模型和卸载收进这个菜单；卸载仍走原来的二次确认（onClick 直接调用外部传入的
- * onUninstall，破坏性弹窗逻辑一个字没动，只是触发按钮的位置搬进了这里）。
- *
- * 用 `AnchoredMenu`（`fixed` 定位）而不是自己写 `absolute` 下拉：已装卡片容器本身带
- * `overflow-hidden`（裁 hover 边框用），`absolute` 菜单会被这层裁掉，见该组件顶部注释里
- * 2026-08-17 的同类事故。
- */
-function ToolMoreMenu({
-  children,
-}: {
-  /** 渲染函数：拿到 `close()` 自己决定何时关菜单（一般是点完某一项后）。
-   *  render-prop 而不是 `items` 数组，是为了让调用方能在 JSX 里直接写字面量属性值的
-   *  action 绑定属性（`action bindings` 靠纯文本扫源码找这个属性，经变量转一手就扫不到了，
-   *  绑定会假红——本函数这句说明文字里都不能出现那个属性的字面量写法，扫描器连注释都认）。 */
-  children: (close: () => void) => React.ReactNode;
-}) {
-  const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  const btnRef = useRef<HTMLButtonElement>(null);
-  return (
-    <>
-      <button
-        ref={btnRef}
-        onClick={() => setOpen((v) => !v)}
-        title={t("更多")}
-        className="grid place-items-center w-8 h-8 rounded-lg text-ink-4 hover:bg-white/[0.06] hover:text-ink-1 transition-colors shrink-0"
-      >
-        <MoreHorizontal size={16} />
-      </button>
-      {open && (
-        <AnchoredMenu anchorRef={btnRef} onClose={() => setOpen(false)} minWidth={220}>
-          {children(() => setOpen(false))}
-        </AnchoredMenu>
-      )}
-    </>
-  );
-}
-
-function MyAI({
-  tools,
-  driver,
-  deviceKey,
-  setupState,
-  usingOwnKey,
-  onLaunch,
-  onOpen,
-  onRepairClawx,
-  clawxBusy,
-  onUninstall,
-  onGoInstall,
-  onInstallAll,
-  onGoManage,
-  onApplyXiapan,
-  onRecharge,
-  onSelfUpdate,
-  onBackToHub,
-}: {
-  tools: ToolInfo[];
-  /** 每个工具当前配的模型 —— 卡片上要显示它（见下面 currentModel 那段注释）。 */
-  driver: DriverStatus | null;
-  deviceKey: DeviceKey | null;
-  setupState: SetupState | null;
-  /** 用户在用自己的 Key → XiapanGuide 换中性卡、不推虾盘云（铁律：不抢用户 Key）。 */
-  usingOwnKey?: boolean;
-  onLaunch: (t: ToolInfo) => void;
-  onOpen: (t: ToolInfo) => void;
-  onRepairClawx: (t: ToolInfo) => void;
-  clawxBusy: boolean;
-  /** 彻底卸载某个 AI 工具（含残留清理，修「删了还检测到」）。 */
-  onUninstall: (t: ToolInfo) => void;
-  onGoInstall: () => void;
-  onInstallAll: () => void;
-  onGoManage: () => void;
-  onApplyXiapan: () => void;
-  onRecharge: () => void;
-  /** 本体一键升级（App 的 doSelfUpdate，带进度/失败账本/重启流程）—— 传给顶部 DoctorCard。 */
-  onSelfUpdate?: () => void;
-  /** 「← 返回我的 AI」→ `setTab("toolhub")`。本页 2026-10-03（收敛 2b）起是「我的 AI」的子页
-   *  「体检 · 升级」，侧栏没有自己的入口了，所以页内必须有一条回去的路。 */
-  onBackToHub: () => void;
-  onManageProviders: (editId?: string) => void;
-  onRefreshDriver: () => void;
-}) {
-  const { t: tr } = useI18n();
-  // 实验室工具先摘出去：首页只留「一键装好你的全部 AI」这条主线上的东西。
-  const mainline = tools.filter((t) => !LAB_TOOLS.has(t.id));
-  // ★ 主推两件（2026-08-03 定稿）：**Claude Code + Hermes**。判据是「能不能把活干成」，
-  // 不是「省不省钱」—— claude 干活最强、Hermes 是唯一有内置记忆的（MEMORY.md/USER.md 常开，
-  // `hermes memory status` 实测）。一个把活干成，一个越用越懂你，两件就够开箱。
-  //
-  // 🔴 pi 从默认里撤下来了（曾短暂进过三件套）：它的长处是省钱（同任务上下文 5,000 vs
-  // 24,300 token，实测），但**省钱是第二位的，先得能干活**。它照旧在下面「还能装这些」里，
-  // 客户自己觉得好就装，装完点「一键接入虾盘云」也会自动配上（apply_xiapan_everywhere 已覆盖）。
-  //
-  // 其余 CLI（Codex/OpenCode）**一个都没删** —— 只是不在首页推，
-  // 仍在下方「还能装这些」里可装、可切驱动、可进竞技场跑分。ClawX 从这里撤下（GUI 与
-  // U-Workspace 是同一生态位，主线改推自家工作台）。
-  const CORE_TRIO: { id: string; badge: string; title: string; desc: string }[] = [
-    { id: "claude-code", badge: "干活最强", title: "Claude Code", desc: "难活交给它，工具编排和技能生态最成熟" },
-    { id: "hermes", badge: "越用越懂你", title: "Hermes", desc: "自带记忆，用得越久越了解你的习惯" },
-  ];
-  // 🔴 **装了就不再出大卡**（2026-08-18 客户实拍：「claude code 和 hermes 重复了 2 次，
-  //    有点占位置，一页都没显示完整」）。
-  //    这两张大卡是**装机漏斗**：没装时它们是「先装这两个」的引导，值得占半屏；
-  //    装完之后下面「我装好的 AI 工具」网格里已经有同一个工具，而且那张卡还能换模型、
-  //    重装、卸载 —— 功能是它的超集。留着大卡等于把最贵的屏幕位置花在一份更弱的副本上。
-  const trio = CORE_TRIO
-    .map((c) => ({ ...c, tool: tools.find((t) => t.id === c.id) }))
-    .filter((c) => c.tool && !c.tool.installed);
-  const coreIds = new Set(CORE_TRIO.map((c) => c.id));
-  // 已装网格的排序：主推两件在最前，**DSH 紧随其后**（客户：「把 dsh 在我的 AI 里边的
-  // 位置往前面移动」—— 我们内置了它，却排在一堆没装的后面，等于自己藏自己）。
-  const RANK_AFTER_CORE: Record<string, number> = { dsh: CORE_TRIO.length };
-  const rank = (t: ToolInfo) =>
-    coreIds.has(t.id) ? CORE_TRIO.findIndex((c) => c.id === t.id) : (RANK_AFTER_CORE[t.id] ?? 99);
-  const installed = mainline.filter((t) => t.installed).sort((a, b) => rank(a) - rank(b));
-  const notYet = mainline.filter((t) => !t.installed).sort((a, b) => rank(a) - rank(b));
-
-  return (
-    <div className="space-y-6 pb-2">
-      {/* 2026-10-03 收敛方案 §5 第 2b 步：本页原来叫「装机 · 体检」、占一条侧栏入口；现在是「我的 AI」
-          的子页「体检 · 升级」（入口：「我的 AI」页头「体检 · 升级 →」/ 已装详情条「体检修复」），
-          侧栏高亮跟着「我的 AI」走。页内一条回去的路，免得用户进来出不去。 */}
-      <div>
-        <button
-          data-testid="myai-back-to-hub"
-          onClick={onBackToHub}
-          className="inline-flex items-center gap-1 text-[12.5px] text-accent hover:text-accent-600"
-        >
-          {tr("← 返回我的 AI")}
-        </button>
-      </div>
-      {/* 一键体检 / 一键升级（2026-09-04 从「AI 设置」页顶部搬来）：按动词分家后，
-          「我的 AI」= 装/启动/卸载/体检/升级，「AI 设置」只配。默认折叠（`collapsedByDefault`），
-          全绿时不占地方，有问题才自动展开。 */}
-      <DoctorCard collapsedByDefault onRecharge={() => onRecharge()} onSelfUpdate={onSelfUpdate} />
-      {/* 终端快照「一键重开」条 2026-10-03（收敛 2b）搬去「我的 AI」首页（toolhub 是默认落地页），
-          这里不再渲染——同一个条不在两处出现，免得两边各点一次重复恢复。 */}
-      {/* 🔴 充值引导上移到这（2026-09-06 用户拍板：「虾盘云充值放前面」）—— 充值是从
-          装好到能用的最后一步、也是唯一收费的一步，压在两张安装大卡下面等于把漏斗
-          出口藏在页脚。组件内部自带两条护栏，前移不影响老用户：usingOwnKey → 组件
-          返回 null，不抢用户自带的 Key；全就绪（已有工具 + 已配好）→ 同样返回 null，
-          不占位。原位置（主推两件套 section 之后）留一行注释指路。 */}
-      <XiapanGuide
-        setupState={setupState}
-        deviceKey={deviceKey}
-        hasTool={installed.length > 0}
-        usingOwnKey={usingOwnKey}
-        onApplyXiapan={onApplyXiapan}
-        onRecharge={onRecharge}
-        onGoInstall={onGoInstall}
-      />
-      {/* 🔴 「AI 设置」常驻入口（2026-08-25 用户拍板：「AI 设置放到我的 AI，就不隐藏了」）。
-          侧栏里它仍收在「更多」折叠组（0.9.83 的下沉决定不变），但装机主流程的页面上
-          必须有一张一眼看得见的卡 —— 换模型/余额/免费额度是配好能用的最后一公里，
-          藏两层（更多 → AI 设置）等于让小白迷路。点击走现成的 onGoManage 深链。 */}
-      <button
-        onClick={onGoManage}
-        className="w-full flex items-center gap-3 rounded-card border border-white/[0.10] bg-bg-1/80 px-4 py-3.5 text-left shadow-card hover:border-accent/40 hover:bg-bg-1 transition-colors"
-      >
-        <span className="grid place-items-center w-10 h-10 rounded-xl bg-accent/[0.14] shrink-0">
-          <Cpu size={20} className="text-accent" />
-        </span>
-        <span className="flex-1 min-w-0">
-          <span className="block text-[14px] font-semibold text-ink-0">{tr("AI 设置")}</span>
-          <span className="block text-[11.5px] text-ink-3 truncate">
-            {tr("换模型 · 余额 · 用自己的 Key")}
-          </span>
-        </span>
-        <ChevronRight size={16} className="text-ink-4 shrink-0" />
-      </button>
-            {/* ★ 主推三件套（2026-08-03 定，替换掉原「ClawX 图形版 + Hermes 终端」双入口）。
-          数据驱动渲染而不是三段复制粘贴的 JSX：加/减一个只改 CORE_TRIO 数组。 */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        {trio.map((c) => (
-          <div
-            key={c.id}
-            className="rounded-card border border-white/[0.08] bg-bg-1/80 px-5 py-5 shadow-card flex flex-col"
-          >
-            <div className="flex items-center gap-3 mb-3">
-              <span className="grid h-11 w-11 place-items-center rounded-2xl bg-accent/[0.14] ring-1 ring-accent/25 shrink-0">
-                <ToolIcon tool={c.id === "claude-code" ? "claude" : (c.id as any)} size={26} active />
-              </span>
-              <span className="inline-flex items-center rounded-full bg-accent px-2.5 py-0.5 text-[10.5px] font-semibold text-white shrink-0">
-                {tr(c.badge)}
-              </span>
-            </div>
-            <div className="text-[15px] font-semibold text-ink-0">{tr(c.title)}</div>
-            <div className="mt-1 mb-4 text-[12px] text-ink-3 flex-1">{tr(c.desc)}</div>
-            <button
-              onClick={() => (c.tool!.installed ? onLaunch(c.tool!) : onOpen(c.tool!))}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-5 h-11 rounded-xl bg-accent text-white text-[14px] font-semibold hover:bg-accent-600 shadow-sm transition-colors"
-            >
-              <Sparkles size={16} />
-              {c.tool!.installed ? tr("打开") : tr("一键安装")}
-            </button>
-          </div>
-        ))}
-      </section>
-
-      {/* 「快速打开」小图标网格已移除 —— 它把工具又列了一遍，与下方「我装好的 AI 工具」
-          + 「还能装这些」完全重复（同一批工具三处展示）。安装器只留「已装 / 可装」两段更清爽。 */}
-
-      {/* XiapanGuide（充值引导）已搬到本函数上方「DoctorCard / 终端快照条」之后、
-          「AI 设置」常驻入口卡之前 —— 2026-09-06 用户拍板「虾盘云充值放前面」，理由见搬去
-          那处的注释。此处不再渲染。 */}
-      {/* 设备钱包不在这儿了 —— 2026-08-22 F6：钱包是**虾盘云这个 provider 的一部分**，
-          不是 U-King 的全局功能。删掉虾盘云它就该跟着走，否则留成一块没有归属的死砖。
-          唯一实现是 `components/WalletCard.tsx`，挂在「AI 设置 → 供应商库 → 虾盘云卡片」
-          （以及 Guide / Advanced 两处复用同一份）。这里原来那份 `DeviceWalletCard` 是
-          1.0.5 独立长出来的第二份实现，已随本次合并删除。 */}
-      {/* 已装的工具：大卡片 + 打开终端。
-          标题行上原来挂着三颗小按钮 —— 2026-08-21 全部拿掉（用户：「很多小功能……跟我感觉不需要」）：
-          · **复制内置 Key** → 挪去「设备钱包」。它是钱包的备份手段，不是装机页的功能；
-            放在这里既找不着，又让人以为 Key 属于某个工具。
-          · **体检报告** → 删。它服务的是售后排查，不是客户自己的日常，
-            真要排查有 `--selfcheck` / bug 上报那条链，不该占首页视线。
-          · **固定到桌面** → 删。「一键装到本地」本来就会自动建桌面快捷方式
-            （`install.rs::create_shortcut`），而那才是我们推荐客户走的路。
-            ⚠️ 代价说清楚：**绿色版（U 盘直跑）从此没有建快捷方式的界面入口了** ——
-            它原来是那类用户唯一的一条。判断是这条路本身价值有限（快捷方式指着 U 盘，
-            拔了盘就是死链），真要保留应该做进装机向导，而不是挂在首页标题行。
-            动作 `runtime.desktop.pin` 仍在表里，CLI/MCP 调得到。
-          🔴 删的是入口也是实现：三处对应的后端动作没动，CLI/MCP 照样调得到
-          （能力和入口是两个开关，别一起拉）。*/}
-      <section>
-        <div className="flex items-center gap-2 mb-4">
-          <span className="grid place-items-center w-7 h-7 rounded-lg bg-accent/[0.12]">
-            <Sparkles size={15} className="text-accent" />
-          </span>
-          <h2 className="text-[15px] font-semibold text-ink-0">{tr("我装好的 AI 工具")}</h2>
-        </div>
-
-        {installed.length === 0 ? (
-          <div className="rounded-card border border-dashed border-white/[0.12] bg-bg-1/50 px-6 py-12 text-center">
-            <span className="grid place-items-center w-12 h-12 rounded-2xl bg-accent/[0.12] mx-auto mb-4">
-              <Wand2 size={26} className="text-accent" />
-            </span>
-            <p className="text-[15px] font-medium text-ink-0 mb-1">{tr("还没装任何 AI 工具")}</p>
-            <p className="text-[12px] text-ink-3 mb-5">{tr("推荐安装只检查 Claude Code 和必要环境。可以使用已有账号，或选择模型服务。")}</p>
-            <div className="flex items-center justify-center gap-2">
-              <button
-                onClick={onInstallAll}
-                className="inline-flex items-center gap-1.5 px-5 h-10 rounded-xl bg-accent text-white text-[13px] font-semibold hover:bg-accent-600 shadow-sm transition-colors"
-              >
-                <Download size={14} /> {tr("安装 Claude Code 和必要环境")}
-              </button>
-              <button
-                onClick={onGoInstall}
-                className="inline-flex items-center gap-1.5 px-5 h-10 rounded-xl border border-white/[0.10] text-ink-1 text-[13px] font-medium hover:bg-white/[0.04] transition-colors"
-              >
-                {tr("逐个选装")}
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-            {installed.map((t) => {
-              const targets = toolTargets(t);
-              // 工具 id → DriverStatus 里对应的字段（`currentModelFor`，与 ToolHub 共用一份）。
-              const currentModel = currentModelFor(t, driver) ?? (configurationLabelFor(t, driver) ? tr(configurationLabelFor(t, driver)!) : null);
-              // 「还没配模型」只在**读得到**的前提下才能喊：pi / opencode 现在也有 target 了，
-              // 但这一页没有回读数据，它们的模型是「读不到」不是「没配」——照旧只显示「已安装」。
-              const modelUnset = targets.length > 0 && modelReadbackState(t) === "readable";
-              // 卡片上「装在哪」——`discoveryNameFor` 同上，跟 ToolHub 共用一份，不再各写一遍。
-              // 同名可能有多条（本机一条、盘上一条），后端已按 machine > portable 排好，
-              // 取第一条就是当前 search_paths/tool_installed 实际会命中的那份。
-              const discoveryName = discoveryNameFor(t.id);
-              const primaryDiscovery = driver?.discovered?.find((d) => d.name === discoveryName);
-              return (
-                <div
-                  key={t.id}
-                  // 2026-09-06 Astra UI 规格 B2：bg-1 平底 + 1px ink-5/30 描边，去掉阴影；
-                  // 图标容器 48→36px（下面 w-9 h-9，图标 24px）。
-                  // 2026-09-06 方案「⑨工具卡压缩」：卡头改三列 grid，目标整卡高 96-108px，不写死高度。
-                  className="rounded-card border border-ink-5/30 bg-bg-1 hover:border-white/[0.14] transition-colors overflow-hidden flex flex-col"
-                >
-                  {/* 卡头：图标 + 名/状态/路径 + 操作列（打开按钮 + 更多菜单 + 修复入口） */}
-                  <div className="grid grid-cols-[36px_minmax(0,1fr)_auto] gap-3 p-3">
-                    <span className="grid place-items-center w-9 h-9 rounded-xl bg-bg-3 shrink-0">
-                      <ToolIcon tool={t.id} size={24} active />
-                    </span>
-                    <div className="min-w-0">
-                      <div className="text-[14px] font-semibold text-ink-0 truncate">{t.name}</div>
-                      {/* 🔴 安装状态与当前配的模型合为一行，字号统一 12px —— 以前分两行、
-                          且模型行只在有值时才出现，「配好没有」不够显眼。换模型的入口还在下面
-                          「更多」菜单里；「还没配模型」继续显式警示（用户 2026-08-18：「我的 ai
-                          安装配置…很乱」）。数据是现成的 —— `DriverStatus` 里每个工具的 *_model
-                          一直都有，只是没人显示。 */}
-                      {currentModel ? (
-                        <div className="text-[12px] text-ink-3 flex items-center gap-1 mt-0.5 min-w-0" title={currentModel}>
-                          <CheckCircle2 size={11} className="text-success-400 shrink-0" />
-                          <span className="shrink-0">{tr("已安装")}</span>
-                          <span className="shrink-0 text-ink-5">·</span>
-                          <Cpu size={11} className="text-accent/70 shrink-0" />
-                          <span className="truncate">{currentModel}</span>
-                        </div>
-                      ) : modelUnset ? (
-                        <div className="text-[12px] text-warning-600 dark:text-warning-400 flex items-center gap-1 mt-0.5">
-                          <CheckCircle2 size={11} className="shrink-0" />
-                          <span>{tr("已安装")}</span>
-                          <span className="text-ink-5">·</span>
-                          <Cpu size={11} className="shrink-0" /> {tr("还没配模型")}
-                        </div>
-                      ) : (
-                        <div className="text-[12px] text-success-400 flex items-center gap-1 mt-0.5">
-                          <CheckCircle2 size={11} className="shrink-0" /> {tr("已安装")}
-                        </div>
-                      )}
-                      {/* 装在哪 —— 同名工具可能本机一份、U 盘一份，客户得知道点「打开」启动的
-                          是哪一份。machine 是默认情况不打扰；只有 portable（绿色版/U 盘/
-                          usb_genie）才值得一个显著徽章。path 一直露出（tooltip 里也有全路径），
-                          它是用户从别处看不到的信息。`discovered` 可能是老后端没给的 undefined，
-                          此时 primaryDiscovery 是 undefined，这一段整体不渲染，界面跟以前一样。 */}
-                      {primaryDiscovery && (
-                        <div
-                          className="text-[10.5px] text-ink-4 flex items-center gap-1 mt-0.5"
-                          title={primaryDiscovery.path}
-                        >
-                          {primaryDiscovery.source === "portable" && (
-                            <span className="shrink-0 inline-flex items-center rounded-full bg-warning-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-warning-600 dark:text-warning-400">
-                              {tr("便携")}
-                            </span>
-                          )}
-                          <span className="truncate max-w-[220px]">{primaryDiscovery.path}</span>
-                        </div>
-                      )}
-                    </div>
-                    {/* 2026-09-06 修锯齿：右列改两行两列网格，打开按钮/更多菜单/升级修复各自成列，
-                        右缘对成一条线。第一列宽 104px 按「打开终端」按钮实测渲染宽度定（不含
-                        阴影的 padding+图标+文字总宽约在此区间），没有更多菜单的卡在第二列留一个
-                        同尺寸空位占位，不能省略——省了第一列又会跟着漂。 */}
-                    <div className="grid grid-cols-[104px_32px] gap-1 shrink-0">
-                      {t.launch_app ? (
-                        <button
-                          onClick={() => onLaunch(t)}
-                          data-action-id="runtime.tool.launch"
-                          className="col-start-1 row-start-1 w-full inline-flex items-center justify-center gap-1.5 px-2 h-9 rounded-lg bg-accent text-white text-[13px] font-semibold hover:bg-accent-600 shadow-sm transition-colors"
-                        >
-                          <Sparkles size={14} /> {tr("打开应用")}
-                        </button>
-                      ) : t.launch_cmd ? (
-                        <button
-                          onClick={() => onLaunch(t)}
-                          data-action-id="runtime.tool.launch"
-                          className="col-start-1 row-start-1 w-full inline-flex items-center justify-center gap-1.5 px-2 h-9 rounded-lg bg-accent text-white text-[13px] font-semibold hover:bg-accent-600 shadow-sm transition-colors"
-                        >
-                          {/* Hermes 已改主推终端版（2026-07-07）：点了进 app 页起 TUI 而非网页版，统一「打开终端」。 */}
-                          <TerminalIcon size={14} /> {tr("打开终端")}
-                        </button>
-                      ) : (
-                        <span className="col-start-1 row-start-1 self-center text-[11px] text-ink-4 text-right">{tr("从开始菜单打开")}</span>
-                      )}
-                      {/* 2026-09-06 Astra UI 规格 B2：换模型 + 卸载从卡底整行入口收进这个
-                          「更多」菜单，卡片只留「打开」一个主动作。卸载的二次确认流程和
-                          red-on-hover 破坏性视觉、卸载动作绑定（下方按钮上的 data-action-id）
-                          原样保留，只是换了触发位置。 */}
-                      {(targets.length > 0 || canUninstallTool(t)) ? (
-                      <ToolMoreMenu>
-                        {(close) => (
-                          <>
-                            {targets.length > 0 && (
-                              <button
-                                onClick={() => {
-                                  close();
-                                  onGoManage();
-                                }}
-                                className="w-full flex items-center gap-2 px-3 py-2 text-[12px] text-left text-ink-2 hover:bg-white/[0.05] hover:text-ink-0 transition-colors"
-                              >
-                                <Cpu size={13} />
-                                {tr("单独给这个工具换模型（高级）")}
-                              </button>
-                            )}
-                            {/* 卸载：彻底删本体 + 残留清理（修「删了还检测到、重装又冒出来」）。二次确认在 onUninstall。 */}
-                            {canUninstallTool(t) && (
-                              <button
-                                data-action-id="runtime.aitool.uninstall"
-                                onClick={() => {
-                                  close();
-                                  onUninstall(t);
-                                }}
-                                className="w-full flex items-center gap-2 px-3 py-2 text-[12px] text-left text-ink-5 hover:text-red-400 hover:bg-red-500/[0.06] transition-colors"
-                                title={tr("彻底卸载 {name}（含 U-King 相关残留清理）", { name: t.name })}
-                              >
-                                <Trash2 size={13} />
-                                {tr("卸载")}
-                              </button>
-                            )}
-                          </>
-                        )}
-                      </ToolMoreMenu>
-                      ) : (
-                        <span className="col-start-2 row-start-1 w-8 h-8" aria-hidden="true" />
-                      )}
-                      {/* 重新安装 / 修复：已装的卡片原来只有「打开」，一旦「已装」判错，
-                          客户就被彻底困住 —— 卸载了还显示已装、点了只能打开、没有任何路子重装
-                          （线上 issue #237）。检测再准也不该成为唯一出路：这里永远留一条重装口，
-                          且必须始终可见，不藏进「更多」菜单。
-                          2026-09-06 方案「⑨工具卡压缩」：从卡底整宽横条挪到右列按钮下方的
-                          h-8 紧凑入口，调用同一个 onOpen(t)，第一列 w-full 与打开按钮同宽对齐。 */}
-                      {t.id === "clawx" && t.installed && navigator.platform.toLowerCase().startsWith("win") && (
-                        <button
-                          onClick={() => onRepairClawx(t)}
-                          disabled={clawxBusy}
-                          data-testid="clawx-repair"
-                          className="inline-flex items-center justify-center gap-1 px-2 h-8 rounded-lg border border-white/[0.10] text-[12px] text-ink-2 hover:text-accent disabled:opacity-50"
-                        >
-                          <RefreshCw size={12} /> {tr("重装 / 修复")}
-                        </button>
-                      )}
-                      {t.action === "install" && TOOL_NAMES[t.id] && t.launch_app !== "dsh-desktop" && (
-                        <button
-                          onClick={() => onOpen(t)}
-                          className="col-start-1 row-start-2 w-full inline-flex items-center justify-center gap-1 px-2.5 h-8 rounded-lg border border-white/[0.10] text-[12px] text-ink-2 hover:text-accent hover:bg-bg-2 transition-colors"
-                          title={tr("重新走一遍安装。装机清单里除 DSH 外都不锁版本，所以这一下同时就是**升级到最新版**；用不了、装坏了、或明明卸载了却还显示「已安装」时也点这里")}
-                        >
-                          <Download size={12} />
-                          {tr("升级 / 修复")}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* 可装的工具（快捷入口）*/}
-      {notYet.length > 0 && (
-        <section>
-          <div className="flex items-center gap-2 mb-3">
-            <span className="grid place-items-center w-6 h-6 rounded-md bg-accent/[0.12]">
-              <Sparkles size={13} className="text-accent" />
-            </span>
-            <h2 className="text-[14px] font-semibold text-ink-1">{tr("还能装这些")}</h2>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {notYet.map((t) => (
-              <button
-                key={t.id}
-                onClick={() => onOpen(t)}
-                className="text-left rounded-xl border border-white/[0.06] bg-bg-1/40 hover:bg-bg-1 hover:border-white/[0.12] px-4 py-3.5 transition-colors group"
-              >
-                <div className="text-[13px] font-medium text-ink-0">{t.name}</div>
-                <p className="mt-1 text-[11px] text-ink-3 leading-snug line-clamp-2">{t.summary}</p>
-                <div className="mt-2.5 text-[11px] font-medium text-accent inline-flex items-center gap-1">
-                  <Download size={11} /> {tr("一键安装")}
-                </div>
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
-
-    </div>
-  );
-}
-
 /* ---------------- 工具市场 ---------------- */
 
 function ToolMarket({
   tools,
   onOpen,
-  onRepairClawx,
-  clawxBusy,
+  clawxRepair,
   onLaunch,
 }: {
   tools: ToolInfo[];
   onOpen: (t: ToolInfo) => void;
-  onRepairClawx: (t: ToolInfo) => void;
-  clawxBusy: boolean;
+  clawxRepair: React.ReactNode;
   onLaunch: (t: ToolInfo) => void;
 }) {
   const { t: tr } = useI18n();
@@ -2751,16 +2018,7 @@ function ToolMarket({
                   {t.installed ? tr("已安装（从应用列表打开）") : t.action === "install" ? tr("一键安装") : tr("了解 / 安装")}
                 </button>
               )}
-              {t.id === "clawx" && t.installed && navigator.platform.toLowerCase().startsWith("win") && (
-                <button
-                  onClick={() => onRepairClawx(t)}
-                  disabled={clawxBusy}
-                  data-testid="clawx-repair"
-                  className="inline-flex items-center justify-center gap-1 px-2 h-8 rounded-lg border border-white/[0.10] text-[12px] text-ink-2 hover:text-accent disabled:opacity-50"
-                >
-                  <RefreshCw size={12} /> {tr("重装 / 修复")}
-                </button>
-              )}
+              {t.id === "clawx" && clawxRepair}
             </div>
           </div>
         ))}

@@ -160,6 +160,15 @@ async function check(mode) {
     assert.deepEqual(await calls(), [opened]);
     assert.equal(await content.inputValue(), "本地草稿不带到网页");
     await page.getByTestId("create-qrmerge").click();
+    await button("网址/文字生成").click();
+    await page.getByPlaceholder(/输入网址或文字/).fill("https://example.com");
+    await button("生成二维码").click();
+    const qr = page.getByAltText("二维码预览");
+    await qr.waitFor();
+    assert.match(await qr.getAttribute("src"), /^data:image\/png;base64,/);
+    await page.getByTestId("create-draw").click();
+    await page.getByTestId("create-qrmerge").click();
+    assert.ok(await qr.isVisible(), "switching tools should keep the QR preview");
     await page.getByTestId("create-draw").click();
     assert.equal(await content.inputValue(), "本地草稿不带到网页");
     await page.setViewportSize({width:860,height:680});

@@ -309,10 +309,6 @@ export const app: Record<string, string> = {
     " but not connected to the Xiapan Cloud provider yet — once connected it uses a direct China connection with the built-in key, no manual entry needed",
   "接入虾盘云": "Connect Xiapan Cloud",
   "不用了": "No thanks",
-  "让你的 AI 会「画图 / 做视频」—— 一键把": "Give your AI image and video skills — install",
-  "AI 作图能力": "AI image generation",
-  "装给 Claude / ClawX，装完直接说「帮我画张图」": " into Claude / ClawX; then just say \"draw me a picture\"",
-  "去装作图能力": "Add image powers",
   "从右键菜单打开：": "Opened from context menu: ",
 
   // ---- TitleBar ----
@@ -342,16 +338,8 @@ export const app: Record<string, string> = {
   "免费装工具": "Install tools for free",
   "ClawX / Claude Code / Codex，一键装到电脑": "ClawX / Claude Code / Codex — install to your PC in one click",
   "去装机": "Go to setup",
-  "自动配模型": "Auto-configure models",
-  "把这台电脑的专属 Key 写进已装工具": "Write this PC's dedicated key into installed tools",
   "一键配好": "Configure in one click",
-  "充值开通 AI": "Top up to activate AI",
-  "¥20起充 · 到账后点刷新余额确认 · 不用不扣": "From ¥20 · click Refresh balance once it arrives · pay only for what you use",
-  "充值后即可聊天、写代码、画图": "After topping up you can chat, write code, and generate images",
   "去充值": "Top up",
-  "开始用 AI 还差几步": "A few steps to start using AI",
-  "装工具、配模型全免费；充值只用于调用 AI，余额永久有效、不用不扣。":
-    "Installing tools and configuring models is completely free. Top-ups are only for calling AI; your balance never expires and you pay only for what you use.",
   "已完成": "Done",
   "上一步完成后解锁": "Unlocks after the previous step",
 
@@ -395,7 +383,6 @@ export const app: Record<string, string> = {
   "打开终端": "Open terminal",
   "从开始菜单打开": "Open from Start menu",
   "单独给这个工具换模型（高级）": "Switch model for this tool only (advanced)",
-  "还能装这些": "You can also install",
 
   // 首页最底的实验室折叠区（2026-07-27 做减法）
   "一键安装": "One-click install",

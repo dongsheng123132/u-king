@@ -36,7 +36,12 @@ async function fixture(mode, search = "") {
       convertFileSrc: p => p, transformCallback: () => 1, plugins: {},
       invoke: async (cmd, args) => {
         switch (cmd) {
-          case "get_env": return { platform: "macos", home_dir: "/fixture", installed: true };
+          case "get_env": return { platform: mode === "old" ? "windows" : "macos", home_dir: "/fixture", installed: true };
+          case "doctor_report": {
+            const ok = { found: true, version: "demo" };
+            return { stack: { node: ok, npm: ok, git: ok }, wallet: null, update: { checked_ok: true, has_update: false },
+              tools: [{ target: "codex", label: "Codex", installed: true, state: "self-managed", can_auto_fix: false }] };
+          }
           case "get_setup_state": return { next_step: "done" };
           case "get_driver_status": return { clawx_model: mode === "configured" ? "demo-model" : null, active: { claude: "official", codex: "official" }, state_version: "v1", claude_own_key: true, codex_own_key: true };
           case "get_device_key": return { key: "demo", charged: true, balance: { text: "¥ 10.00" } };
@@ -119,6 +124,22 @@ try {
   await old.getByTestId("toolhub-tile").first().waitFor();
   const existing = await tiles(old);
   for (const id of ["codex-app","workbuddy","clawx"]) assert.ok(existing.includes(id));
+  const navigation = () => old.locator("aside nav button").evaluateAll(items => items.map(el => el.title));
+  const expanded = await navigation();
+  assert.deepEqual(expanded.map(text => text.split(" · ")[0]), ["工作台", "AI 创作", "我的 AI", "AI 优化大师", "AI 设置"]);
+  await old.getByTitle(/^收起侧栏/).click();
+  await old.reload();
+  await old.getByTitle("展开侧栏", {exact:true}).waitFor();
+  assert.deepEqual(await navigation(), expanded);
+  await old.getByTitle("展开侧栏", {exact:true}).click();
+  await old.getByTestId("toolhub-go-doctor").click();
+  await old.getByText(/环境正常 · 刚检查/).click();
+  await old.getByText("AI 一键体检", { exact: true }).waitFor();
+  assert.equal(await old.getByTestId("clawx-repair").count(), 1);
+  assert.equal(await old.getByText(/我装好的 AI 工具|还能装这些|开始用 AI 还差几步/).count(), 0);
+  await old.getByTestId("myai-back-to-hub").click();
+  await old.getByTestId("toolhub-tile").first().waitFor();
+  assert.deepEqual(await tiles(old), existing);
   await old.getByTestId("lesson-toggle").click();
   await old.getByLabel("练习工具").selectOption("codex");
   await capture(old, "practice");
@@ -159,5 +180,5 @@ try {
   await term.getByText("codex",{exact:true}).first().click();
   await term.getByTestId("lesson-guide").waitFor();
   assert.deepEqual(errors,[]);
-  console.log("PASS catalogue, setup, account reuse, scope, terminal, copy-only, missing and ready output");
+  console.log("PASS catalogue, sidebar, checkup, setup, account reuse, scope, terminal, copy-only, missing and ready output");
 } finally { await browser.close(); }

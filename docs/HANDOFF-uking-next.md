@@ -15,6 +15,12 @@
 
 「我的 AI」里的折叠快捷入口和 AI 创作使用同一组技能 ID。窄窗口的四个技能合为一个下拉框，画布、作图和 CLI 导引仍可见。旧视频和歌曲链接进入对应技能。旧 `uking.studio.last` 只保留原值，打开创作页默认作图。
 
+## 在 `37e8480` 基础上的精简
+
+- 「我的 AI」统一展示工具列表。「体检 · 升级」保留报告、升级、AI 设置和 Windows 已装 ClawX 的手动修复。去掉重复的工具卡和充值步骤。两种侧栏宽度共用导航，沿用原折叠偏好。
+- 删除未挂载的独立维护助手、任务护照看板、旧文件面板和对应预览适配器。故障交接仍进工作台。收起终端保留进程，终端和对话的文件链接都走原有的本机文件类型检查。没有迁移或清理历史数据。
+- 作图和海报二维码的代码与依赖保留。离线回归会从作图进入海报工具，用示例网址生成二维码，再切回两次核对草稿和二维码预览。
+
 ## 数据和计费边界
 
 - WorkBuddy、ClawX、Codex 桌面版撤出首页新装、批量安装和安装向导。已安装的应用继续显示，Codex CLI 继续提供。保留已配置的 ClawX 设置和已装版本明确确认后的修复。没有卸载、迁移、删除配置或清理历史。底层检测和兼容命令暂留。
@@ -39,7 +45,7 @@ export UKING_PARITY_EXE="$PWD/src-tauri/target/debug/u-king-mini"
 pnpm run action-parity:verify
 env HOME="$UKING_TEST_HOME" USERPROFILE="$UKING_TEST_HOME" "$UKING_PARITY_EXE" --term-session-test
 node --test scripts/check-studio-cli.mjs scripts/test-reel.mjs scripts/check-xiapan-media.mjs scripts/check-xiapan-music.mjs scripts/check-creator-cli.mjs
-for suite in cli-lesson codex-astra skillpack-ui draw-recovery install-scope session-navigation manager-launch
+for suite in cli-lesson codex-astra skillpack-ui draw-recovery install-scope session-navigation manager-launch chat-interruption
 do
   node "scripts/check-$suite.mjs"
 done

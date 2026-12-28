@@ -4,7 +4,7 @@
  * 命名：U-Workspace（工作台整体）/ **U-Chat（就是本文件这一块 + panels/ChatPanel.tsx）** / U-CLI（终端）。
  * 约定与理由见 `components/Sidebar.tsx` 的 CORE 注释 —— 一份真相源，这里只是指路。
  *
- * 【Codex 式工作台】中间对话 + 右侧可滑出「多终端 / 文件树 / 浏览器」。
+ * 工作台中间对话，右侧终端可随时收起。
  * 工具：读写文件、新建办公成品、检查与管理本机 AI 工具、运行命令。
  * 默认自动新建成品，其余写操作交给用户确认。
  *
@@ -77,7 +77,6 @@ type TextItem = { type: "text"; gap?: TurnGap; queued?: string[]; role: "user" |
 type ToolItem = { type: "tool"; name: string; phase: "running" | "done" | "error" | "unconfirmed"; prompt?: string; path?: string; command?: string; output?: string; b64?: string; url?: string; message?: string; oldStr?: string; newStr?: string; isNew?: boolean };
 type ApprovalItem = { type: "approval"; id: string; tool: string; action?: string; inputKeys?: string[]; path?: string; bytes?: number; command?: string; decided?: "pending" | "approved" | "rejected" | "expired"; oldStr?: string; newStr?: string };
 type Item = TextItem | ToolItem | ApprovalItem;
-type RightKind = "terminal";
 
 // 模型清单来自 `lib/models.ts`（Manager「换模型」/ ProviderSwitch 用的是同一份）——
 // 这儿原先自己抄了 5 条，其中 `gpt-5.6-luna` 正是把客户余额打穿的那一档，而抄的那份
@@ -94,27 +93,6 @@ const MODES = [
   { id: "auto", label: "自动（写文件自动·命令仍问）" },
   { id: "full", label: "全授权（都不问）" },
 ];
-// 按钮上写人话（客户认「终端」不认「U-CLI」），tooltip 里带代号 —— 代号是给报 bug /
-// 看文档时**指认是哪一块**用的，不是拿来教育客户的。命名约定见 Sidebar.tsx 的 CORE 注释。
-const RIGHT_META: { kind: RightKind; label: string; title: string; icon: typeof Terminal; needsWs: boolean; lab?: boolean }[] = [
-  { kind: "terminal", label: "终端", title: "终端（U-CLI）", icon: Terminal, needsWs: true },
-  // 「文件」文件树 2026-10-21 从右侧入口撤掉（用户口径：工作台要精简，不常用的去掉）。
-  // 「创作」面板 2026-08-23 撤掉 —— **能力一点没动**，`Create.tsx` 回到侧栏「AI 创作」独立页。
-  //
-  // 它 08-21 从侧栏搬进这里，理由是「和 U-Chat 是同一件事的两个入口」。撤回的理由是用户反馈
-  // 「客户希望留在侧栏」，而**两边都挂同一个 `Create.tsx` 不是个选项**：它内部带落盘历史和
-  // 「进行中」保活状态，挂两处就是两份互不相通的状态 —— 客户在这边出的图在那边看不到，
-  // 这种不一致比少一个入口更难解释。**一个能力一个入口。**
-  //
-  // 上一版这段注释记着「搬而不是删」的原因，那条依然成立、也依然被遵守：U-Chat 自带的
-  // `generate_image` 是残废版（模型写死 gpt-image-2、尺寸写死 1024x1024、没有图生图），
-  // Draw/Video/QrMerge 那一整排行为（参考图多图融合、画质、模型选择、历史落盘、境外 CDN
-  // 取不回时的指路）**一行都没删**，只是回到侧栏那一页去了。
-  //
-  // 专家卡 route 指向作图/视频时切侧栏 tab，那条路在 `UWorkspace.summon()`（不在本组件里 ——
-  // 会话是常驻挂载的，让它有导航权就是「每次进工作台被弹回作图页」那个 bug）。
-];
-
 // 起手词已挪到 `QuickPrompts.tsx`（两级：场景 tab + 该场景 7 条），轻助手和 Claude/Codex 共用一份。
 
 // 跨轮历史裁剪在 `historyTrim.ts`：12 万字符掐头留尾 + 硬截断上界，纯函数可直跑边界测试。
@@ -639,14 +617,13 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   const [workspace, setWorkspace] = useState(initialWorkspace);
   const creation = useMemo(() => creationSkillFor(sessionId), [sessionId]);
   const systemText = useMemo(() => creation ? skillInstructions(creation) : buildSystemPrompt(!!workspace), [creation, workspace]);
-  // 右侧面板：rightOpen 显隐；opened 记录挂载过的（保活）；ratio=对话列占比
-  const [rightKind, setRightKind] = useState<RightKind>("terminal");
-  const [rightOpen, setRightOpen] = useState(false);
-  const [opened, setOpened] = useState<Set<RightKind>>(new Set());
+  // 收起后继续挂载终端，避免丢掉正在运行的 PTY。
+  const [terminal, setTerminal] = useState<"idle" | "open" | "hidden">("idle");
+  const cliMode = terminal === "open";
   // 只要会话开过终端（含原味 TUI）、正在跑对话/停止收尾、或存在待落盘消息，通知宿主免于 LRU 淘汰。
   const keepAliveRef = useRef(onKeepAliveChange);
   keepAliveRef.current = onKeepAliveChange;
-  const shouldPin = opened.has("terminal") || engine === "claude-cli" || engine === "hermes" || preparing || busy || stopping || describing || panelBusy || queue.length > 0 || savePending;
+  const shouldPin = terminal !== "idle" || engine === "claude-cli" || engine === "hermes" || preparing || busy || stopping || describing || panelBusy || queue.length > 0 || savePending;
   useEffect(() => {
     keepAliveRef.current?.(shouldPin);
   }, [shouldPin]);
@@ -678,14 +655,10 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       return n;
     });
   const bottomRef = useRef<HTMLDivElement>(null);
-  // 右侧终端面板的命令式接口 + 待冲刷的标注（终端刚挂载还没 onReady 时先暂存）—— redline「发给终端」用
+  // 首次打开终端时，等 onReady 再粘贴。
   const termApiRef = useRef<TermPanelApi | null>(null);
   const pendingPasteRef = useRef<string | null>(null);
   const rowRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  /** 终端 tab 的整块区域（终端列 + 文件栏），拖条按它的右边缘量宽度。 */
-  const termAreaRef = useRef<HTMLDivElement>(null);
-  /** **只是终端那一列**。让步链量的是它，不是整个右面板 —— 理由见下面那个 useEffect。 */
   const termColRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -753,7 +726,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
 
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [items, busy]);
   // 右侧面板收起后自动恢复对话列（避免下次开面板时对话仍是藏着的、让人以为丢了）
-  useEffect(() => { if (!rightOpen) setChatCollapsed(false); }, [rightOpen]);
+  useEffect(() => { if (!cliMode) setChatCollapsed(false); }, [cliMode]);
 
 
   /**
@@ -771,42 +744,21 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     if (typeof dir === "string") setWorkspace(dir);
   }, [t, wsLocked, onToast]);
 
-  /**
-   * 输入框**正下方**那条极轻的上下文行：现在在哪个文件夹干活。
-   * MiniMax Code / ClawX / WorkBuddy 三家都摆在这个位置 —— 它是**上下文**不是**能力**：
-   * 要一眼看得见（不然「AI 会把文件写到哪」全靠猜），但不该跟 `+`、模型、发送抢工具条。
-   * 🔴 上一轮我把它整个收进了 `+`，那是收过头了：`+` 是抽屉，抽屉里的东西默认不可见，
-   * 而「在哪干活」是**每一句话都成立的前提**，不该要点开才知道。
-   */
-  /* 🔴 输入框下面那条工作目录**已删**（2026-08-18 客户：「下面的工作目录，不显示了吧，
-     上面右侧有文件预览功能」）。理由成立：右侧文件面板就开在这个目录上，路径在那儿一直看得见，
-     这条是第三处（还有一处在 `+` 菜单）。
-     **会话的工作目录仍然锁死**（建会话时定，会话内不许改）—— 那是修 `--resume` 必炸的关键，
-     跟显不显示是两件事，别一起回退。 */
-
-  /* 「打开方式」已删（2026-08-18）：右侧文件预览面板里本来就有，
-     同一个动作两个入口，改一个漏一个（客户点名要去掉 `+` 里那组）。 */
-  const togglePanel = useCallback((kind: RightKind) => {
-    const meta = RIGHT_META.find((m) => m.kind === kind)!;
-    if (meta.needsWs && !workspace) { onToast?.(t("先选一个工作文件夹，AI 和终端都在里面干活")); return; }
-    setRightOpen((wasOpen) => {
-      if (wasOpen && rightKind === kind) return false; // 再点当前面板 = 收起
-      setOpened((s) => (s.has(kind) ? s : new Set(s).add(kind)));
-      setRightKind(kind);
-      return true;
-    });
-  }, [workspace, rightKind, onToast, t]);
+  const toggleTerminal = useCallback(() => {
+    if (!workspace) { onToast?.(t("先选一个工作文件夹，AI 和终端都在里面干活")); return; }
+    setTerminal(state => state === "open" ? "hidden" : "open");
+  }, [workspace, onToast, t]);
 
   // 输入框 `/` 指令面板列的是**这些**（宿主真有的动作），不是编出来的「技能」。
   // 每一条都直接调上面那几个已经存在的 handler —— 没有第二份实现，也就没有「菜单里有、点了没反应」的可能。
   const canClear = hydrated && !preparing && !busy && !describing && !queue.length;
   const slashCommands = useMemo(
     () => [
-      { label: "开终端", hint: "右侧开一个终端", run: () => togglePanel("terminal") },
+      { label: "开终端", hint: "右侧开一个终端", run: () => toggleTerminal() },
       { label: "换工作文件夹", hint: "AI 在哪儿干活", run: () => void pickWorkspace() },
       ...(canClear ? [{ label: "清空对话", hint: "这个会话从头开始", run: () => { if (!inFlightRef.current) setItems([]); } }] : []),
     ],
-    [togglePanel, pickWorkspace, canClear],
+    [toggleTerminal, pickWorkspace, canClear],
   );
   const composer = useComposerMenu({ value: input, setValue: setInput, textareaRef: inputRef, workspace, commands: slashCommands, lite: true });
 
@@ -824,53 +776,19 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
    * ChatPanel 的 onRunInTerminal、以及「装 Claude」那类引导按钮。
    */
   const pasteToTerminal = useCallback((text: string) => {
-    setOpened((s) => (s.has("terminal") ? s : new Set(s).add("terminal")));
-    setRightKind("terminal");
-    setRightOpen(true);
+    setTerminal("open");
     const api = termApiRef.current;
     if (api) api.paste(text);
     else pendingPasteRef.current = text; // 终端面板刚挂载，等 onReady 冲刷
   }, []);
 
-  /**
-   * 终端里点了一条文件路径。**跟别处的「预览」不是同一件事**：那些可以切走面板，
-   * 这里不行 —— 终端一消失，客户正在跑的东西就看不见了。所以开右边那条文件栏就地看。
-   *
-   * 视频例外：redline 没有视频 viewer（会落到 TextViewer 报「二进制文件」），
-   * 交回给通用 openProducedFile 走预览 tab 的 <video>。网址同理，它会 openUrl。
-   */
-  const openFromTerminal = useCallback(
-    (p: string) => {
-      const ext = (p.split(/[?#]/)[0].split(".").pop() ?? "").toLowerCase();
-      if (/^(https?|file):\/\//i.test(p) || ["mp4", "webm", "mov"].includes(ext)) {
-        void openProducedFile(p);
-        return;
-      }
-      const isAbs = /^([a-zA-Z]:[\\/]|\\\\|\/)/.test(p);
-      if (!isAbs && !workspace) { onToast?.(t("先选一个工作文件夹才能定位这个文件")); return; }
-    },
-    [workspace, openProducedFile, onToast, t],
-  );
-
-
-  /**
-   * 顶栏「对话 ↔ 终端」主切换。
-   *
-   * 只是两个既有状态的组合，不新增第三种模式：
-   *  - 终端态 = 右面板开着且停在 terminal
-   *  - 对话态 = 右面板收起（对话列拿回整宽）
-   * 两边都先 `setChatCollapsed(false)` —— 上次把对话列藏起来的人，点「对话」时要的就是它回来。
-   */
-  const cliMode = rightOpen && rightKind === "terminal";
   const showCliMode = useCallback(() => {
     setChatCollapsed(false);
-    setOpened((s) => (s.has("terminal") ? s : new Set(s).add("terminal")));
-    setRightKind("terminal");
-    setRightOpen(true);
+    setTerminal("open");
   }, []);
   const showChatMode = useCallback(() => {
     setChatCollapsed(false);
-    setRightOpen(false);
+    setTerminal(state => state === "idle" ? state : "hidden");
   }, []);
 
   /**
@@ -885,7 +803,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
    *  `engine !== "uking" && engine !== "claude" && engine !== "codex"`）本身已经是
    *  全屏终端 —— 「终端工作台」对它无事可做，效果最前面直接 return，cli/chat 两个
    *  方向都跳过：不跳 chat 方向的话，从终端工作台切回对话工作台时 showChatMode 会去
-   *  动它其实根本没打开过的右侧面板状态（rightOpen/rightKind），无意义地改一遍。
+   *  无需为未挂载的终端改变状态。
    *
    * 🔴 默认态要求「终端工作台」进来时对话列整个收起（chatCollapsed=true），全屏只见终端；
    *  用户手动点开对话列后不能被这个 effect 推回去 —— 复用上面同一条守则：只在
@@ -926,14 +844,10 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
    * **用户拖会话栏宽度**影响，这两下都不触发 window.resize，漏了就等于没做。
    * 🔴 rAF 合并同帧多次回调：让步会改布局、改完 observer 又回调一次，
    * 不合并就是一串同步 setState（同 `useTermGroup` 那个防抖 fit 的理由）。
-   *
-   * 🔴 量的是 `termColRef`（**终端那一列**）不是 `panelRef`（整个右面板）。
-   * 自从终端右边能开文件栏，这两个宽度就不是一回事了：开栏时面板总宽一点没变、
-   * 终端却被挤掉几百像素。量面板 = 终端已经饿到错位了，让步链还以为一切正常。
    */
   useEffect(() => {
     const el = termColRef.current;
-    if (!el || !rightOpen || rightKind !== "terminal") {
+    if (!el || !cliMode) {
       releaseYield(sessionId);
       return;
     }
@@ -950,7 +864,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       if (raf) cancelAnimationFrame(raf);
       releaseYield(sessionId);
     };
-  }, [sessionId, rightOpen, rightKind]);
+  }, [sessionId, cliMode]);
 
   const copyText = useCallback((s: string) => {
     void copyToClipboard(s).then((ok) => onToast?.(ok ? t("已复制") : t("复制失败，请手动选中复制")));
@@ -1485,10 +1399,10 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     <section ref={rowRef} className="flex gap-0 h-full min-h-0">
       {/* 左：对话列（面板收起时居中窄栏，展开时按比例分宽；分栏展开时 shrink-0 + 保底 132px 防止 900px 极限窗口下顶栏按钮越界） */}
       <div
-        className={cn("flex flex-col min-w-0 h-full", rightOpen && !chatCollapsed && "shrink-0")}
+        className={cn("flex flex-col min-w-0 h-full", cliMode && !chatCollapsed && "shrink-0")}
         style={{
-          width: rightOpen ? (chatCollapsed ? 0 : `max(132px, ${ratio * 100}%)`) : "100%",
-          display: rightOpen && chatCollapsed ? "none" : "flex",
+          width: cliMode ? (chatCollapsed ? 0 : `max(132px, ${ratio * 100}%)`) : "100%",
+          display: cliMode && chatCollapsed ? "none" : "flex",
         }}
       >
         <div className="flex flex-col h-full min-h-0 w-full">
@@ -1560,14 +1474,6 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                   {!compactHeader && t("终端")}
                 </button>
               </div>
-              {RIGHT_META.filter((m) => m.kind !== "terminal" && !(cliMode && m.kind === "files")).map(({ kind, label, title, icon: Icon, lab }) => (
-                <button key={kind} onClick={() => togglePanel(kind)} title={lab ? t("{label}（测试中：依赖 agent-browser，国内网络下常起不来）", { label: t(title) }) : t(title)}
-                  className={cn("inline-flex items-center gap-1 h-7 px-2 rounded-lg border text-[11px]",
-                    rightOpen && rightKind === kind ? "bg-accent/15 border-accent/40 text-ink-0" : "bg-bg-1 border-white/[0.08] text-ink-2 hover:border-accent/30")}>
-                  <Icon size={12} /><span className="hidden sm:inline">{t(label)}</span>
-                  {lab && <span className="hidden lg:inline text-[9px] leading-none px-1 py-0.5 rounded bg-amber-400/15 text-amber-400/90">{t("测试中")}</span>}
-                </button>
-              ))}
               {!cliMode && (
                 <div className="relative">
                   <button
@@ -1638,7 +1544,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                   )}
                 </div>
               )}
-              {rightOpen && (
+              {cliMode && (
                 <button
                   onClick={() => setChatCollapsed(true)}
                   title={t("收起对话列，终端/预览全屏")}
@@ -1653,7 +1559,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
             </div>
           </header>
 
-          <div className={cn("flex-1 min-h-0 flex flex-col px-3 sm:px-6 pt-2 pb-2", !rightOpen && "max-w-[860px] mx-auto w-full")}>
+          <div className={cn("flex-1 min-h-0 flex flex-col px-3 sm:px-6 pt-2 pb-2", !cliMode && "max-w-[860px] mx-auto w-full")}>
 
           {engine !== "uking" ? (
             /* 最强工具当大脑：claude 走结构化卡片(agent/claude.rs)，codex/hermes 走真身 TUI 终端。都需工作文件夹 */
@@ -1896,11 +1802,10 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
       </div>
 
       {/* 拖条（仅面板展开且对话列未收起时） */}
-      {rightOpen && !chatCollapsed && <div onMouseDown={startDrag} className="w-1.5 shrink-0 cursor-col-resize bg-white/[0.06] hover:bg-accent/40 rounded-full mx-0.5" />}
+      {cliMode && !chatCollapsed && <div onMouseDown={startDrag} className="w-1.5 shrink-0 cursor-col-resize bg-white/[0.06] hover:bg-accent/40 rounded-full mx-0.5" />}
 
-      {/* 右：面板区（挂载过就一直在，靠 display 切换保 PTY / 浏览历史；flex-1 吃掉剩余宽度，不反向挤压左列 124px 下限） */}
-      {opened.size > 0 && (
-        <div ref={panelRef} className="flex flex-col flex-1 min-w-0 min-h-0 h-full bg-bg-1/40 rounded-xl border border-white/[0.06] overflow-hidden" style={{ display: rightOpen ? "flex" : "none" }}>
+      {terminal !== "idle" && (
+        <div className="flex flex-col flex-1 min-w-0 min-h-0 h-full bg-bg-1/40 rounded-xl border border-white/[0.06] overflow-hidden" style={{ display: cliMode ? "flex" : "none" }}>
           <div className="flex items-center gap-1 h-9 px-2 border-b border-white/[0.06] bg-bg-1 shrink-0">
             {/* 对话列收起时：面板头最左给一个「展开对话」按钮，随时回到聊天 */}
             {chatCollapsed && (
@@ -1909,44 +1814,23 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                 <PanelLeftOpen size={14} />
               </button>
             )}
-            {/* 🔴 终端态下不显示「文件」tab —— 它旁边就是文件栏开关，两颗同名按钮点了行为还不一样
-                （一个开旁栏、一个把整个面板切走、终端消失）。同一时刻只该有一个「文件」。 */}
-            {RIGHT_META.filter((m) => opened.has(m.kind) || m.kind === rightKind).map(({ kind, label, icon: Icon, needsWs }) => (
-              <button key={kind} onClick={() => togglePanel(kind)} disabled={needsWs && !workspace}
-                className={cn("inline-flex items-center gap-1 h-6 px-2 rounded text-[12px]", rightKind === kind ? "bg-accent/[0.14] text-ink-0" : "text-ink-3 hover:bg-white/[0.05]")}>
-                <Icon size={13} /> {t(label)}
-              </button>
-            ))}
-            {/* 文件栏开关 —— **必须在这条**：它控制的是终端旁边那栏，而终端就在这个面板里。
-                原来它在对话列顶栏，收起对话列（看终端全屏）时开关跟着消失，文件栏却还开着
-                = 打开了没地方关（2026-08-18 客户实拍）。**开关跟着它控制的东西走，
-                不跟着某个恰好也在的容器走。** */}
-            {/* 拉出成独立窗口（客户 2026-08-18：「终端能拉出来不？做对比之类的」）。
-                同进程第二个 webview，只挂终端不挂整个 App（见 `main.tsx` 的入口分流）。
-                同一目录再点 = 把已开那个顶到前面，不会开出一堆一模一样、各带 PTY 的窗口。 */}
-            {rightKind === "terminal" && (
-              <button
-                onClick={() => void invoke<string>("open_terminal_window", { cwd: workspace || null, cmd: null })
-                  .then((state) => onToast?.(state === "focused" ? t("已切回已打开的终端窗口") : t("已在新窗口打开终端")))
-                  .catch((e) => onToast?.(t("拉出终端失败：{e}", { e: String(e) })))}
-                title={t("在新窗口打开同一项目的终端（当前终端内容不会搬过去）")}
-                className="inline-flex items-center gap-1 h-6 px-2 rounded text-[12px] ml-1 text-ink-3 hover:bg-white/[0.05]">
-                <Maximize2 size={13} /> {t("新窗口")}
-              </button>
-            )}
-            <button onClick={() => setRightOpen(false)} title={t("收起面板")} className="ml-auto inline-flex items-center justify-center w-6 h-6 rounded text-ink-4 hover:text-ink-1 hover:bg-white/[0.08]"><X size={14} /></button>
+            <button onClick={toggleTerminal} disabled={!workspace}
+              className="inline-flex items-center gap-1 h-6 px-2 rounded text-[12px] bg-accent/[0.14] text-ink-0">
+              <Terminal size={13} /> {t("终端")}
+            </button>
+            <button
+              onClick={() => void invoke<string>("open_terminal_window", { cwd: workspace || null, cmd: null })
+                .then((state) => onToast?.(state === "focused" ? t("已切回已打开的终端窗口") : t("已在新窗口打开终端")))
+                .catch((e) => onToast?.(t("拉出终端失败：{e}", { e: String(e) })))}
+              title={t("在新窗口打开同一项目的终端（当前终端内容不会搬过去）")}
+              className="inline-flex items-center gap-1 h-6 px-2 rounded text-[12px] ml-1 text-ink-3 hover:bg-white/[0.05]">
+              <Maximize2 size={13} /> {t("新窗口")}
+            </button>
+            <button onClick={showChatMode} title={t("收起面板")} className="ml-auto inline-flex items-center justify-center w-6 h-6 rounded text-ink-4 hover:text-ink-1 hover:bg-white/[0.08]"><X size={14} /></button>
           </div>
-          <div className="flex-1 min-h-0 relative">
-            {opened.has("terminal") && workspace && (
-              /* 终端 tab = 终端列 + 可开关的文件栏（树 + 就地预览）。文件栏用的是**同一个
-                 FilesPanel**，只是树窄一点。终端始终在场：点开文件不会把它顶掉。 */
-              <div ref={termAreaRef} className="absolute inset-0 flex" style={{ display: rightKind === "terminal" ? "flex" : "none" }}>
-                <div ref={termColRef} className="flex-1 min-w-0">
-                  <TermPanel cwd={workspace} active={rightOpen && rightKind === "terminal"} onReady={handleTermReady}
-                    onOpenFile={openFromTerminal} onToast={onToast} />
-                </div>
-              </div>
-            )}
+          <div ref={termColRef} className="relative flex-1 min-h-0 min-w-0">
+            {workspace && <TermPanel cwd={workspace} active={cliMode} onReady={handleTermReady}
+              onOpenFile={openProducedFile} onToast={onToast} />}
           </div>
         </div>
       )}

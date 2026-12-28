@@ -40,44 +40,14 @@ export const backfill20260820: Record<string, string> = {
   "让 AI 说中文": "Ask AI to speak Chinese",
   "不再显示": "Do not show again",
 
-  "这张护照没写工作目录 —— 选一个让接手方在哪儿干活":
-    "This passport has no working folder. Choose where the next AI should work.",
-  "交接失败：{e}": "Handoff failed: {e}",
-  "一件事做到哪了，以及交给下一个 AI 接着干 —— 只传已验证事实，不传聊天记录。":
-    "Record where a task stands and hand it to another AI. Only verified facts are passed on, never chat history.",
-  "重新读一遍护照": "Reload passports",
-  "这次没能读到任务护照 —— 下面显示的是上一次读到的，可能已经过期。":
-    "Could not load task passports. The cached copy below may be outdated.",
-  "正在读任务护照…": "Loading task passports…",
-  "还没有任务护照。": "No task passports yet.",
-  "对任意已接入 U-King 的 AI 说一句：为当前目标创建一张任务护照。":
-    "Tell any AI connected to U-King: create a task passport for the current goal.",
   "护照存在 ~/.uking/origin/，不是聊天记录：换个 AI、换台会话、隔几天回来，接手方读到的是同一份「世界此刻是什么样」。":
     "Passports live in ~/.uking/origin/, separate from chat history. Switch AI, start another session, or return days later—the next AI reads the same current state.",
-  "（这张护照没写目标）": "(no goal in this passport)",
-  "尚未标记接手方": "No assignee yet",
-  "{n} 条已验证事实": "{n} verified facts",
-  "{n} 步待办": "{n} next steps",
-  "已交给 {who} · 会话「{s}」": "Handed to {who} · session “{s}”",
-  "正在送往 {who} · 会话「{s}」": "Sending to {who} · session “{s}”",
-  "打开会话 →": "Open session →",
-  "交给谁接着干？会在护照的工作目录里开一个会话，并把状态发进去。":
-    "Who should continue? A session will open in the passport’s working folder and receive its current state.",
   "这台机器上还没装": "Not installed on this PC",
-  "护照列表": "Passport list",
-  "复制护照号": "Copy passport ID",
-  " · 上次由 {h} 写入": " · last updated by {h}",
-  "工作目录：{d}": "Working folder: {d}",
   "目标": "Goal",
-  "（没写目标 —— 这张护照交接不出去）": "(no goal — this passport cannot be handed off)",
   "世界此刻": "Current state",
   "验证到哪了": "Verification",
   "下一步": "Next steps",
-  "空的 —— 接手方拿到手还是得回头问人":
-    "Empty — the next AI would still need to ask for context",
-  "已知事实（✓=机器复验过，?=只是说法）": "Known facts (✓ machine-verified, ? unverified claim)",
   "出处": "Source",
-  "已定的事（含理由，别重新纠结）": "Decisions made (with reasons; do not reopen)",
   "因为": "Because",
   "已产出": "Outputs",
 

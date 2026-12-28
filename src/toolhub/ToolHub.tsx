@@ -1,18 +1,7 @@
 /**
  * 「我的 AI」—— 已装工具 Launchpad 式 logo 墙：软件是主角,不是启动按钮。
  *
- * 定位区别（跟 `MyAI`(App.tsx) 分工——2026-09-29 首页改版，两边都改了名，id 和页面实现都没动）：
- *  · `myai`（原侧栏「装机 · 体检」）是**装机漏斗**——引导装、体检、卸载，给刚接触 U-King 的人看。
- *    🔴 2026-10-03 收敛 2b：它的侧栏入口撤了，改名「体检 · 升级」降为本页的子页（页头链接进，
- *    页内「← 返回我的 AI」回来）；它独有而本页缺的两样——已装工具的「升级 / 修复」重装口、
- *    终端快照「一键重开」条——已搬到本页（见 `renderInstalledDetail` / `termSnapshot` 那条）。
- *    体检卡**没有**搬来：它挂载即联网体检，搬上默认落地页会把「启动全量体检」带回来。
- *  · 这里（`toolhub`，侧栏「我的 AI」）是**日常启动台**——已经装好工具的人天天回来的
- *    落脚点：看一眼装了什么、换个模型、点一下启动。也是全站默认落地页（见 App.tsx
- *    `refresh()` 里的落点逻辑：首次打开和回访统一落这里）。
- * 两者共用同一批数据源（`tools`/`driver`/`deviceKey`）和同一条业务通路
- * （`launchTool`/`openTool`/`apply_provider`/`uninstallTool`，均由 App.tsx 传入，本组件不
- * 重新实现）。
+ * 工具的安装、启动、切换和卸载集中在本页。体检只在用户打开子页后运行。
  *
  * 布局（2026-09-29 二次改版——去掉「一屏全是启动按钮」的大卡片网格）：
  * 已装/可装两个分区都是 logo 瓷砖网格（`TileGrid`，Launchpad 观感：大图标 + 名字，瓷砖本身
@@ -70,7 +59,6 @@ import {
   Wallet,
 } from "lucide-react";
 import {
-  LAB_TOOLS,
   RECOMMENDED_TOOLS,
   DAILY_APPS,
   toolTargets,
@@ -98,7 +86,7 @@ import { ACTION, createTauriActionClient } from "../generated/action-client";
 
 const callAction = createTauriActionClient(invoke, { surface: "gui" });
 
-type Category = "all" | "cli" | "gui" | "agent" | "lab";
+type Category = "all" | "cli" | "gui" | "agent";
 
 /** 「上次启动的工具」——首次渲染默认展开哪个详情条就靠它（见组件里的默认展开 effect）。
  *  只在这一个文件读写，别处不要另开一份同名 key（宪法第 8 条）。 */
@@ -107,8 +95,7 @@ const LAST_TOOL_KEY = "uking.toolhub.lastTool";
 /**
  * 分类映射——前端 `ToolInfo` 目前只暴露 `kind`("deep"/"standalone") 和 `launch_app`/
  * `launch_cmd` 两个非空判定，没有直接给 `LaunchMode`（那是后端 `tools::TOOL_SPECS` 内部字段，
- * 没有经 `discover_tools`/`ToolInfo` 序列化过来）。用现有字段能拼出一个够用的四分类：
- *  · 实验室：命中 `LAB_TOOLS`（跟侧栏「实验室」折叠组同一份名单）；
+ * 没有经 `discover_tools`/`ToolInfo` 序列化过来）。用现有字段能拼出一个够用的三分类：
  *  · 智能体：`kind === "deep"`（深度接入的对话/编码代理，如 Claude Code / Codex / Hermes）；
  *  · 桌面应用：`launch_app` 非空（有独立可执行 GUI 程序，如 ClawX / DSH）；
  *  · 命令行：其余（`standalone` 且没有 GUI 启动项，走终端命令）。
@@ -116,7 +103,6 @@ const LAST_TOOL_KEY = "uking.toolhub.lastTool";
  * `launch_mode` 字段，这里应该直接切过去读它，不用再猜。
  */
 function categoryOf(t: ToolInfo): Category {
-  if (LAB_TOOLS.has(t.id)) return "lab";
   if (t.kind === "deep") return "agent";
   if (t.launch_app) return "gui";
   return "cli";
@@ -127,7 +113,6 @@ const CATS: { id: Category; label: string }[] = [
   { id: "cli", label: "命令行" },
   { id: "gui", label: "桌面应用" },
   { id: "agent", label: "智能体" },
-  { id: "lab", label: "实验室" },
 ];
 
 /** 「可安装」区折叠组标题按钮的样式（「更多 AI 工具」「日常软件」共用一份，别各写一遍）。
@@ -204,9 +189,6 @@ export function ToolHub({
   onGoDoctor,
   onGoChat,
   cloudStart,
-  // onGoTermWb —— 2026-10-19 起不再渲染「在工作台开终端」按钮（U-CLI 工作台已撤）。
-  // prop 签名保留兼容旧调用方；解构时故意不用，避免 noUnusedLocals 报错。
-  onGoTermWb: _onGoTermWb,
   termSnapshot,
   recoveringTermSnapshot,
   failedTermRestoreCount = 0,
@@ -224,7 +206,7 @@ export function ToolHub({
   onInstallSelection: (ids: string[]) => void;
   /** 详情条「卸载」——彻底卸载某个 AI 工具（=App.tsx 的 `uninstallTool`，含残留清理 + 二次
    *  确认，那套破坏性弹窗逻辑一个字没动，本组件只负责在能卸载的工具详情条里露出这个入口，
-   *  能不能卸载看 `canUninstallTool`，跟侧栏「装机 · 体检」`MyAI` 共用同一份名单）。 */
+   *  能不能卸载看 `canUninstallTool`）。 */
   onUninstall: (t: ToolInfo) => void;
   onGoManage: () => void;
   onManageProviders: (editId?: string, tool?: string) => void;
@@ -251,17 +233,13 @@ export function ToolHub({
    *  （复审 medium #6：这是曾经的回归，2026-09-29 改回）。 */
   onGoSetup: () => void;
   /** 页头次要链接「体检 · 升级 →」、详情条「体检修复」→ App.tsx 的 `setTab("myai")`
-   *  （体检 + 一键升级 + 装机漏斗；2026-10-03 起是本页的子页，不再有侧栏入口）。 */
+   *  （体检 + 一键升级；2026-10-03 起是本页的子页，不再有侧栏入口）。 */
   onGoDoctor: () => void;
-  /** 详情条「交给维护助手」→ App.tsx 的 `setTab("maintenance")`（2026-10-19 起，
-   *  UChat/UCLI 工作台入口已收敛为维护助手；不再提供假的「在工作台开终端」按钮）。 */
   onGoChat: () => void;
   cloudStart: ReactNode;
   detecting?: boolean;
   historyButton?: ReactNode;
   resume: ReactNode;
-  /** @deprecated 2026-10-19：U-CLI 工作台入口已撤。保留 prop 签名兼容旧调用方，不再渲染按钮。 */
-  onGoTermWb?: () => void;
   /** 上次自升级时留下的终端快照（后端 `term_snapshot_pending`）。有就在页顶显示「一键重开」条。
    *  2026-10-03 收敛 2b 从 `MyAI` 搬来——本页是默认落地页，放在 myai 等于大多数人看不到。
    *  五个 props 都由 App.tsx 传入、沿用原来 MyAI 那组回调，本组件不碰快照的读写。 */
@@ -278,15 +256,9 @@ export function ToolHub({
   const [batchSelection, setBatchSelection] = useState<string[]>([]);
   const resumableSessionCount = termSnapshot?.sessions.filter((session) => !!session.resumeHint).length ?? 0;
 
-  const visibleTools = useMemo(() => tools.filter((t) => !t.hidden), [tools]);
-  // 「已装」只数主线工具——`LAB_TOOLS`（Open365 等）不算。Open365 后端 `installed` 恒 true
-  // （按需下载设计，见 App.tsx `LAB_TOOLS` 注释），不摘掉的话空态判断永远拿不到 0，
-  // 全新用户第一次进来就看不到「还没装 AI 工具」引导（复审 high：确认属实的回归）。
-  const installed = useMemo(
-    () => visibleTools.filter((t) => t.installed && !LAB_TOOLS.has(t.id)),
-    [visibleTools],
-  );
-  const installableAll = useMemo(() => visibleTools.filter((t) => !t.installed), [visibleTools]);
+  // App 接收工具清单时已过滤隐藏项和停用的新装入口。
+  const installed = useMemo(() => tools.filter(t => t.installed), [tools]);
+  const installableAll = useMemo(() => tools.filter(t => !t.installed), [tools]);
   // 「可安装」区三组（2026-10-03 收敛方案 §3.2）：推荐 / 更多 AI 工具 / 日常软件。
   // 三组由 `installableAll` 一次性切开、互斥——优先级 推荐 > 日常软件 > 其余，所以一个工具
   // 只会出现在一个网格里（`detailIdFor` 的 DOM id 才不会撞，`selectedId` 也只会在一处展开）。
@@ -1119,7 +1091,7 @@ export function ToolHub({
               onClick={() => { onInstallSelection(batchSelection); setBatchMode(false); setBatchSelection([]); }}>
               {tr("安装所选（{n}）", { n: batchSelection.length })}
             </button>}
-            {CATS.filter((c) => c.id !== "lab" || LAB_TOOLS.size > 0).map((c) => (
+            {CATS.map((c) => (
               <button
                 key={c.id}
                 onClick={() => setCategory(c.id)}

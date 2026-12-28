@@ -1928,17 +1928,6 @@ export function Manager({
                       🔴 三种状态必须长得不一样，尤其**「不知道」不许长得像「没问题」**。 */}
                   <EffectiveLine eff={effective[tab.target]} t={t} />
                 </div>
-                {/* 「配置中」脉冲标 —— 🔴 **竖排布局里去掉**（2026-08-20 截图实测）。
-                    它是横排四卡时代的补偿：那时四张卡并排、选中态不够跳。改成左栏竖列之后，
-                    选中项有 accent 描边 + 底色 + 左侧竖条，已经一眼可辨；而这个药丸在 240px
-                    宽里会把标题挤成「Claude C···」——**为了强调「选中了」，代价是看不清选的是谁**。
-                    ★ 这个只有出图才看得见，靠读代码看不出来。 */}
-                {false && on && (
-                  <span className="shrink-0 inline-flex items-center gap-1 text-[10px] font-semibold text-accent bg-accent/[0.12] px-1.5 h-[18px] rounded-full">
-                    <span className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse" />
-                    {t("配置中")}
-                  </span>
-                )}
               </button>
             );
           })}

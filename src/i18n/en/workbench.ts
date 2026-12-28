@@ -335,7 +335,6 @@ export const workbench: Record<string, string> = {
   "已复制": "Copied",
   "复制失败，请手动选中复制": "Copy failed, please select and copy manually",
   "对话失败": "Chat failed",
-  "对话启动失败: {e}": "Failed to start chat: {e}",
   "还没拿到设备 Key，稍等一下再试": "Device key not ready yet, please try again in a moment",
 
   // Chat.tsx —— 界面文案
@@ -397,9 +396,6 @@ export const workbench: Record<string, string> = {
   // FilesPanel.tsx —— 文件面板 / 文件管理（Codex 式）
   "刷新": "Refresh",
   "打开": "Open",
-  "在外部应用打开这个文件夹": "Open this folder in an external app",
-  "双击文件预览（图片 / PDF / Word / Excel / PPT / ZIP / 文本 …）；右键更多操作":
-    "Double-click a file to preview (image / PDF / Word / Excel / PPT / ZIP / text …); right-click for more",
   "在资源管理器打开": "Open in File Explorer",
   "在资源管理器中显示": "Show in File Explorer",
   "在终端打开": "Open in Terminal",
@@ -412,7 +408,6 @@ export const workbench: Record<string, string> = {
 
   // Composer.tsx / Chat.tsx —— 输入框外壳 + 轻助手空态（2026-08 改版）
   "这类活「{name}」更拿手（{why}）—— 已替你切过去，顶栏可切回": "“{name}” is better at this ({why}) — switched for you; you can switch back in the top bar.",
-  "先选一个工作文件夹才能定位这个文件": "Pick a working folder first so this file can be located",
   "字小一点": "Smaller text",
   "字大一点": "Larger text",
   "松手把文件路径插进输入框": "Drop to insert the file path into the box",
@@ -545,7 +540,6 @@ export const workbench: Record<string, string> = {
     "No task passports yet. Ask any U-King-connected AI to create one for the current objective.",
   "复制交接口令": "Copy handoff prompt",
   交接: "Handoff",
-  "上次：{h}": "Last: {h}",
   尚未标记接手方: "No receiving harness recorded",
   "请接手任务护照 {id}：先读取当前状态与下一步，只继承已验证事实，不继承上一位 AI 的聊天记录。":
     "Take over task passport {id}: read its current state and next steps first; inherit only verified facts, not the previous AI's chat transcript.",

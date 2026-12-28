@@ -116,7 +116,6 @@ export const backfill: Record<string, string> = {
   "检测到你自己的 AI 配置": "Detected your own AI config",
   "你在用自己的 Key / 官方登录 —— U-King 不会改动它，放心用。需要切换时可到「AI 设置」里自己来。": "Using your own Key / official login — U-King won't touch it, safe to use. Switch anytime in “AI Settings”.",
   "想省事？改用内置虾盘云套餐（会替换当前配置，可随时在「AI 设置」一键还原）": "Want it easy? Switch to built-in Xiapan Cloud plan (replaces current config, revert anytime in “AI Settings”)",
-  "Claude Code + Hermes，一键装到电脑": "Claude Code + Hermes, one-click install to PC",
   "更新日志": "Changelog",
   // Changelog.tsx 的空 notes 兜底。以前**只**存在于 redline 那本字典里（标注的「批注为空」共用），
   // 标注一删就跟着没了 —— 一句话在两个模块共用、却只在其中一处登记，删另一处时无声漏翻。
@@ -395,7 +394,6 @@ export const backfill: Record<string, string> = {
   "路径已复制": "Path copied",
   "内容已复制": "Content copied",
   "打开方式 / 复制": "Open with / Copy",
-  "{label}（测试中：依赖 agent-browser，国内网络下常起不来）": "{label} (Beta: depends on agent-browser, often fails on domestic networks)",
   "已经在等 DeepSeek Harness 就绪了，就绪后会自动打开": "Waiting for DeepSeek Harness to be ready, will open automatically once ready",
   "正在启动 DeepSeek Harness…": "Starting DeepSeek Harness…",
   "等了 {m} 分钟，DeepSeek Harness 的 {p} 端口仍未监听 —— 下方终端里是它自己的日志，看那里能知道卡在哪。它可能仍在后台装组件，稍后点「打开工作台」会直接复用。": "Waited {m} minutes, DeepSeek Harness port {p} still not listening — its own logs are in the terminal below, check there to see where it's stuck. It may still be installing components in the background; click “Open workbench” later to reuse it directly.",
