@@ -211,31 +211,8 @@ export function priceyModelHint(id: string): string | null {
   return null;
 }
 
-/** 作图模型 —— 2026-11-21 起默认与首选是 gpt-image-2.6-1k（保持 gpt-image-2 作备用），**必须留国产逃生口**。
- *
- *  2026-07 那版曾把列表砍到只剩一个模型（理由是省掉选择焦虑 + 清掉 wanx 尺寸越界的坑），
- *  代价在 2026-07-28 兑现了：gpt-image-2 的上游中转商出口 IP 被 Cloudflare 限速（error 1015），
- *  全量 429 打不出图；而 `Draw.tsx` 是 `IMAGE_MODELS.length > 1` 才显示下拉，于是客户在界面上
- *  **连换个模型的地方都找不到**，报错还劝他「建议用 GPT Image 2」——他正用着它。
- *  单一供应商 + 藏起选择器 = 上游一挂就是全量事故，这条别再回退。
- *
- *  只收**全尺寸实测通过**的（2026-07-28 首次逐档验过 IMAGE_SIZES 的 4 个固定档，2026-08-01 复验）：
- *    · qwen-image-2.0    4/4 通过（2026-08-01 实测；接替 qwen-image）
- *    · seedream-4-0      4/4 通过
- *    · wanx2.1-t2i-turbo ✗ 非方图直接 `Either width or height should be between 512 and 1440`
- *      —— 就是当年那个「选了小众模型才踩」的坑，所以**故意不收**。加新模型前先跑一遍全尺寸。
- *    · seedream-4-5      ✗ **0/4，四个尺寸全 `upstream_rejected`**（2026-08-01 实测）。它在
- *      `/v1/models` 里**列着**但服务端没有能出图的渠道 —— 「模型清单里有」≠「调得通」，
- *      照着上游发布稿把版本号 +0.5 就是全量出不了图。这条正是「加新模型前先跑全尺寸」的由来。
- *
- *  ★ 排序按**供应商独立性**，不是按画质。查虾盘云 abilities 路由表发现：
- *    gpt-image-2 与 seedream-4-0 走同一家上游（历史事故：同源双挂），
- *    只有 qwen 系是阿里云百炼国内直连。所以备胎第一位放 qwen —— 中转商整体出事时
- *    （2026-07-28 就是这个形态）它是唯一还站着的那条腿。后端自动兜底同理，见
- *    `providers.rs::OUTAGE_FALLBACK_GEN_MODEL`。
- *
- *  ⚠️ 价格不在前端展示、也不在此维护：实扣由服务器 new-api ModelPrice 决定（随上游浮动）。
- *  这样改服务器定价无需客户端发版，也不会出现「显示价≠实扣价」。成本/定价见 memory: xiapan-pricing-audit-easyrouter-usd-trap。 */
+/** 内置作图可选项。保留独立的文生图供应商，由用户选定模型。
+ *  不在客户端保存价格，不在请求失败后以其他模型重新提交。 */
 export const IMAGE_MODELS: {
   id: string;
   label: string;
@@ -255,20 +232,14 @@ export const IMAGE_MODELS: {
   {
     id: "gpt-image-2",
     label: "GPT Image 2 · OpenAI",
-    desc: "上一代，最稳定、多图融合最强。2.6 哪天不可用就切回它。",
+    desc: "支持文生图和多图融合，计费与 1K 档不同。",
     edits: true,
   },
   {
     id: "qwen-image-2.0",
     label: "通义千问图片 2.0 · 阿里",
-    desc: "最稳的备胎：阿里国内直连（不过任何中转商），图存国内 OSS 下载最快，中文字体表现好。只能画新图，不能改图。",
+    desc: "阿里云直连，仅支持文生图。切换前请确认价格。",
     edits: false,
-  },
-  {
-    id: "seedream-4-0",
-    label: "Seedream 4.0 · 字节",
-    desc: "画风讨喜、中文听得懂，改图也支持。审核比较宽松，真人照片改图被拒时用它。",
-    edits: true,
   },
 ];
 

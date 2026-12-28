@@ -83,15 +83,11 @@ export const media: Record<string, string> = {
   "作图记录已变化，请刷新后重试。": "Image history has changed. Refresh and try again.",
   "点击放大": "Click to enlarge",
   "改写：": "Rewritten: ",
-  // 出图失败后的建议（Draw.tsx::failureHint，按「哪种失败 + 哪个模型」分支给）
+  // 出图失败后的建议
+  "作图响应超时，尚未收到完整图片。请先核对生成记录和消费明细，避免重复提交。": "The image request timed out before the full result arrived. Check your image history and charges before submitting again.",
+  "请稍后再试。切换模型前请确认价格。": "Try again later. Check the price before switching models.",
   "请先检查服务商的历史记录，重新生成可能再次计费。": "Check your provider’s history first. Generating another image may cost extra.",
   "服务已返回结果，但图片未能完整下载。请先检查服务商的历史记录，重新生成可能再次计费。": "The download was incomplete. Check your provider’s history first. Generating another image may cost extra.",
-  "这是「GPT Image 2」的海外上游被限速了，不是你点太快，等多久都一样。点上面的模型下拉换成「Seedream 4.0」或「通义千问图片」（国产直连）就能出图。":
-    "“GPT Image 2”'s overseas upstream is being rate-limited — this is not you clicking too fast, and waiting won't help. Use the model dropdown above to switch to “Seedream 4.0” or “Qwen Image” (direct domestic providers).",
-  "这个模型的上游这会儿被限速了。点上面的模型下拉换一个模型再试。":
-    "This model's upstream is currently rate-limited. Use the model dropdown above to pick another model and retry.",
-  "可以点上面的模型下拉换一个模型再试（不同模型的上游是独立的，一个挂了另一个通常还在）。":
-    "Try another model from the dropdown above — each model has an independent upstream, so if one is down the others usually still work.",
   "参考图": "Reference image",
   "正在按参考图改图…": "Editing based on the reference image…",
   "正在生成…": "Generating…",
