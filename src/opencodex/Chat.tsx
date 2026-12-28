@@ -24,6 +24,7 @@ import { useViewport } from "../lib/useViewport";
 import { priceyModelHint } from "../lib/models";
 import { isFeatured } from "../lib/featuredModels";
 import { useXiapanModels } from "../lib/useXiapanModels";
+import { UseDraft } from "./CreatorDraft";
 import { copyToClipboard } from "../lib/clipboard";
 import { useDropZone, pathsToText } from "../lib/fileDrop";
 import { describeImages, fileLabel, ImageDescribeError, isImageFile, visionErrorText } from "../lib/vision";
@@ -1449,6 +1450,8 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
           {it.content
             ? <MiniMd text={it.content} onRunInTerminal={pasteToTerminal} />
             : (busy && i === items.length - 1 ? <Loader2 size={14} className="animate-spin text-accent mt-1" /> : "")}
+          {!busy && !it.isError && !it.needRecharge && !it.detail && it.content.trim() && i === items.length - 1 &&
+            getSessionUiState(sessionId).creator && <UseDraft sessionId={sessionId} content={it.content} />}
           {it.needRecharge && onRecharge && (
             <div className="mt-2.5">
               <button
@@ -1472,7 +1475,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         )}
       </div>
     );
-  })}</>, [engine, items, busy, t, approve, workspace, openProducedFile, copyText, pasteToTerminal, onRecharge]);
+  })}</>, [engine, items, busy, t, approve, workspace, openProducedFile, copyText, pasteToTerminal, onRecharge, sessionId]);
 
   return (
     <section ref={rowRef} className="flex gap-0 h-full min-h-0">

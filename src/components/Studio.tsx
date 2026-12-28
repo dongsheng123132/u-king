@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Clapperboard, FolderOpen, Loader2, Mic, Play, Sparkles, Wallet } from "lucide-react";
 import { ACTION, createTauriActionClient, type ActionInputMap } from "../generated/action-client";
 import { useI18n } from "../i18n";
+import { DiscussDraft, type DraftTarget } from "../opencodex/CreatorDraft";
 import { askConfirm } from "../lib/confirm";
 
 const call = createTauriActionClient(invoke, { surface: "desktop" });
@@ -22,6 +23,12 @@ function update(kind: Kind, patch: Partial<Draft>) {
   drafts[kind] = { ...drafts[kind], ...patch };
   listeners.forEach(fn => fn());
 }
+
+const reelTarget: DraftTarget = {
+  kind: "reel",
+  read: () => drafts.reel.phase ? null : drafts.reel.text,
+  replace: text => update("reel", { text, original: drafts.reel.text || undefined, error: "", plan: undefined }),
+};
 
 const button = "inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.10] px-3 h-9 text-[13px] text-ink-1 hover:bg-white/[0.04] disabled:opacity-50";
 const primary = "inline-flex items-center justify-center gap-2 rounded-lg bg-accent px-4 h-10 text-[13px] font-semibold text-white hover:bg-accent-600 disabled:opacity-50";
@@ -146,8 +153,7 @@ export default function Studio({ kind, onToast, onRecharge }: {
           className={field + " block w-full resize-y leading-7 placeholder:text-ink-4 focus:border-accent/60 outline-none"} />
         <div className="flex flex-wrap items-center gap-2">
           {!text && <button className={button} disabled={busy} onClick={() => edit({ text: example })}>{t("填入示例")}</button>}
-          {comic && <button className={button} disabled={busy || !text.trim()} data-action-id={ACTION.RUNTIME_CREATOR_REEL_SCRIPT}
-            onClick={() => void run("script")}><Sparkles size={14} />{t("AI 写分镜 · 按量计费")}</button>}
+          {comic && <DiscussDraft target={reelTarget} disabled={busy} />}
           {d.original && <button className={button} disabled={busy} onClick={() => edit({ text: d.original, original: undefined })}>{t("恢复原稿")}</button>}
           <span className="ml-auto text-xs text-ink-3">{text.length} / 6000</span>
         </div>
@@ -170,6 +176,8 @@ export default function Studio({ kind, onToast, onRecharge }: {
             {t("高级设置")}{hd && <span className="ml-2 font-medium text-accent group-open/advanced:hidden">{t("高清音质 HD")}</span>}
           </summary>
           <div className="mt-2 flex flex-wrap items-center gap-3">
+            {comic && <button className={button} disabled={busy || !text.trim()} data-action-id={ACTION.RUNTIME_CREATOR_REEL_SCRIPT}
+              onClick={() => void run("script")}><Sparkles size={14} />{t("AI 写分镜 · 按量计费")}</button>}
             <select className={field} aria-label={t("配音音质")} disabled={busy} value={speech_model}
               onChange={e => edit({ speech_model: e.target.value as Draft["speech_model"] })}>
               <option value="minimax-speech-2.8-turbo">{t("标准音质")}</option>

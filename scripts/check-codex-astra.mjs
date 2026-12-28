@@ -37,11 +37,12 @@ async function check(mode) {
           case "chat_archive_load": return [];
           case "chat_send":
             calls.push(["chat", args.model, args.apiKey, args.baseUrl, args.workspace]);
+            if (window.draftReply) args.onEvent.onmessage({kind:"delta", text:window.draftReply});
             args.onEvent.onmessage({ kind: "done", status: "ok" });
             return null;
           case "plugin:opener|open_url": case "plugin:shell|open": case "open_recharge":
             calls.push([cmd, args.url ?? args.path]);
-            if (mode === "blocked") throw new Error("demo-blocked");
+            if (mode === "blocked" || window.canvasBlocked) throw new Error("demo-blocked");
             return null;
           case "plugin:dialog|confirm": case "plugin:dialog|message":
             calls.push(["confirm", args.title ?? args.options?.title]);
@@ -121,10 +122,92 @@ async function check(mode) {
     await page.close();
     console.log("passed", mode);
   };
+  const snap = async name => {
+    if (process.env.UKING_PREVIEW) await page.screenshot({path:path.join(process.env.UKING_PREVIEW, name + ".png"), animations:"disabled"});
+  };
+  if (mode === "canvas") {
+    await click("reel");
+    const canvas = page.getByTestId("create-canvas");
+    const active = page.getByTestId("create-reel");
+    const content = page.locator("#reel");
+    await content.fill("本地草稿不带到网页");
+    assert.ok((await canvas.boundingBox()).y < (await active.boundingBox()).y);
+    assert.match(await canvas.innerText(), /在线画布/);
+    await canvas.click();
+    const opened = ["plugin:opener|open_url", "https://tu.u-claw.org.cn/"];
+    assert.deepEqual(await calls(), [opened]);
+    assert.equal(await content.inputValue(), "本地草稿不带到网页");
+    await page.setViewportSize({width:860,height:680});
+    await page.getByTestId("create-select").selectOption("music");
+    await page.locator("#music-prompt").waitFor();
+    await page.getByTestId("create-select").selectOption("reel");
+    assert.equal(await content.inputValue(), "本地草稿不带到网页");
+    assert.ok(await canvas.isVisible());
+    assert.equal(await active.isVisible(), false);
+    assert.ok(await page.getByTestId("create-tools").evaluate(n => n.scrollWidth <= n.clientWidth));
+    await snap("compact");
+    await page.evaluate(()=>{window.canvasBlocked=true});
+    await canvas.click();
+    await page.getByText(/无法打开在线画布/).first().waitFor();
+    expected.push(opened,opened);
+    return finish();
+  }
+  if (mode === "draft-reel" || mode === "draft-song") {
+    const comic = mode === "draft-reel";
+    const source = comic ? "雨天，小猫捡到一封没有署名的信。" : "给周六的市集写一首轻快的民谣。";
+    const response = comic ? "桥下的石阶 | 雨停了，小猫捡到一封信。\n灯下的信封 | 信封里传来敲门声。" : "轻快民谣，木吉他和女声。清晨的市集，摊开六月的风。";
+    await page.setViewportSize({width:1120,height:760});
+    await click(comic?"reel":"music");
+    const field = page.locator(comic?"#reel":"#music-prompt");
+    await field.fill(source);
+    if (comic) {
+      await button("免费预览费用").click();
+      await button("生成漫剧").waitFor();
+      expected.push(["plan","reel"]);
+    } else {
+      assert.equal(await page.locator("#music-task").isVisible(),false);
+      await snap("song");
+      await page.getByTestId("music-retrieve").click();
+      await page.locator("#music-task").waitFor();
+    }
+    await page.getByTestId("creator-discuss").click();
+    const editor = page.getByPlaceholder(/告诉 U-King/);
+    await editor.waitFor();
+    assert.ok((await editor.inputValue()).startsWith(source));
+    assert.deepEqual(await calls(),expected);
+    assert.ok(!await page.evaluate(s=>JSON.stringify(localStorage).includes(s),source));
+    await button("AI 创作").click();
+    if (!comic) await page.getByTestId("create-music").click();
+    await page.getByTestId("creator-discuss").click();
+    await editor.waitFor();
+    assert.equal(await page.locator("textarea[placeholder*='告诉 U-King']").count(),1);
+    assert.deepEqual(await calls(),expected);
+    await page.evaluate(s=>{window.draftReply=s},response);
+    await editor.press("Control+Enter");
+    const use = page.getByTestId("creator-use-draft");
+    await use.waitFor();
+    const chat = (await calls()).at(-1);
+    assert.equal(chat[0],"chat");
+    assert.equal(chat[4],null);
+    expected.push(chat);
+    await snap(comic?"comic-chat":"song-chat");
+    await use.click();
+    await waitCall("confirm");
+    assert.ok(await editor.isVisible());
+    const confirm = ["confirm","使用这版草稿？"];
+    expected.push(confirm);
+    await page.evaluate(()=>{window.approved=true});
+    await use.click();
+    await field.waitFor();
+    expected.push(confirm);
+    assert.equal(await field.inputValue(),response);
+    if (comic) await snap("comic-back");
+    if (comic) assert.equal(await button("生成漫剧").isVisible(), false);
+    await button("恢复原稿").click();
+    assert.equal(await field.inputValue(),source);
+    return finish();
+  }
   if (mode === "studio") {
-    const snap = async name => {
-      if (process.env.UKING_PREVIEW) await page.screenshot({path:path.join(process.env.UKING_PREVIEW, name + ".png"), animations:"disabled"});
-    };
     await page.setViewportSize({width:1120,height:760});
     await page.getByTestId("cloud-creative").click();
     assert.deepEqual(await page.getByTestId("cloud-start").locator("details:has([data-testid=cloud-creative]) button").allTextContents(), ["做图片", "做视频", "做声音", "CLI 与技能"]);
@@ -152,9 +235,9 @@ async function check(mode) {
     await button("我的 AI").click();
     await click("tts");
     await page.locator("#tts").fill("unsaved local draft");
-    await page.getByTestId("create-group-video").click();
+    await page.getByTestId("create-reel").click();
     assert.equal(await page.locator("#reel").inputValue(),story);
-    await page.getByTestId("create-group-sound").click();
+    await page.getByTestId("create-tts").click();
     assert.equal(await page.locator("#tts").inputValue(),"unsaved local draft");
     await page.waitForFunction(()=>localStorage.getItem("uking.studio.last")==="tts");
     assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)), /unsaved local draft|小猫在雨里/);
@@ -168,12 +251,12 @@ async function check(mode) {
     await page.getByTestId("studio-recent").click();
     await page.getByText("voice-0123456789abcdef.mp3").waitFor();
     await snap("voice-return");
-    await page.getByTestId("create-group-video").click();
+    await page.getByTestId("create-reel").click();
     await page.locator("#reel").waitFor();
     assert.equal(await page.getByText("voice-0123456789abcdef.mp3").count(),0);
     await button("我的 AI").click();
     await click("draw");
-    assert.equal(await page.getByTestId("create-group-image").getAttribute("aria-pressed"),"true");
+    assert.equal(await page.getByTestId("create-draw").getAttribute("aria-pressed"),"true");
     await page.waitForFunction(()=>localStorage.getItem("uking.studio.last")===null);
     await page.getByPlaceholder(/描述要画的画面/).waitFor();
     await snap("draw");
@@ -320,7 +403,7 @@ async function check(mode) {
 
 try {
   const modes = process.argv.slice(2);
-  for (const mode of modes.length ? modes : ["deepseek-flash", model, "gemini-4-neon", "recharge", "blocked", "support", "support-en", "no-node", "studio", "music", "video", "cli", "clean", "existing", "byok", "blank", "cancel"]) await check(mode);
+  for (const mode of modes.length ? modes : ["deepseek-flash", model, "gemini-4-neon", "recharge", "blocked", "support", "support-en", "no-node", "studio", "canvas", "draft-reel", "draft-song", "music", "video", "cli", "clean", "existing", "byok", "blank", "cancel"]) await check(mode);
 } finally {
   await browser.close();
 }

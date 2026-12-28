@@ -18,7 +18,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { chatEngineKey } from "./session";
 import type { Engine } from "./types";
 
+export type DraftTarget = {
+  kind: "music" | "reel";
+  read: () => string | null;
+  replace: (text: string) => void;
+};
+
 type SessionUiState = {
+  creator?: DraftTarget;
   engine?: Engine;
   cloudModel?: string;
   draft?: string;
@@ -228,7 +235,7 @@ export function getSessionUiState(sid: string): SessionUiState {
 export function patchSessionUiState(sid: string, patch: SessionUiState): void {
   const prev = uiStates.get(sid) ?? {};
   const next: SessionUiState = { ...prev, ...patch };
-  if ((!next.engine || next.engine === "claude") && !next.draft && !next.panelDraft && !next.followDriver) {
+  if ((!next.engine || next.engine === "claude") && !next.creator && !next.draft && !next.panelDraft && !next.followDriver) {
     uiStates.delete(sid);
   } else {
     uiStates.set(sid, next);

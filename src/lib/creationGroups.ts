@@ -1,10 +1,14 @@
-import { Clapperboard, Image as ImageIcon, Mic } from "lucide-react";
+import { Clapperboard, Image as ImageIcon, Mic, Music2, PanelsTopLeft, QrCode, Terminal } from "lucide-react";
 
-// 首页和创作页共享入口，第一项就是该组的默认落点。
-export const creationGroups = [
-  { id: "image", label: "做图片", icon: ImageIcon, tabs: [["draw", "AI 作图"], ["qrmerge", "AI 海报二维码"]] },
-  { id: "video", label: "做视频", icon: Clapperboard, tabs: [["reel", "AI 漫剧"], ["video", "视频片段"]] },
-  { id: "sound", label: "做声音", icon: Mic, tabs: [["tts", "AI 配音"], ["music", "AI 歌曲"]] },
+// 首页提供按用途分组的快捷入口。创作页直接列出工具，保留历史子页 ID。
+export const creationTools = [
+  { id: "draw", label: "AI 作图", icon: ImageIcon, home: "做图片" },
+  { id: "video", label: "视频片段", icon: Clapperboard },
+  { id: "reel", label: "AI 漫剧", icon: PanelsTopLeft, home: "做视频" },
+  { id: "tts", label: "AI 配音", icon: Mic, home: "做声音" },
+  { id: "music", label: "AI 歌曲", icon: Music2 },
+  { id: "qrmerge", label: "AI 海报二维码", icon: QrCode, more: true },
+  { id: "skillpack", label: "CLI 与技能", icon: Terminal, more: true },
 ] as const;
 
-export type SubTab = (typeof creationGroups)[number]["tabs"][number][0] | "skillpack";
+export type SubTab = (typeof creationTools)[number]["id"];

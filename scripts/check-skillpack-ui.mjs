@@ -73,10 +73,10 @@ try {
   const copied = () => page.evaluate(() => window.demoClip.at(-1));
   await page.goto("https://fixture.invalid/");
   await page.getByText("AI 创作", { exact: true }).first().click();
-  await page.getByTestId("create-group-image").waitFor();
-  assert.deepEqual(await page.locator('[data-testid^="create-group-"]').allTextContents(), ["做图片", "做视频", "做声音"]);
+  await page.getByTestId("create-draw").waitFor();
+  assert.deepEqual(await page.getByTestId("create-tools").locator("button[aria-pressed]:visible").allTextContents(), ["AI 作图", "视频片段", "AI 漫剧", "AI 配音", "AI 歌曲"]);
   assert.equal(await page.getByTestId("create-skillpack").isVisible(), false);
-  await click("create-group-video");
+  await click("create-reel");
   await page.locator("textarea#reel").fill("小猫在雨里捡到一封信。");
   const quality = page.getByLabel("配音音质");
   const voice = page.getByLabel("音色", { exact:true });
@@ -89,7 +89,7 @@ try {
   await page.getByLabel("自动环境声").uncheck();
   await click("studio-advanced");
   assert.match(await page.getByTestId("studio-advanced").textContent(), /HD/);
-  await click("create-group-sound");
+  await click("create-tts");
   await page.locator("textarea#tts").waitFor();
   assert.equal(await quality.isVisible(), false);
   assert.equal(await voice.inputValue(), "Cherry");
@@ -97,14 +97,14 @@ try {
   await page.getByText("童声语速较慢，适合短台词。").waitFor();
   await click("studio-advanced");
   assert.equal(await quality.inputValue(), "minimax-speech-2.8-turbo");
-  await click("create-group-video");
+  await click("create-reel");
   assert.equal(await page.locator("textarea#reel").inputValue(), "小猫在雨里捡到一封信。");
   assert.equal(await voice.inputValue(), "Gentleman");
   assert.equal(await quality.isVisible(), false);
   await click("studio-advanced");
   assert.equal(await quality.inputValue(), "minimax-speech-2.8-hd");
   assert.equal(await page.getByLabel("自动环境声").isChecked(), false);
-  console.log("PASS three creation entries, comic and voice defaults, draft and quality isolation");
+  console.log("PASS in-page tool list, comic and voice defaults, draft and quality isolation");
   await click("create-more");
   await click("create-skillpack");
   const warning = page.getByRole("alert").filter({ hasText: "demo-inspection-error" });
@@ -119,7 +119,7 @@ try {
   assert.match(await copied(), /gen-music\.mjs[\s\S]+gen-bgm\.mjs[\s\S]+--task-id/);
   await page.getByRole("button", { name: /写一首夏天/ }).click();
   assert.match(await copied(), /先给我看歌词/);
-  await click("create-group-image");
+  await click("create-draw");
   await click("create-more");
   await click("create-skillpack");
   await page.getByText(/已装入：DSH/).waitFor();

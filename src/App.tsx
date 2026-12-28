@@ -38,6 +38,7 @@ import type { SubTab } from "./lib/creationGroups";
 import { Wizard, TOOL_NAMES } from "./Wizard";
 // 工作台：U-Chat（Claude Code / 内置轻助手自动兜底）+ 终端 + 会话列表。
 // 维护助手（MaintenanceAssistant）已合并进工作台（装机/故障交接统一新开内置轻助手会话），不再保留双套聊天框。
+import { CreatorRoute } from "./opencodex/CreatorDraft";
 import { UWorkspace } from "./opencodex/UWorkspace";
 import { WorkbenchProvider } from "./opencodex/store";
 import { ResumeSession, SessionJump, StartClaudeChat } from "./opencodex/SessionJump";
@@ -1040,6 +1041,13 @@ export function App() {
       )}
 
       <WorkbenchProvider onSaveError={onSessionSaveError}>
+      <CreatorRoute.Provider value={{
+        inChat: tab === "workbench",
+        home: env?.home_dir,
+        chat: () => setTab("workbench"),
+        edit: kind => { setCreateInitialSub(kind); setTab("create"); },
+        toast: flash,
+      }}>
       <div className="flex-1 flex min-h-0">
         {/* 🔴 侧栏必须单独包边界：它在每一页都常驻，而且渲染的是**动态数据**
             （已装小程序、dock、升级状态）—— 一个坏掉的小程序清单就能把整个界面白掉。
@@ -1492,6 +1500,7 @@ export function App() {
           );
         })()}
       </div>
+      </CreatorRoute.Provider>
       </WorkbenchProvider>
 
       {providerMgr && (
