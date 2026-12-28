@@ -86,6 +86,16 @@ export const legacyChatKey = (id: string) => "uking.chat." + id;
 export const panelChatKey = (taskId: string) => "uking.chatpanel." + taskId;
 export const chatEngineKey = (id: string) => "uking.lastChatEngine." + id;
 
+/** 旧版终端偏好只生成快捷按钮，不授予启动权限。 */
+export function legacyTerminalShortcut(id: string) {
+  try {
+    const value = localStorage.getItem(chatEngineKey(id));
+    if (value === "claude-cli") return "claude";
+    if (value === "hermes") return "hermes";
+  } catch { /* preference unavailable */ }
+  return null;
+}
+
 export function savedChatEngine(id: string): Engine {
   try {
     const engine = localStorage.getItem(chatEngineKey(id));

@@ -18,7 +18,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Bot, Check, ChevronRight, Copy, FileText, Film, FolderOpen, Image as ImageIcon, Loader2, Maximize2, MessageSquare, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Paperclip, RotateCcw, ShieldCheck, Sparkles, Terminal, X, ZoomIn, ZoomOut } from "lucide-react";
 import { cn } from "../lib/cn";
-import { legacyChatKey, promptTitle, rememberChatEngine, savedChatEngine } from "./session";
+import { legacyTerminalShortcut, legacyChatKey, promptTitle, rememberChatEngine, savedChatEngine } from "./session";
 import { trimHistoryForPayload } from "./historyTrim";
 import { useViewport } from "../lib/useViewport";
 import { priceyModelHint } from "../lib/models";
@@ -33,7 +33,7 @@ import { TermPanel, type TermPanelApi } from "./panels/TermPanel";
 import { ChatPanel, ProducedFile, ReviewFiles, deliverableExt, humanizeError, isQuotaErrorText, producedFiles } from "./panels/ChatPanel";
 // 相对路径 → 绝对路径只此一份实现（终端链接和这里用同一个，跨平台分隔符也在它里面判）
 import { resolvePath } from "./term/fileLinks";
-import { ENGINE_TUI_CMD, type Engine } from "./types";
+import type { Engine } from "./types";
 import { DiffView } from "./panels/DiffView";
 import { QuickPrompts } from "./QuickPrompts";
 import { useComposerMenu } from "./ComposerMenu";
@@ -48,28 +48,11 @@ import { initOtel, wrapGenAICall } from "../lib/otel/tracer";
 import { useSyncExternalStore } from "react";
 import { watchTerminals, hasTerminal, enqueueSessionSave, followsDriver, setFollowDriver, getSessionUiState, isSessionClosing, patchSessionUiState, registerSessionFlusher, setSessionBusy } from "./sessionSaveBus";
 
-// 对话大脑：uking=自家虾盘云直连(轻快·作图·小白)；claude=驱动真身 Claude Code(结构化卡片,agent/claude.rs)；
-// codex/hermes=在中间开真身 CLI 的 TUI 终端(组合调用最强工具;需先在装 AI/虾盘云一键配好该工具)
-// 类型定义在 `types.ts`，这里 re-export 保持既有引用不变。
-export type { Engine };
-// 成本提示：claude / codex 底层都走 deepseek-v4-flash(delegation_env 注入,省·免配置)，
-// 模型真相源是 providers.rs 的虾盘云 preset，别在这儿另写一个。Codex 走的是
-// `deepseek-v4-flash-codex`（/v1/responses 只有这条 type=1 直连渠道认，裸名 500）。
-// 主力推 Claude Code：同样的钱，它的结构化卡片/工具循环最成熟。
 export const ENGINES: { id: Engine; label: string }[] = [
   { id: "claude", label: "Claude Code（推荐·最强·已免配）" },
   { id: "uking", label: "U-King 轻助手（文档、表格与装机）" },
   { id: "codex", label: "Codex（已免配·换个脑子试试）" },
-  // ★ 2026-08-16 补的第二条 Claude 路：以前「对话框底下就是终端」只有 Hermes 有，
-  // 而 Hermes 不是大多数人真正想在终端里用的那个 —— 他们想要的是**原味 Claude Code**
-  // （`/` 指令、计划模式、自己的审批流）。上面那条 `claude` 是我们代驱动的卡片壳，
-  // 这条是把它本人摆出来。同一个工具、同一个 Key，差的只是壳（见 types.ts::Engine 的注释）。
-  { id: "claude-cli", label: "Claude Code 终端（原味 TUI·老手推荐）" },
-  { id: "hermes", label: "Hermes 终端（自带记忆）" },
 ];
-// 2026-10-04 用户拍板：U-Chat 只留 Claude Code、保持简单。其余引擎走「冻→藏→摘」先藏：
-// ENGINES / Engine 类型 / 各面板代码都不动（还要拿 ENGINES 查 label），只是顶栏「大脑」下拉不再提供入口。
-export const PICKABLE_ENGINES: Engine[] = ["claude"];
 
 type TextItem = { type: "text"; gap?: TurnGap; queued?: string[]; role: "user" | "assistant"; content: string; detail?: string; needRecharge?: boolean; isError?: boolean };
 type ToolItem = { type: "tool"; name: string; phase: "running" | "done" | "error" | "unconfirmed"; prompt?: string; path?: string; command?: string; output?: string; b64?: string; url?: string; message?: string; oldStr?: string; newStr?: string; isNew?: boolean };
@@ -526,8 +509,6 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
    */
   // 2026-10-21 用户口径：工作台顶部「大脑」下拉删掉 —— 现在只有 Claude Code 一个底座，没有可选项。
 
-  /** 当前大脑吃不吃模型覆盖。TUI 那两个跑真身，传什么都不生效 —— 不给假开关。 */
-  const brainTakesModel = engine !== "claude-cli" && engine !== "hermes";
   /**
    * 工作台跟着**「AI 设置」那份供应商库**走，不再写死虾盘云（2026-08-21）。
    *
@@ -606,8 +587,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   const pickerListWithCurrent = pickerValue && ![...pickerList, ...pickerPricey].some((m) => m.id === pickerValue)
     ? [{ id: pickerValue, label: uk ? model : pickerValue }, ...pickerList]
     : pickerList;
-  const modelPicker = brainTakesModel
-    ? {
+  const modelPicker = {
         value: pickerValue,
         allowFollow: !uk,
         list: pickerListWithCurrent,
@@ -621,8 +601,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
           setProviderId(pid);
           setModel(m);
         },
-      }
-    : undefined;
+      };
   const [mode, setMode] = useState<string>(() => getSessionUiState(sessionId).repair ? "ask" : preferredLiteMode());
   const chooseMode = (next: string) => {
     setMode(next);
@@ -1250,8 +1229,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   const compactHeader = headerW > 0 && headerW < 340;
   const ultraTightHeader = headerW > 0 && headerW < 220;
 
-  /** TUI 档（claude-cli / hermes）进终端要敲的命令。非 TUI 档取不到，下面的分支也走不到它。 */
-  const tuiCmd = ENGINE_TUI_CMD[engine] ?? engine;
+  const shortcut = useMemo(() => legacyTerminalShortcut(sessionId), [sessionId]);
 
   // 轻助手的输入框和历史共用这个组件，打字时复用已渲染的工具输出、审批和 Markdown。
   const lightHistory = useMemo(() => engine !== "uking" ? null : <>{items.map((it, i) => {
@@ -1593,7 +1571,6 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
           <div className={cn("flex-1 min-h-0 flex flex-col px-3 sm:px-6 pt-2 pb-2", !rightOpen && "max-w-[860px] mx-auto w-full")}>
 
           {engine !== "uking" ? (
-            /* 最强工具当大脑：claude 走结构化卡片(agent/claude.rs)，codex/hermes 走真身 TUI 终端。都需工作文件夹 */
             !workspace ? (
               <div className="flex-1 grid place-items-center text-center px-6">
                 <div>
@@ -1602,7 +1579,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                   <button onClick={pickWorkspace} className="mt-2 inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-accent text-white text-[12px]"><FolderOpen size={13} /> {t("选工作文件夹")}</button>
                 </div>
               </div>
-            ) : engine === "claude" || engine === "codex" ? (
+            ) : (
               /* claude / codex：都走结构化卡片（ChatPanel + agent/claude.rs / agent/codex.rs 的 JSONL） */
               <ChatPanel key={`${sessionId}-${engine}`} taskId={`${sessionId}-${engine}`} cwd={workspace} active={isActive} agent={engine} title={taskName} onRunInTerminal={pasteToTerminal}
                 onFirstPrompt={(text) => onTitle?.(promptTitle(text))}
@@ -1617,33 +1594,6 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                 isClosing={() => isSessionClosing(sessionId)}
                 onSwitchToLight={() => setEngine("uking")}
                 onGoManage={() => (engine === "claude" && onInstallClaude ? onInstallClaude() : onToast?.(t("请先在「① 装 AI」装好该工具并在「② 虾盘云」一键配好驱动")))} />
-            ) : (
-              /* claude-cli / hermes：不代驱动，直接在中间开 U-CLI 跑它本人的 TUI（需先一键配好）。
-                 🔴 命令来自 ENGINE_TUI_CMD，**不是 engine id** —— `claude-cli` 不是命令名，
-                 直接拿 id 当命令会开出一个「找不到 claude-cli」的空终端。 */
-              <div className="flex-1 min-h-0 flex flex-col">
-                {/* 🔴 这一档以前**有进无出**（2026-11-02 排查发现）：全仓库只有
-                    `setEngine("claude-cli")` 一处切换、没有任何一处切回来 —— 客户在对话底部
-                    点那行 10px 小字切进 TUI 之后，只能重启应用才能回到对话。入口藏得深 + 单向门，
-                    等于这个能力对客户并不存在。
-                    顶栏这条既是身份说明（这就是原版 Claude Code，能力一个不少），也是那扇门。 */}
-                <div className="flex items-center gap-2 pb-1.5 shrink-0">
-                  <Terminal size={12} className="text-ink-4" />
-                  <span className="text-[11px] text-ink-3 truncate">
-                    {t("Claude Code 原味终端 · 全功能（斜杠指令 / 计划模式 / MCP / 逐条审批）")}
-                  </span>
-                  <button
-                    onClick={() => setEngine("claude")}
-                    title={t("回到对话面板（终端留在原处，不会丢你已经跑出来的东西）")}
-                    className="ml-auto shrink-0 inline-flex items-center gap-1 h-6 px-2 rounded text-[12px] text-ink-3 hover:text-ink-1 hover:bg-white/[0.06]"
-                  >
-                    <MessageSquare size={12} /> {t("回到对话")}
-                  </button>
-                </div>
-                <div className="flex-1 min-h-0 rounded-lg overflow-hidden border border-white/[0.06]">
-                  <TermPanel ownerSession={sessionId} key={engine} cwd={workspace} active={true} initialCmd={tuiCmd} prompts={[{ label: tuiCmd, cmd: tuiCmd }]} onOpenFile={openProducedFile} onToast={onToast} />
-                </div>
-              </div>
             )
           ) : (
           <div ref={dropRef} className={cn("relative flex-1 min-h-0 flex flex-col rounded-lg", dragOver && "ring-2 ring-inset ring-accent/60")}>
@@ -1870,7 +1820,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                  FilesPanel**，只是树窄一点。终端始终在场：点开文件不会把它顶掉。 */
               <div ref={termAreaRef} className="absolute inset-0 flex" style={{ display: rightKind === "terminal" ? "flex" : "none" }}>
                 <div ref={termColRef} className="flex-1 min-w-0">
-                  <TermPanel ownerSession={sessionId} cwd={workspace} active={rightOpen && rightKind === "terminal"} onReady={handleTermReady}
+                  <TermPanel ownerSession={sessionId} cwd={workspace} prompts={shortcut ? [{ label: shortcut, cmd: shortcut }] : undefined} active={rightOpen && rightKind === "terminal"} onReady={handleTermReady}
                     onOpenFile={openFromTerminal} onToast={onToast} />
                 </div>
               </div>

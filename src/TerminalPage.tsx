@@ -16,8 +16,6 @@ const THEME_LABELS: Record<TermThemeId, string> = { dark: "暗黑（默认）", 
 
 export function TerminalPage({
   active,
-  pendingCmd,
-  onConsumedCmd,
   cwd,
   initialCmd,
   pendingRestores,
@@ -25,9 +23,6 @@ export function TerminalPage({
   onConsumedRestores,
 }: {
   active: boolean;
-  /** 待运行命令（点工具「打开终端」时塞进来），运行后回调清空 */
-  pendingCmd: string | null;
-  onConsumedCmd: () => void;
   cwd?: string;
   initialCmd?: string;
   /** 自升级后的会话快照：逐条打开成独立终端标签。 */
@@ -40,8 +35,6 @@ export function TerminalPage({
     open: active,
     cwd,
     initialCmd,
-    pendingCmd,
-    onConsumedCmd,
     pendingRestores,
     onRestoreFailed,
     onConsumedRestores,

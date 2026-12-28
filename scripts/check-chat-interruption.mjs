@@ -41,6 +41,7 @@ async function open(engine, options = {}, page) {
     if (!localStorage.getItem("fixture.started")) {
       localStorage.setItem("fixture.started", "1");
       localStorage.setItem("uking.lastChatEngine.demo", engine);
+      if (repair) localStorage.setItem("uking.maint.sessions",JSON.stringify([{id:"maint-old",title:"old demo"}]));
       if (repair) sessionStorage.setItem("uking.repair-draft.demo", repair);
       if (broken) localStorage.setItem("uking.chatpanel.demo-" + engine, broken);
       if (archive) localStorage.setItem("fixture.archive", archive);
@@ -123,6 +124,7 @@ async function open(engine, options = {}, page) {
             window.stopTarget = { task: args.taskId, id: args.turnId };
             return;
           case "chat_archive_load":
+            if (args.sessionId === "maint-old") return [{type:"text",role:"assistant",content:"old response"}];
             window.archiveReads++;
             return window.readArchive ? window.readArchive() : JSON.parse(localStorage.getItem("fixture.archive") || "[]");
           case "chat_archive_replace": {
@@ -674,6 +676,10 @@ async function checkRepairDraft() {
   assert.equal((app.match(/on(?:AskAI|AskAiToFix|HandoffToAssistant)=\{openRepairDraft\}/g) || []).length,4);
   const p = await open("uking", { repair:"demo repair" });
   assert.equal(await editor(p).inputValue(),"demo repair");
+  await p.getByText("旧维护记录（只读）").click();
+  await p.getByText("old demo").click();
+  await p.getByText(/old response/).waitFor();
+  assert.equal(await p.evaluate(() => window.archiveWrites),0);
   await editor(p).fill("demo edited");
   await p.waitForFunction(() => sessionStorage.getItem("uking.repair-draft.demo") === "demo edited");
   assert.equal(await p.evaluate(() => window.turns.length),0);

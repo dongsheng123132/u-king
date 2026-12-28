@@ -657,7 +657,6 @@ export function preserveCodexScrollback(cmd: string): string {
 /**
  * @param open  group 是否可见（抽屉展开 / 任务激活）。用于 fit + 懒建首个终端。
  * @param cwd   终端工作目录（任务文件夹）；undefined → 后端回落 home。
- * @param pendingCmd 待运行命令（点工具「打开终端」塞进来）；运行后调 onConsumedCmd 清空。
  */
 export function useTermGroup(opts: {
   ownerSession?: string;
@@ -667,8 +666,6 @@ export function useTermGroup(opts: {
   tool?: string;
   /** 首个终端自动跑的启动命令（工具型会话用，如 "openclaw gateway run"）。过后端白名单。 */
   initialCmd?: string;
-  pendingCmd?: string | null;
-  onConsumedCmd?: () => void;
   /** 升级后的多终端重开队列；每条都在独立标签、各自的 cwd/tool 下启动。 */
   pendingRestores?: TermRestore[] | null;
   /** 有任一 PTY 未能创建时保留仅失败项；用户重试不会重复打开已成功终端。 */
@@ -678,7 +675,7 @@ export function useTermGroup(opts: {
    *  不传则不接管左键（链接仍会画出来，点了什么也不做）。 */
   onOpenFile?: (path: string) => void;
 }): TermGroup {
-  const { open, cwd, tool, initialCmd, pendingCmd, onConsumedCmd, pendingRestores, onRestoreFailed, onConsumedRestores, onOpenFile } = opts;
+  const { open, cwd, tool, initialCmd, pendingRestores, onRestoreFailed, onConsumedRestores, onOpenFile } = opts;
   const owner = opts.ownerSession;
   const hostRef = useRef<HTMLDivElement>(null);
   const sessionsRef = useRef<TermSession[]>([]);
@@ -740,8 +737,7 @@ export function useTermGroup(opts: {
   // 并发安全：`term_open` 是 async，只判 `s.sessionId` 挡不住竞态 —— 第二个调用者在第一个
   // await 返回前进来时 sessionId 还是 null，就会给**同一个 xterm 开出第二个 PTY**：两个 shell
   // 的输出都写进同一块屏幕（提示符、回显全是双份），且先开的那个 sessionId 被覆盖后永远
-  // 关不掉，成了泄漏的僵尸进程。触发路径现成的：open effect 建终端的同时 pendingCmd effect
-  // 也在跑，或者用户连点两下工具按钮。改成共用同一个在飞的 promise。
+  // 关不掉。首次打开和用户点击共用在途请求。
   const ensurePty = useCallback(async (s: TermSession): Promise<string | null> => {
     if (s.closed || s.dead) return null;
     if (s.sessionId) return s.sessionId;
@@ -1128,7 +1124,7 @@ export function useTermGroup(opts: {
 
   /**
    * 「找终端（没有则新建）→ 建 PTY → 往里写」这套逻辑被 `runInActive` / `runInNew` /
-   * 待运行命令 effect 共用三份，抽成一个 helper —— 调用方只需决定「用哪个终端」。
+   * writeToActive 共用，抽成一个 helper —— 调用方只需决定「用哪个终端」。
    * `send` 决定写进去之后要不要回车（`writeToActive` 只贴文本，不回车、不切 activeTui）。
    */
   const runCmdInSession = useCallback(
@@ -1190,21 +1186,6 @@ export function useTermGroup(opts: {
     },
     [newTerm, runCmdInSession],
   );
-
-  // 待运行命令：在当前（或新建）终端里跑。复用 runInActive，避免重复一份
-  // 「找终端 → 建 PTY → 写命令」的判断逻辑。
-  useEffect(() => {
-    if (!open || !pendingCmd) return;
-    let cancelled = false;
-    void runInActive(pendingCmd).then((r) => {
-      if (cancelled || !r.ok) return;
-      onConsumedCmd?.();
-    });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, pendingCmd]);
 
   // 只滚 xterm 的 viewport，不把控制字符送给正在运行的 Codex CLI。
   // `scrollToBottom` 比反复向下滚可靠：新输出或窗口尺寸变化后仍可精确回到实时位置。

@@ -252,9 +252,8 @@ export function App() {
   useEffect(() => {
     startFileDrop();
   }, []);
-  // 终端页 + 待运行命令（点工具「打开终端」时塞进来）
+  // 终端页与升级恢复
   const [termMounted, setTermMounted] = useState(false);
-  const [pendingCmd, setPendingCmd] = useState<string | null>(null);
   const [termSnapshot, setTermSnapshot] = useState<TermSnapshotInfo | null>(null);
   const [pendingTermRestores, setPendingTermRestores] = useState<TermSnapshotSession[] | null>(null);
   // 恢复失败项不再塞回 pending（那会触发 effect 立即自动重试）；只等用户点「重试」才重入队列。
@@ -826,7 +825,6 @@ export function App() {
           }
           // 2026-09-06 起不再 setTab("terminal") 塞进内嵌终端整页 —— 那页侧栏入口平时隐藏，
           // 一旦从这里落进去就没有能切回来的入口（幽灵页）。内嵌终端页现在只留给快照恢复用，
-          // pendingCmd / TerminalPage 的 prop 结构不动，只是这个分支不再是它的生产者。
           await invoke("open_terminal_window", { cwd, cmd })
             .catch((e) => flash(tr("拉出终端窗口失败：{msg}", { msg: String(e) })));
           return;
@@ -1171,8 +1169,6 @@ export function App() {
               <Suspense fallback={<PageFallback />}>
                 <TerminalPage
                   active={tab === "terminal"}
-                  pendingCmd={pendingCmd}
-                  onConsumedCmd={() => setPendingCmd(null)}
                   pendingRestores={pendingTermRestores}
                   onRestoreFailed={(failed) => {
                     setRecoveringTermSnapshot(false);

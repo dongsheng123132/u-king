@@ -1,5 +1,7 @@
 /** 英文覆盖字典 · OpenCodex / U-Workspace 工作台（opencodex/*）。 */
 export const workbench: Record<string, string> = {
+  "旧维护记录（只读）": "Previous maintenance chats (read-only)",
+  "未找到旧维护记录": "Previous maintenance chat not found",
   "对话或草稿尚未处理完，已暂停升级。": "Finish the conversation or handle pending drafts before updating.",
   "请先处理未发草稿或关闭该会话的终端，再归档。": "Handle unsent drafts or close this session's terminals before archiving.",
   "已保留 {n} 个会话，请检查终端、草稿或进行中的任务。": "Kept {n} sessions. Check terminals, drafts or active tasks.",

@@ -45,8 +45,7 @@ export function TerminalWindow() {
     <div className="h-screen w-screen bg-bg-0 overflow-hidden">
       {failed ? <button type="button" onClick={() => { setFailed(false); setRetry(n => n + 1); }}>
         {t("暂时无法连接终端，点击重新检查")}
-      </button> : tabs && <TerminalPage active cwd={tabs[0].cwd ?? undefined} pendingRestores={tabs}
-        pendingCmd={null} onConsumedCmd={() => {}} />}
+      </button> : tabs && <TerminalPage active cwd={tabs[0].cwd ?? undefined} pendingRestores={tabs} />}
     </div>
   );
 }
