@@ -1016,10 +1016,35 @@ pub async fn headless_session_test() -> Result<String, String> {
         fails.push("会话自清：进程退出后 sessions() 里仍留着这条记录".into());
     }
 
+    // A detached PTY survives repeated channel changes. The other window
+    // cannot write or close it, and destroying this one leaves B intact.
+    let label = "uking-term-selftest";
+    windows::register(label, String::new(), None)?;
+    let opening = windows::begin(label, None)?.ok_or("窗口没有归属")?;
+    let detached = open_owned_pty(120, 30, collector().0, None, None, None, Some(opening.owner)).await?;
+    drop(opening);
+    if windows::check_owner("main", &detached).is_ok() {
+        fails.push("主窗口不能操作独立终端".into());
+    }
+    for _ in 0..3 {
+        let (next, text, _) = collector();
+        windows::attach(label, detached.clone(), next)?;
+        if !wait_shell_ready(&text, &detached) {
+            fails.push("重连后未收到输出".into());
+            break;
+        }
+    }
+
     // ---- B：大块写入不阻塞 ----
     let (ch_b, text_b, _e_b) = collector();
     let id_b = term_open_pty(120, 30, ch_b, None, None, Some("selftest".into())).await?;
-    wait_shell_ready(&text_b, &id_b);
+    if windows::check_owner(label, &id_b).is_ok() {
+        fails.push("独立窗口不能操作其他窗口的终端".into());
+    }
+    windows::forget(label);
+    if term_write(detached, "x".into()).is_ok() || !wait_shell_ready(&text_b, &id_b) {
+        fails.push("独立终端关闭后会话表不正确".into());
+    }
     let t0 = std::time::Instant::now();
     term_write(id_b.clone(), "A".repeat(1024 * 1024))?;
     let write_ms = t0.elapsed().as_millis();
@@ -1446,7 +1471,6 @@ fn windows_build_number() -> Option<u32> {
 /// 这个命令是同步的，也就是跑在 UI 主线程上 —— 所以它内部一个阻塞操作都不能有：
 /// 全局锁只用来取一下队列句柄（微秒级），`Sender::send` 是无界的、永不阻塞。
 /// 粘一大段的耗时因此全部落在后台线程，界面不再冻结。
-#[tauri::command]
 pub fn term_write(session_id: String, data: String) -> Result<(), String> {
     let tx = {
         let mut map = sessions().lock().map_err(|_| "终端会话锁异常")?;
@@ -1459,7 +1483,6 @@ pub fn term_write(session_id: String, data: String) -> Result<(), String> {
 }
 
 /// 终端尺寸变化。
-#[tauri::command]
 pub fn term_resize(session_id: String, cols: u16, rows: u16) -> Result<(), String> {
     let mut map = sessions().lock().map_err(|_| "终端会话锁异常")?;
     let s = map.get_mut(&session_id).ok_or("会话不存在")?;
@@ -1475,7 +1498,6 @@ pub fn term_resize(session_id: String, cols: u16, rows: u16) -> Result<(), Strin
 }
 
 /// 关闭会话（杀进程 + 释放）。
-#[tauri::command]
 pub fn term_close(session_id: String) -> Result<(), String> {
     // kill=true：主动关就是要它死。之后 waiter 的 wait() 返回，发现会话已被摘走就只发一条
     // 「已退出」通知（前端那边标签已经关了，会忽略），线程随即收尾。
@@ -1483,38 +1505,15 @@ pub fn term_close(session_id: String) -> Result<(), String> {
     Ok(())
 }
 
-/// 前端心跳：webview 还活着就定期调一次（main.tsx 全局 setInterval，20s）。
-/// 无参刷新全部会话 —— 语义是「webview 存活」，而不是「某个终端在被使用」：
-/// 用户开着终端跑 10 分钟长命令时心跳照发，会话不会被误回收；
-/// 只有渲染进程死了（JS 停摆）心跳才会断，watchdog 才有资格收尸。
-/// `alive` = 前端**还在用**的会话 id（见 src/opencodex/term/registry.ts）。
-///
-/// ★ 为什么心跳必须带归属：老版本不带参数，于是这里把会话表**整张**刷成 now。后果是
-/// WebView2 崩溃/刷新后遗留的孤儿会话（前端 Channel 早没人接了）会被新前端的心跳一起
-/// 续命，`HEARTBEAT_TIMEOUT` 那条回收路径**永远不可能触发** —— 只要还有任何一个前端活着，
-/// 孤儿就是永生的。2026-08-06「实机 35 个泄漏会话」就是这么来的。
-///
-/// 当时没去修归属，而是加了个按会话总数杀人的 MAX_SESSIONS 兜底，结果误伤正常终端
-///（详见 reap_stale 的注释）。带上 alive 之后，没人认领的会话自然老死，兜底已删除。
-///
-/// `alive` 为 None 时退回全表刷新，保持与旧前端的兼容（宁可漏，不可误杀）。
+/// A WebView can only refresh the PTYs it owns and still displays.
 #[tauri::command]
-pub fn term_ping(alive: Option<Vec<String>>) -> Result<(), String> {
-    if let Ok(mut map) = sessions().lock() {
-        let now = Instant::now();
-        match alive {
-            Some(ids) => {
-                for (id, s) in map.iter_mut() {
-                    if ids.iter().any(|x| x == id) {
-                        s.last_seen = now;
-                    }
-                }
-            }
-            None => {
-                for s in map.values_mut() {
-                    s.last_seen = now;
-                }
-            }
+pub fn term_ping(window: tauri::Window, alive: Vec<String>) -> Result<(), String> {
+    let owner = windows::window_owner(window.label())?;
+    let mut map = sessions().lock().map_err(|_| "终端状态不可用")?;
+    let now = Instant::now();
+    for id in alive {
+        if let Some(s) = map.get_mut(&id).filter(|s| s.owner == owner) {
+            s.last_seen = now;
         }
     }
     Ok(())

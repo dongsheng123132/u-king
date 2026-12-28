@@ -256,8 +256,7 @@ export function App() {
   const [termMounted, setTermMounted] = useState(false);
   const [termSnapshot, setTermSnapshot] = useState<TermSnapshotInfo | null>(null);
   const [pendingTermRestores, setPendingTermRestores] = useState<TermSnapshotSession[] | null>(null);
-  // 恢复失败项不再塞回 pending（那会触发 effect 立即自动重试）；只等用户点「重试」才重入队列。
-  const [failedTermRestores, setFailedTermRestores] = useState<TermSnapshotSession[] | null>(null);
+  const restoring = useRef(false);
   const [recoveringTermSnapshot, setRecoveringTermSnapshot] = useState(false);
   // 进终端页就懒挂载，挂载后常驻保活（display 切换，PTY 续跑）
   useEffect(() => {
@@ -265,7 +264,11 @@ export function App() {
   }, [tab]);
   // 自升级是硬退出，旧 PTY 无法存活；新版只在「我的 AI」放一次轻量重开入口。
   useEffect(() => {
-    invoke<TermSnapshotInfo | null>("term_snapshot_pending").then(setTermSnapshot).catch(() => {});
+    invoke<TermSnapshotInfo | null>("term_snapshot_pending").then(snapshot => {
+      if (snapshot?.sessions.length) setTermSnapshot({
+        sessions: snapshot.sessions.map(({cwd, tool, resumeHint}, restoreKey) => ({ cwd, tool, resumeHint, restoreKey, cmd:null })),
+      });
+    }).catch(() => {});
   }, []);
   // 新版检测
   const [update, setUpdate] = useState<{
@@ -1172,15 +1175,17 @@ export function App() {
                   onRestoreFailed={(failed) => {
                     setRecoveringTermSnapshot(false);
                     setPendingTermRestores(null);
-                    setFailedTermRestores(failed);
+                    restoring.current = false;
                     flash(tr("有 {n} 个终端重开失败，快照已保留，可重试", { n: failed.length }));
                   }}
                   onConsumedRestores={() => {
                     setPendingTermRestores(null);
-                    setFailedTermRestores(null);
+                    restoring.current = false;
                     setRecoveringTermSnapshot(false);
-                    setTermSnapshot(null);
-                    void invoke("term_snapshot_consume").catch(() => {});
+                    const restored = pendingTermRestores?.[0]?.restoreKey;
+                    const remaining = termSnapshot?.sessions.filter(s => s.restoreKey !== restored) ?? [];
+                    setTermSnapshot(remaining.length ? { sessions:remaining } : null);
+                    if (!remaining.length) void invoke("term_snapshot_consume").catch(() => {});
                   }}
                 />
               </Suspense>
@@ -1403,19 +1408,19 @@ export function App() {
                   onGoTermWb={() => setTab("workbench")}
                   termSnapshot={termSnapshot}
                   recoveringTermSnapshot={recoveringTermSnapshot}
-                  failedTermRestoreCount={failedTermRestores?.length ?? 0}
-                  onRestoreTermSnapshot={() => {
-                    if (!termSnapshot) return;
+                  onRestoreTermSnapshot={(index) => {
+                    const selected = termSnapshot?.sessions[index];
+                    if (!selected || restoring.current) return;
+                    restoring.current = true;
                     setRecoveringTermSnapshot(true);
-                    setPendingTermRestores(() => failedTermRestores?.length
-                      ? failedTermRestores.map((session) => ({ ...session }))
-                      : termSnapshot.sessions.map((session, restoreKey) => ({ ...session, restoreKey })));
+                    // Upgrade snapshots are directory hints, never executable requests.
+                    setPendingTermRestores([{...selected, cmd:null}]);
                     setTab("terminal");
                   }}
                   onDismissTermSnapshot={() => {
+                    if (restoring.current) return;
                     void invoke("term_snapshot_consume").catch(() => {});
                     setPendingTermRestores(null);
-                    setFailedTermRestores(null);
                     setTermSnapshot(null);
                   }}
                 />

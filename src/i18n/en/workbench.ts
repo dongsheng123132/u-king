@@ -2,6 +2,9 @@
 export const workbench: Record<string, string> = {
   "贴到输入行": "Paste into input",
   "显示更早的 {n} 条记录": "Show {n} earlier entries",
+  "原进程已结束。选择目录打开空终端，不执行旧命令。": "The processes ended. Choose a folder to open a shell without replaying commands.",
+  "重开终端": "Reopen terminal",
+  "主目录": "Home directory",
   "核对终端输入": "Review terminal input",
   "原终端已变化，请重新选择。": "The terminal has changed. Select it again.",
   "请移除控制字符。": "Remove control characters first.",

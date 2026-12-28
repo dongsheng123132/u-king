@@ -154,6 +154,52 @@ pub(super) fn attach(
     Ok(session_id)
 }
 
+pub(super) fn window_owner(label: &str) -> Result<Option<u64>, String> {
+    if !label.starts_with("uking-term-") {
+        return Ok(None);
+    }
+    launches()
+        .lock()
+        .map_err(|_| "终端窗口状态不可用")?
+        .get(label)
+        .map(|w| Some(w.generation))
+        .ok_or_else(|| "窗口已关闭".into())
+}
+
+// A session id is never reused in this process. A close racing the check
+// can make this operation a no-op, but cannot redirect it to another PTY.
+pub(super) fn check_owner(label: &str, id: &str) -> Result<(), String> {
+    let owner = window_owner(label)?;
+    let map = sessions().lock().map_err(|_| "终端状态不可用")?;
+    if map.get(id).is_some_and(|s| s.owner != owner) {
+        return Err("终端属于其他窗口".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn term_close(window: tauri::Window, session_id: String) -> Result<(), String> {
+    check_owner(window.label(), &session_id)?;
+    super::term_close(session_id)
+}
+
+#[tauri::command]
+pub fn term_write(window: tauri::Window, session_id: String, data: String) -> Result<(), String> {
+    check_owner(window.label(), &session_id)?;
+    super::term_write(session_id, data)
+}
+
+#[tauri::command]
+pub fn term_resize(
+    window: tauri::Window,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    check_owner(window.label(), &session_id)?;
+    super::term_resize(session_id, cols, rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -903,7 +903,7 @@ export function useTermGroup(opts: {
       ? initialCmdRef.current
       : null;
     if (firstInitialCmd) initialFiredRef.current = true;
-    const rawLaunchCmd = restore?.cmd ?? firstInitialCmd;
+    const rawLaunchCmd = restore ? (restore.launchTicket ? restore.cmd : null) : firstInitialCmd;
     const launchCmd = rawLaunchCmd ? preserveCodexScrollback(rawLaunchCmd) : null;
     s = {
       key,
@@ -1087,12 +1087,19 @@ export function useTermGroup(opts: {
   // 升级恢复：逐条新建标签而非把命令灌进同一个 shell，保证 cwd/tool 不串。
   // 全批共享 60s 总超时；超时和拒绝都只留下失败项。重试会复用同 restoreKey 的 xterm/在飞 promise，
   // 因而不会把已成功项（也不会把尚未返回的同一请求）再开一遍。
-  const consumedRestoresRef = useRef<TermRestore[] | null>(null);
+  const consumedRestoresRef = useRef<{ batch: TermRestore[] } | null>(null);
+  const callbacks = useRef({ onRestoreFailed, onConsumedRestores });
+  callbacks.current = { onRestoreFailed, onConsumedRestores };
+  useEffect(() => () => { consumedRestoresRef.current = null; }, []);
   useEffect(() => {
-    if (!open || !pendingRestores?.length || consumedRestoresRef.current === pendingRestores) return;
-    consumedRestoresRef.current = pendingRestores;
-    let cancelled = false;
+    if (!open || !pendingRestores?.length || consumedRestoresRef.current?.batch === pendingRestores) return;
+    const run = { batch: pendingRestores };
+    consumedRestoresRef.current = run;
     void (async () => {
+      // React may mount, clean up and mount again within one turn. Do not
+      // allocate a PTY for the discarded mount or consume its launch ticket.
+      await Promise.resolve();
+      if (consumedRestoresRef.current !== run) return;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       const timedOut = new Promise<never>((_, reject) => {
         timeoutId = setTimeout(() => reject(new Error("恢复终端超时")), 60_000);
@@ -1112,18 +1119,15 @@ export function useTermGroup(opts: {
         ),
       );
       if (timeoutId !== undefined) clearTimeout(timeoutId);
-      if (cancelled) return;
+      if (consumedRestoresRef.current !== run) return;
       const failed = restored.filter((_, index) => results[index].status !== "fulfilled").map(({ restore }) => restore);
       if (failed.length > 0) {
-        onRestoreFailed?.(failed);
+        callbacks.current.onRestoreFailed?.(failed);
         return;
       }
-      onConsumedRestores?.();
+      callbacks.current.onConsumedRestores?.();
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, [open, pendingRestores, newTerm, ensurePty, onRestoreFailed, onConsumedRestores]);
+  }, [open, pendingRestores, newTerm, ensurePty]);
 
   /**
    * 「找终端（没有则新建）→ 建 PTY → 往里写」这套逻辑被 `runInActive` / `runInNew` /

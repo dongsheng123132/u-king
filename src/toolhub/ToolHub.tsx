@@ -5,7 +5,7 @@
  *  · `myai`（原侧栏「装机 · 体检」）是**装机漏斗**——引导装、体检、卸载，给刚接触 U-King 的人看。
  *    🔴 2026-10-03 收敛 2b：它的侧栏入口撤了，改名「体检 · 升级」降为本页的子页（页头链接进，
  *    页内「← 返回我的 AI」回来）；它独有而本页缺的两样——已装工具的「升级 / 修复」重装口、
- *    终端快照「一键重开」条——已搬到本页（见 `renderInstalledDetail` / `termSnapshot` 那条）。
+ *    终端快照「按目录重开」条——已搬到本页（见 `renderInstalledDetail` / `termSnapshot` 那条）。
  *    体检卡**没有**搬来：它挂载即联网体检，搬上默认落地页会把「启动全量体检」带回来。
  *  · 这里（`toolhub`，侧栏「我的 AI」）是**日常启动台**——已经装好工具的人天天回来的
  *    落脚点：看一眼装了什么、换个模型、点一下启动。也是全站默认落地页（见 App.tsx
@@ -209,7 +209,6 @@ export function ToolHub({
   onGoTermWb: _onGoTermWb,
   termSnapshot,
   recoveringTermSnapshot,
-  failedTermRestoreCount = 0,
   onRestoreTermSnapshot,
   onDismissTermSnapshot,
 }: {
@@ -262,13 +261,12 @@ export function ToolHub({
   resume: ReactNode;
   /** @deprecated 2026-10-19：U-CLI 工作台入口已撤。保留 prop 签名兼容旧调用方，不再渲染按钮。 */
   onGoTermWb?: () => void;
-  /** 上次自升级时留下的终端快照（后端 `term_snapshot_pending`）。有就在页顶显示「一键重开」条。
+  /** 上次自升级时留下的终端快照（后端 `term_snapshot_pending`）。有就在页顶显示「按目录重开」条。
    *  2026-10-03 收敛 2b 从 `MyAI` 搬来——本页是默认落地页，放在 myai 等于大多数人看不到。
    *  五个 props 都由 App.tsx 传入、沿用原来 MyAI 那组回调，本组件不碰快照的读写。 */
   termSnapshot?: TermSnapshotInfo | null;
   recoveringTermSnapshot?: boolean;
-  failedTermRestoreCount?: number;
-  onRestoreTermSnapshot?: () => void;
+  onRestoreTermSnapshot?: (index: number) => void;
   onDismissTermSnapshot?: () => void;
 }) {
   const { t: tr } = useI18n();
@@ -276,7 +274,6 @@ export function ToolHub({
   const [refreshing, setRefreshing] = useState(false);
   const [batchMode, setBatchMode] = useState(false);
   const [batchSelection, setBatchSelection] = useState<string[]>([]);
-  const resumableSessionCount = termSnapshot?.sessions.filter((session) => !!session.resumeHint).length ?? 0;
 
   const visibleTools = useMemo(() => tools.filter((t) => !t.hidden), [tools]);
   // 「已装」只数主线工具——`LAB_TOOLS`（Open365 等）不算。Open365 后端 `installed` 恒 true
@@ -1041,7 +1038,7 @@ export function ToolHub({
 
       {cloudStart}
 
-      {/* 终端快照「一键重开」条（2026-10-03 收敛 2b 从 MyAI 搬来，渲染逻辑原样）：
+      {/* 终端快照「按目录重开」条（2026-10-03 收敛 2b 从 MyAI 搬来，渲染逻辑原样）：
           U-King 自升级是硬退出、旧 PTY 活不过去，升级前把开着的终端记成快照，这里给一个轻量的重开入口。
           只在有快照时才出现；不新增任何探测——快照由 App.tsx 启动时读一次（`term_snapshot_pending`）。 */}
       {termSnapshot && termSnapshot.sessions.length > 0 && (
@@ -1052,21 +1049,23 @@ export function ToolHub({
           <TerminalIcon size={18} className="text-accent shrink-0" />
           <div className="min-w-0 flex-1">
             <div className="text-[13px] font-semibold text-ink-0">
-              {failedTermRestoreCount > 0 ? tr("{n} 条重开失败", { n: failedTermRestoreCount }) : tr("上次升级时有 {n} 个终端", { n: termSnapshot.sessions.length })}
-              {resumableSessionCount > 0 && <span className="ml-1.5 text-[11px] font-normal text-ink-3">{tr("含 {n} 个可续接会话", { n: resumableSessionCount })}</span>}
+              {tr("上次升级时有 {n} 个终端", { n: termSnapshot.sessions.length })}
             </div>
-            <div className="mt-0.5 text-[11.5px] text-ink-3">{failedTermRestoreCount > 0 ? tr("快照已保留；不会自动重试，请确认后手动重试。") : tr("可重开同样目录和命令的终端；原来的屏幕内容和运行现场不会回来。")}</div>
+            <p className="my-1 text-xs text-ink-3">{tr("原进程已结束。选择目录打开空终端，不执行旧命令。")}</p>
+            <div className="max-h-40 overflow-auto">
+              {termSnapshot.sessions.map((session, index) => (
+                <button key={session.restoreKey ?? index} data-testid="toolhub-term-restore"
+                  onClick={() => onRestoreTermSnapshot?.(index)} disabled={recoveringTermSnapshot}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1 text-xs hover:bg-bg-2 disabled:opacity-50">
+                  <span className="shrink-0 text-accent">{tr("重开终端")}</span>
+                  <span className="truncate" title={session.cwd ?? ""}>{[session.tool,session.cwd || tr("主目录"), session.resumeHint].filter(Boolean).join(" · ")}</span>
+                </button>
+              ))}
+            </div>
           </div>
           <button
-            data-testid="toolhub-term-restore"
-            onClick={onRestoreTermSnapshot}
-            disabled={recoveringTermSnapshot}
-            className="h-8 rounded-lg bg-accent px-3 text-[12px] font-semibold text-white hover:bg-accent-600 disabled:opacity-60"
-          >
-            {recoveringTermSnapshot ? tr("正在重开…") : failedTermRestoreCount > 0 ? tr("重试") : tr("一键重开")}
-          </button>
-          <button
             data-testid="toolhub-term-dismiss"
+            disabled={recoveringTermSnapshot}
             onClick={onDismissTermSnapshot}
             className="h-8 rounded-lg px-2.5 text-[12px] text-ink-3 hover:bg-white/[0.06] hover:text-ink-1"
           >

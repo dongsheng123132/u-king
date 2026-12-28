@@ -7051,7 +7051,7 @@ fn artifact_protocol(path: &str) -> tauri::http::Response<Vec<u8>> {
 /// ⚠️ 注意「注册表和心跳」是**每个 webview 各一份**，不是共用：`registry.ts` 的 `owned`
 /// 和 `main.tsx` 的保活 `setInterval` 都是模块级单例，而两个 webview 是两个独立 JS realm，
 /// 各自登记各自报平安。后端 `term_ping(alive)` 只续命列表里命中的会话、不碰别的，
-/// 所以两个窗口互不误杀；关掉小窗 = 它那份心跳停 = 它名下的会话按 HEARTBEAT_TIMEOUT 老化回收。
+/// 所以两个窗口互不误杀；小窗销毁时只回收本窗口所有的终端。
 /// 走自定义协议的话它就成了「小程序」，命令一个都调不到。
 ///
 /// 每个 (工作目录, 起手命令) 一个窗口——同参数再点就顶到前面不重复跑；不同工具（不同 cmd）
@@ -8808,10 +8808,10 @@ pub fn run() {
             term::term_active_ids,
             term::term_snapshot_pending,
             term::term_snapshot_consume,
-            term::term_write,
-            term::term_resize,
+            term::windows::term_write,
+            term::windows::term_resize,
             term::term_pty_info,
-            term::term_close,
+            term::windows::term_close,
             term::term_ping,
             term::wait_port,
             term::prepare_openclaw_home,
