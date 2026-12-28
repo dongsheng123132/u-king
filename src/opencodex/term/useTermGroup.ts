@@ -17,6 +17,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { registerDropZone, pathsToText } from "../../lib/fileDrop";
+import { usePasteReview } from "./PasteReview";
 import { holdTerminal, isSessionClosing } from "../sessionSaveBus";
 import { claimSession, releaseSession } from "./registry";
 import { registerFileLinks } from "./fileLinks";
@@ -580,6 +581,8 @@ export type TermGroup = {
   runInNew: (cmd: string) => Promise<RunOutcome>;
   /** 往当前激活终端（没有则新建）**写入文本但不回车** —— 拖文件进来贴路径用 */
   writeToActive: (text: string) => Promise<RunOutcome>;
+  preview: ReturnType<typeof usePasteReview>["preview"];
+  previewText: (text: string) => void;
   /**
    * 移动当前终端的显示视口，不向 PTY 写任何按键。
    * Codex 等 TUI 自己会使用 ↑/↓（输入历史、选择菜单），所以宿主不能劫持它们翻回滚。
@@ -1131,7 +1134,7 @@ export function useTermGroup(opts: {
     async (s: TermSession | undefined, cmd: string, opts?: { asCommand?: boolean }): Promise<RunOutcome> => {
       if (!s) return { ok: false, reason: "no_host" };
       const sid = await ensurePty(s);
-      if (!sid) return { ok: false, reason: "pty_failed", detail: s.lastError };
+      if (!sid || s.closed || s.dead || s.sessionId !== sid) return { ok: false, reason: "pty_failed", detail: s.lastError };
       if (opts?.asCommand === false) {
         // 程序化「贴进终端」也必须走 xterm 的 paste：它会统一换行、按当前 TUI 的
         // bracketed-paste 模式加边界，并经唯一的 onData → FIFO 进入 PTY。直接 input.push
@@ -1232,11 +1235,28 @@ export function useTermGroup(opts: {
   writeRef.current = writeToActive;
   // 图片/超长文本会先异步落盘；完成时用户可能已经切到另一个标签。把触发 paste
   // 时命中的 session 固定下来，绝不悄悄把路径送给「现在恰好激活」的另一个任务。
-  const writePasteRef = useRef((s: TermSession | undefined, text: string) =>
-    s && !s.closed ? runCmdInSession(s, text, { asCommand: false }) : writeRef.current(text),
-  );
-  writePasteRef.current = (s, text) =>
-    s && !s.closed ? runCmdInSession(s, text, { asCommand: false }) : writeRef.current(text);
+  const { review, preview } = usePasteReview();
+  const reviewFor = useCallback((s: TermSession, text: string) => {
+    const id = s.sessionId;
+    const input = s.input;
+    review({ text: text.replace(/\r\n?/g, "\n"), title:s.title, submit: edited => {
+      if (s.closed || s.dead || s.input !== input || s.key !== activeKeyRef.current ||
+          !s.sessionId || (id && id !== s.sessionId)) return false;
+      s.term.paste(edited);
+      s.term.focus();
+      return true;
+    }});
+  }, [review]);
+  const previewText = useCallback((text: string) => {
+    const s = sessionsRef.current.find(x => x.key === activeKeyRef.current) ?? sessionsRef.current[0] ?? newTerm();
+    if (s) reviewFor(s, text);
+  }, [newTerm, reviewFor]);
+  const writePasteRef = useRef<(s: TermSession | undefined, text: string) => void>(() => {});
+  writePasteRef.current = (s, text) => {
+    if (!s || s.closed || s.dead) return;
+    if (/[\x00-\x1f\x7f-\x9f]/.test(text)) reviewFor(s, text);
+    else void runCmdInSession(s, text, { asCommand: false });
+  };
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -1285,7 +1305,13 @@ export function useTermGroup(opts: {
       const text = dt.getData("text/plain");
       if (!text) return;
       const bytes = new TextEncoder().encode(text);
-      if (bytes.length <= PASTE_TO_FILE_BYTES) return;
+      if (bytes.length <= PASTE_TO_FILE_BYTES) {
+        if (!/[\x00-\x1f\x7f-\x9f]/.test(text)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        writePasteRef.current(targetSession, text);
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       void (async () => {
@@ -1334,6 +1360,7 @@ export function useTermGroup(opts: {
     runInActive,
     runInNew,
     writeToActive,
+    preview, previewText,
     scrollActive,
     dropOver,
     fileMenu,

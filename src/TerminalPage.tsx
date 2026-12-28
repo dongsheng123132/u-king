@@ -31,7 +31,7 @@ export function TerminalPage({
   onConsumedRestores?: () => void;
 }) {
   const { t: tr } = useI18n();
-  const { hostRef, tabs, activeKey, setActiveKey, newTerm, closeTerm, restartTerm, runInActive, dropOver } = useTermGroup({
+  const { hostRef, preview, tabs, activeKey, setActiveKey, newTerm, closeTerm, restartTerm, runInActive, dropOver } = useTermGroup({
     open: active,
     cwd,
     initialCmd,
@@ -163,6 +163,7 @@ export function TerminalPage({
       {/* 新手引导卡：默认显示（只给小白），× 永久关闭；不破坏终端，终端自动让位 */}
       {!guideHidden && <TermGuide onRun={runInActive} onClose={dismissGuide} />}
       {/* 终端宿主（各终端容器绝对定位叠在这里，靠 display 切换）*/}
+      {preview}
       <div ref={hostRef} className="relative flex-1 min-h-0">
         {dropOver && (
           <div className="absolute inset-0 z-30 border-2 border-dashed border-accent/60 bg-accent/[0.06] grid place-items-center pointer-events-none">

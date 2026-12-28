@@ -78,8 +78,11 @@ async function open(engine, options = {}, page) {
           return result;
         }
         switch (cmd) {
+          case "term_write":
+            (window.typed ??= []).push(args.data);
+            return;
           case "term_open":
-            window.safety = [["term_open",args.initialCmd ?? null]];
+            (window.safety ??= []).push(["term_open",args.initialCmd ?? null]);
             return new Promise(resolve => { window.releaseOpen = () => resolve("mock"); });
           case "chat_session_archive": case "remove_task": case "term_close":
             window.safety?.push([cmd,args.sessionId ?? args.id]);
@@ -736,9 +739,33 @@ async function checkWorkspaceSafety() {
     await p.getByTitle(/^归档这个会话/).first().evaluate(b => b.click());
     assert.deepEqual(await p.evaluate(() => window.safety.filter(a => a[1] !== "other")), [["term_open",null]]);
     await p.getByTitle("U-CLI（终端）").click();
+    if (!group) {
+      await p.getByTitle("收起对话列，终端/预览全屏").click();
+      await p.getByTitle("展开对话列").click();
+      const paste = () => p.locator(".xterm-helper-textarea").first().evaluate(el => {
+        const clipboardData = new DataTransfer();
+        clipboardData.setData("text/plain","echo 一\necho 二\n");
+        el.dispatchEvent(new ClipboardEvent("paste", {clipboardData, bubbles:true, cancelable:true}));
+      });
+      await paste();
+      const review = p.getByTestId("terminal-paste-review");
+      await review.waitFor();
+      await review.getByText("取消").click();
+      assert.deepEqual(await p.evaluate(() => window.typed ?? []),[]);
+      await paste();
+      await review.locator("textarea").fill("echo 测试");
+      await review.getByRole("button",{name:"贴到输入行"}).click();
+      await p.waitForFunction(() => window.typed?.length);
+      assert.equal(await p.evaluate(() => window.typed.join("")),"echo 测试");
+    }
     await p.getByTitle("关闭此终端").first().evaluate(b => b.click());
     await p.waitForFunction(() => window.safety.some(a => a[0] === "term_close"));
     assert.deepEqual(await p.evaluate(() => window.safety.filter(a => a[1] !== "other")), [["term_open",null],["term_close","mock"]]);
+    if (!group) {
+      await p.getByTitle("U-Chat（对话）").click();
+      await p.getByTitle(/^归档这个会话/).first().evaluate(b => b.click());
+      await p.waitForFunction(() => window.safety.some(a => a[0] === "chat_session_archive"));
+    }
     await p.close();
   }
   const p = await open("claude");

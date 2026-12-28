@@ -200,17 +200,17 @@ console.log(`\n[retry] 「重试」只重挂这一块，不是 reload 整个 U-K
 console.log(`\n[静态] 面板入口是否都包上了…`);
 {
   const app = readFileSync("src/App.tsx", "utf8");
-  const split = readFileSync("src/opencodex/SplitArea.tsx", "utf8");
+  const split = readFileSync("src/opencodex/Chat.tsx", "utf8");
   const want = [
     ["src/App.tsx", app, "UWorkspace", 1],
     ["src/App.tsx", app, "TerminalPage", 1],
     ["src/App.tsx", app, "ToolAppView", 1],
-    ["src/opencodex/SplitArea.tsx", split, "ChatPanel", 1],
-    ["src/opencodex/SplitArea.tsx", split, "SplitContainer", 1],
+    ["src/opencodex/Chat.tsx", split, "ChatPanel", 1],
+    ["src/opencodex/Chat.tsx", split, "TermPanel", 1],
   ];
   for (const [file, src, comp] of want) {
     // 最近的 PanelBoundary 开标签必须在最后一个闭标签之后
-    const at = src.indexOf(`<${comp}`);
+    const at = src.search(new RegExp(`<${comp}\\s`));
     if (at < 0) {
       fails.push(`[静态] ${file} 里找不到 <${comp}> —— 跑道过期了，去对一下这个文件`);
       continue;
@@ -222,7 +222,7 @@ console.log(`\n[静态] 面板入口是否都包上了…`);
   // App.tsx 常驻挂载点和切页边界
   // （titlebar / sidebar / workbench / tui / terminal / statusline / key={tab} 页边界）。
   if (n < 7) fails.push(`[静态] App.tsx 只有 ${n} 处 PanelBoundary，少于已知的 7 个挂载点`);
-  if (!fails.some((f) => f.startsWith("[静态]"))) console.log(`     ✓ App.tsx ${n} 处 + SplitArea.tsx 四个面板，入口都包上了`);
+  if (!fails.some((f) => f.startsWith("[静态]"))) console.log(`     ✓ App.tsx ${n} 处 + Chat.tsx 两个面板，入口都包上了`);
 }
 
 // —— 常驻框架件：标题栏 / 侧栏 / 状态条 ——

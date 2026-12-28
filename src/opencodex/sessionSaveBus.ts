@@ -78,8 +78,13 @@ export function hasDraft(sid: string) {
 }
 
 export function beginWorkspaceUpdate() {
-  if (updating || [...saveSlots.values()].some(s => s.busy || s.closing && !s.archiving || s.seq > s.persistedSeq) ||
+  if (updating || [...saveSlots.values()].some(s => s.busy || s.closing || s.seq > s.persistedSeq) ||
       [...uiStates.values()].some(s => s.draft || s.panelDraft)) return false;
+  try {
+    for (let i = 0; i < sessionStorage.length; i++) {
+      if (sessionStorage.key(i)?.startsWith("uking.repair-draft.")) return false;
+    }
+  } catch { /* in-memory drafts checked above */ }
   updating = true;
   return true;
 }
@@ -202,6 +207,9 @@ function dropPanelUiStates(sid: string): void {
 
 /** 仅清理 LRU 内存态（保留 archiving 栅栏，直到组件彻底卸载/会话恢复或销毁）。 */
 export function clearSessionUiState(sid: string): void {
+  const slot = saveSlots.get(sid);
+  if (slot) slot.closing = false; // archive transaction done, keep the write barrier
+
   uiStates.delete(sid);
   dropPanelUiStates(sid);
 }

@@ -18,6 +18,7 @@ const tools = [
   { id: 'grok-build', name: 'Grok Build', installed: true, launch_cmd: 'grok', launch_app: '', config_target: null, kind: 'standalone' },
   { id: 'harness-doctor', name: 'Harness Doctor', installed: true, launch_cmd: 'harness-doctor --target all --no-ports', launch_app: '', config_target: null, kind: 'utility' },
   { id: 'cline', name: 'Cline CLI', installed: true, launch_cmd: 'cline', launch_app: '', config_target: null, kind: 'standalone' },
+  ...['pi','codex','antigravity-cli'].map(id => ({ id, name:id, installed:false, launch_cmd:id, launch_app:'', config_target:null, kind:'standalone' })),
   ...['clawx'].map(id => ({ id, name: id, installed: false, launch_cmd: '', launch_app: id, config_target: null, kind: 'standalone' })),
 ].map(t => ({ action: 'install', target: '', ...t, launch_mode: t.launch_app ? 'gui_app' : 'embedded_pty', hidden: false, summary: t.name }));
 const browser = await chromium.launch();
@@ -39,6 +40,7 @@ try {
     const invoke = async (cmd, args) => {
       window.testCalls.push({ cmd, args });
       switch (cmd) {
+        case 'list_tasks': return [];
         case 'list_tools': return tools;
         case 'get_env': return { platform: 'windows', home_dir: 'C:/Users/demo', running_from_local: true, opened_dir: null };
         case 'get_driver_status': return driver;
@@ -117,13 +119,16 @@ try {
   await page.getByTestId('toolhub-config-guide').click();
   await page.waitForFunction(() => window.testCalls.some(c => c.args?.url === 'https://mimo.mi.com/docs/zh-CN/tokenplan/integration/mimo-code'));
   await page.getByTestId('toolhub-batch-toggle').click();
-  await tile('mimo-code').click(); await tile('codebuddy-code').click(); await tile('qoder-cn').click();
+  // Obsolete identifiers may still have guide links, but must not enter the install queue.
+  assert.ok(await tile('mimo-code').isDisabled());
+  const batch = ['pi','codex','antigravity-cli'];
+  for (const id of batch) await tile(id).click();
   await page.getByTestId('toolhub-batch-install').click();
   await page.getByText('所选软件安装流程已结束。', { exact: false }).waitFor();
   const calls = await page.evaluate(() => window.testCalls);
-  assert.deepEqual(calls.filter(c => c.cmd === 'install_tool').map(c => c.args.toolId), ['mimo-code', 'codebuddy-code', 'qoder-cn']);
+  assert.deepEqual(calls.filter(c => c.cmd === 'install_tool').map(c => c.args.toolId), batch);
   assert.equal(calls.filter(c => c.cmd === 'apply_provider').length, 0, 'Batch install must preserve existing providers');
-  assert.ok(await page.evaluate(() => window.testTools.find(tool => tool.id === 'mimo-code')?.installed), 'MiMo must be detected after installation');
+  assert.ok(await page.evaluate(ids => ids.every(id => window.testTools.find(tool => tool.id === id)?.installed), batch), 'Installed tools detected');
   mkdirSync('shots/manager-check', { recursive: true });
   await page.screenshot({ path: 'shots/manager-check/install-result.png' });
   await page.goto(url + '?pane=terminal', { waitUntil: 'domcontentloaded' });
@@ -131,7 +136,7 @@ try {
   const pty = await page.evaluate(() => window.testCalls.filter(c => c.cmd === 'term_open'));
   assert.ok(pty.some(c => c.args.cwd === folder && c.args.initialCmd === 'hermes'), 'Terminal window must pass cwd and initial command to native PTY');
   assert.equal(errors.length, 0, errors.join('\n'));
-  console.log('PASS: restored installed agents visible, MiMo detected after install, official sign-in label, Hermes folder launch, desktop launch, ordered batch install, preserved config, terminal cwd and initial command');
+  console.log('PASS: restored installed agents visible, supported tools detected after install, official sign-in label, Hermes folder launch, desktop launch, ordered batch install, preserved config, terminal cwd and initial command');
 } catch (error) {
   console.error('UI errors:', errors);
   console.error((await page?.textContent('body').catch(() => '') || '').slice(0, 1400));

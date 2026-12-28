@@ -30,7 +30,7 @@ import { useI18n } from "../i18n";
  */
 const KEEP_ALIVE_MAX = 6;
 
-export function UWorkspace({ visible = true, onToast, pendingChatPrompt, onConsumedChat, onInstallClaude, onRecharge, paneMode }: {
+export function UWorkspace({ visible = true, onToast, pendingChatPrompt, onConsumedChat, onInstallClaude, onRecharge }: {
   /** 工作台 tab 当前是否可见（display 保活时切回要通知子面板刷新就绪状态） */
   visible?: boolean;
   onToast?: (m: string) => void;
@@ -39,12 +39,10 @@ export function UWorkspace({ visible = true, onToast, pendingChatPrompt, onConsu
   onConsumedChat?: () => void;
   onInstallClaude?: () => void;
   onRecharge?: () => void;
-  /** 侧栏两个入口共用同一个 UWorkspace 实例时，决定每个 Chat 默认停在对话态还是终端态。 */
-  paneMode?: "chat" | "cli";
 }) {
   const { t: tr } = useI18n();
   const { state, addSession, setTaskStatus, renameTask, retryLoad } = useWorkbench();
-  // LRU 已访问会话 id 列表（队头最新）；只挂载「最近访问的 KEEP_ALIVE_MAX 个 ∪ 正在跑任务的 ∪ 锁定保活（开过终端或有待落盘消息）的」。
+  // LRU 已访问会话 id 列表（队头最新）；只挂载「最近访问的 KEEP_ALIVE_MAX 个 ∪ 正在跑任务的 ∪ 锁定保活（有在用终端或待落盘消息）的」。
   const [recentIds, setRecentIds] = useState<string[]>([]);
   const [pinnedIds, setPinnedIds] = useState<Set<string>>(() => new Set());
   const setPinned = (id: string, pin: boolean) => {
@@ -120,7 +118,6 @@ export function UWorkspace({ visible = true, onToast, pendingChatPrompt, onConsu
                     会话是 display 保活的 —— 你在看会话 A 时 B 照样在跑。 */}
                 {/* 🔴 常驻挂载的会话不该有导航权：不往 Chat 传任何「跳去别的页」的回调。 */}
                 <Chat sessionId={t.id} initialWorkspace={t.tool === "uking" ? "" : t.dir} isActive={visible && isActive} onToast={onToast} onInstallClaude={onInstallClaude} onRecharge={onRecharge} taskName={t.name}
-                  paneMode={paneMode}
                   onKeepAliveChange={(pin) => setPinned(t.id, pin)}
                   onStatus={(s) => setTaskStatus(t.id, s)}
                   /* 自动命名接线：Chat 首条消息会调 onTitle 当会话标题；只改首条，用户手动改过的不覆盖。 */

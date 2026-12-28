@@ -563,8 +563,8 @@ export function ChatPanel({
   const isClosingRef = useRef(isClosing);
   isClosingRef.current = isClosing;
   useEffect(() => {
-    onBusyChangeRef.current?.(busy || describing || preparing || dirty);
-  }, [busy, describing, preparing, dirty]);
+    onBusyChangeRef.current?.(busy || describing || preparing || dirty || pendingImages.length > 0);
+  }, [busy, describing, preparing, dirty, pendingImages.length]);
   useEffect(() => () => {
     onBusyChangeRef.current?.(false);
   }, []);

@@ -1,5 +1,13 @@
 /** 英文覆盖字典 · OpenCodex / U-Workspace 工作台（opencodex/*）。 */
 export const workbench: Record<string, string> = {
+  "贴到输入行": "Paste into input",
+  "显示更早的 {n} 条记录": "Show {n} earlier entries",
+  "核对终端输入": "Review terminal input",
+  "原终端已变化，请重新选择。": "The terminal has changed. Select it again.",
+  "请移除控制字符。": "Remove control characters first.",
+  "多行内容可能立即执行，请逐行核对。": "Multiple lines can run immediately. Check each line.",
+  "确认发送多行到终端": "Send multiple lines to terminal",
+  "只贴到输入行，不回车": "Paste without pressing Enter",
   "旧记录尚未迁移，请先打开会话核对。": "Open the session and verify the old history before archiving.",
   "旧维护记录（只读）": "Previous maintenance chats (read-only)",
   "未找到旧维护记录": "Previous maintenance chat not found",

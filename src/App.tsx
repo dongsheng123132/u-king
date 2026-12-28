@@ -1125,7 +1125,6 @@ export function App() {
                   onConsumedChat={() => setPendingChatPrompt(null)}
                   onInstallClaude={startInstallAll}
                   onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)}
-                  paneMode="chat"
                 />
               </div>
             </div>
