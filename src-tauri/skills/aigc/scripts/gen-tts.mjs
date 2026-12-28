@@ -9,7 +9,7 @@
 //   node scripts/gen-tts.mjs --list-voices --json
 //   echo "很长的旁白…" | node scripts/gen-tts.mjs --out narration.mp3
 import { BASE, curlResult, resolveKey } from "./xiapan-http.mjs";
-import { apiError, billableChars, DEFAULT_SPEECH as DEFAULT_MODEL, SPEECH_RATES } from "./xiapan-api.mjs";
+import { apiError, billableChars, DEFAULT_SPEECH as DEFAULT_MODEL, SPEECH_RATES, VOICE_ALIASES, speechVoice } from "./xiapan-api.mjs";
 import { saveMedia } from "./xiapan-files.mjs";
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, statSync, mkdtempSync, rmSync, mkdirSync } from "node:fs";
@@ -17,15 +17,8 @@ import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 
 const SPEECH_URL = BASE + "/v1/audio/speech";
-const DEFAULT_VOICE = "female-tianmei";
 const MAX_BILLABLE_CHARS = 5000;
 const GEN_TIMEOUT_MS = 180000;
-
-// 兼容旧 gen-reel / 旧脚本调用。未识别音色一律回落到已生产验证的女声。
-const VOICE_ALIASES = { Cherry: "female-tianmei", Marcus: "male-qn-qingse" };
-const VERIFIED_VOICES = ["female-tianmei", "male-qn-qingse"];
-// MiniMax 官方音色名；除上面两项外尚未在本通道逐一验过，不能向调用方承诺可用。
-const UNVERIFIED_OFFICIAL_VOICES = ["female-shaonv", "female-yujie", "female-chengshu", "female-mengwa", "male-qn-jingying", "male-qn-badao", "male-qn-daxuesheng"];
 
 const BOOL = new Set(["json", "quiet", "dry-run", "help", "list-voices"]);
 function parseArgs(argv) {
@@ -33,6 +26,8 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith("--")) {
+      const inline = /^--(voice|model)=(.*)$/s.exec(a);
+      if (inline) { out[inline[1]] = inline[2]; continue; }
       const k = a.slice(2);
       if (k === "text") {
         if (i + 1 >= argv.length || argv[i + 1].startsWith("--")) fail("请在 --text 后填写正文，或通过标准输入传入。", 2);
@@ -45,11 +40,10 @@ function parseArgs(argv) {
   return out;
 }
 
-let QUIET = false, JSONMODE = false;
-function logE(...m) { if (!QUIET) process.stderr.write(m.join(" ") + "\n"); }
+let JSONMODE = false;
 function done(obj, code = 0) {
   if (JSONMODE) process.stdout.write(JSON.stringify(obj) + "\n");
-  else if (obj.ok) process.stdout.write((obj.file || obj.voices?.join(" ") || "") + "\n");
+  else if (obj.ok) process.stdout.write((obj.file || obj.voices?.join("\n") || "") + "\n");
   else process.stderr.write("错误：" + (obj.error || "未知") + "\n");
   process.exit(code);
 }
@@ -125,14 +119,15 @@ function synthesize({ key, model, input, voice, out }) {
 function main() {
   JSONMODE = process.argv.includes("--json");
   const args = parseArgs(process.argv.slice(2));
-  QUIET = !!args.quiet; JSONMODE = !!args.json;
+  JSONMODE = !!args.json;
   if (args.help || process.argv.includes("-h")) { console.log("node gen-tts.mjs --text <文字> [--voice <音色>] [--model minimax-speech-2.8-turbo|minimax-speech-2.8-hd] [--dry-run] [--json]"); return; }
   const model = args.model ?? DEFAULT_MODEL;
   if (typeof model !== "string" || !model.trim()) fail("请指定配音模型。", 2);
   if (args["list-voices"]) {
-    done({ ok: true, model, voices: VERIFIED_VOICES,
-      aliases: VOICE_ALIASES, unverified_official_voices: UNVERIFIED_OFFICIAL_VOICES });
+    done({ ok: true, model, voices: Object.values(VOICE_ALIASES), aliases: VOICE_ALIASES });
   }
+  const voice = speechVoice(args.voice === undefined ? "Cherry" : args.voice);
+  if (!voice) fail("音色无效，请用 --list-voices 查看支持的音色。", 2);
 
   let text = typeof args.text === "string" ? args.text : typeof args.input === "string" ? args.input : args._.join(" ");
   if ((!text || !text.trim()) && !process.stdin.isTTY) {
@@ -145,12 +140,9 @@ function main() {
     fail(`文本计费字符超限（${charged} > ${MAX_BILLABLE_CHARS}；汉字按 2、其他按 1 计）`, 2);
 
   if (args["dry-run"]) { console.log(JSON.stringify({ ok: true, dry_run: true, kind: "tts", billable_chars: charged,
-    model, estimate_cny: Object.hasOwn(SPEECH_RATES, model) ? charged * SPEECH_RATES[model] / 100000 : null })); return; }
+    model, voice, estimate_cny: Object.hasOwn(SPEECH_RATES, model) ? charged * SPEECH_RATES[model] / 100000 : null })); return; }
   const key = resolveKey(args);
   if (!hasCurl()) fail("语音合成需要系统 curl（Win10+ 自带）。装好 curl 后重试。", 1);
-  const requestedVoice = (typeof args.voice === "string" && args.voice) || DEFAULT_VOICE;
-  const voice = VOICE_ALIASES[requestedVoice] || (VERIFIED_VOICES.includes(requestedVoice) ? requestedVoice : DEFAULT_VOICE);
-  if (voice !== requestedVoice) logE(`音色 ${requestedVoice} 未验证或为旧名，已映射/回退为 ${voice}`);
   const target = normalizeOut((typeof args.out === "string" && args.out) || `./uking-tts-${Date.now()}.mp3`);
 
   const t0 = Date.now();

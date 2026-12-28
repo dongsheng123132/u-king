@@ -48,6 +48,20 @@ export function estimateCost(model, durationSec, resolution) {
 export const DEFAULT_SPEECH = "minimax-speech-2.8-turbo";
 export const SPEECH_RATES = Object.freeze({ [DEFAULT_SPEECH]: 20, "minimax-speech-2.8-hd": 35 });
 
+// Keep the legacy names and the exact case and internal spaces required by TokenHub.
+export const VOICE_ALIASES = Object.freeze({
+  Cherry: "female-tianmei",
+  Marcus: "male-qn-qingse",
+  Gentleman: "Chinese (Mandarin)_Gentleman",
+  LittleGirl: "lovely_girl",
+});
+
+export function speechVoice(name) {
+  if (typeof name !== "string") return null;
+  if (Object.hasOwn(VOICE_ALIASES, name)) return VOICE_ALIASES[name];
+  return Object.values(VOICE_ALIASES).includes(name) ? name : null;
+}
+
 export function billableChars(text) {
   let count = 0;
   for (const ch of text) count += /\p{Script=Han}/u.test(ch) ? 2 : 1;

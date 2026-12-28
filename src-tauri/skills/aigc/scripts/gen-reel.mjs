@@ -36,7 +36,7 @@
 //    是把确定的事变回不确定。gen-asr 的位置是「转写别人给的音视频」，不是这里。
 import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, statSync, mkdirSync, mkdtempSync, rmSync, appendFileSync, existsSync } from "node:fs";
-import { billableChars, DEFAULT_SPEECH, SPEECH_RATES } from "./xiapan-api.mjs";
+import { billableChars, DEFAULT_SPEECH, SPEECH_RATES, speechVoice } from "./xiapan-api.mjs";
 import { camera, captions, comicAss, measureSpeech, weather, writeRain } from "./reel-finish.mjs";
 import { assetStore } from "./reel-assets.mjs";
 import { publish, validMedia } from "./xiapan-files.mjs";
@@ -63,6 +63,8 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith("--")) {
+      const inline = /^--(voice|speech-model)=(.*)$/s.exec(a);
+      if (inline) { out[inline[1]] = inline[2]; continue; }
       const k = a.slice(2);
       if (BOOL.has(k)) { out[k] = true; continue; }
       const v = i + 1 < argv.length && !argv[i + 1].startsWith("--") ? argv[++i] : true;
@@ -236,7 +238,8 @@ async function main() {
   const quality = (typeof args.quality === "string" && args.quality) || cfg.quality || "high";
   const globalRef = (typeof args.ref === "string" && args.ref) || cfg.ref || "";
   const narration = (typeof args.narration === "string" && args.narration) || cfg.narration || "";
-  const voice = (typeof args.voice === "string" && args.voice) || cfg.voice || "Cherry";
+  const voice = args.voice ?? (cfg.voice === undefined ? "Cherry" : cfg.voice);
+  if (!speechVoice(voice)) fail("音色无效，请用 gen-tts.mjs --list-voices 查看支持的音色。", 2);
   // --bgm 是既有的本地音频入口；--bgm-prompt 新增为一键生成入口。
   let bgm = (typeof args.bgm === "string" && args.bgm) || cfg.bgm || "";
   const bgmPrompt = (typeof args["bgm-prompt"] === "string" && args["bgm-prompt"]) || cfg.bgm_prompt || "";
@@ -291,7 +294,8 @@ async function main() {
       const role = characters[name];
       if (typeof name !== "string" || !Object.hasOwn(characters, name) || !role || typeof role !== "object")
         fail(label + "用到未定义的角色，请补充角色表。", 2);
-      if (role.voice) checkArgument(role.voice, label + "音色");
+      if (role.voice !== undefined && !speechVoice(role.voice))
+        fail(label + "角色音色无效，请检查角色表。", 2);
       if (role.ref) { checkArgument(role.ref, label + "参考图"); references.add(role.ref); }
     }
     const sec = Number(s.duration ?? baseDuration);

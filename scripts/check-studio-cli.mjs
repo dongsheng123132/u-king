@@ -67,6 +67,11 @@ if (url.pathname === '/v1/audio/speech') {
   const hd = "minimax-speech-2.8-hd";
   const voiceHD = { ...voice, speech_model:hd };
   const comicHD = { ...comic, speech_model:hd };
+  for (const id of ["Gentleman","LittleGirl"]) {
+    assert.equal(run("plan",{...voice,voice:id}).voice,id);
+    assert.equal(run("plan",{...comic,voice:id}).voice,id);
+  }
+  run("plan",{...voice,voice:"unknown"},false,"invalid_input");
   assert.deepEqual(run("plan",voice).estimate_cny,[0.0008,0.0008]);
   assert.deepEqual(run("plan",voiceHD).estimate_cny,[0.0014,0.0014]);
   assert.equal(run("plan",voice).billable_chars,4);

@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Clapperboard, FolderOpen, Loader2, Mic, Play, Sparkles, Wallet } from "lucide-react";
-import { ACTION, createTauriActionClient } from "../generated/action-client";
+import { ACTION, createTauriActionClient, type ActionInputMap } from "../generated/action-client";
 import { useI18n } from "../i18n";
 import { askConfirm } from "../lib/confirm";
 
@@ -9,7 +9,7 @@ const call = createTauriActionClient(invoke, { surface: "desktop" });
 type Kind = "tts" | "reel";
 type Plan = { ready: boolean; blockers?: string[]; estimate_cny: number[]; billable_chars: number; shots?: number; video_count?: number };
 type Draft = {
-  text: string; voice: "Cherry" | "Marcus"; mode: "still" | "video"; ratio: "9:16" | "16:9";
+  text: string; voice: NonNullable<ActionInputMap["runtime.creator.plan"]["voice"]>; mode: "still" | "video"; ratio: "9:16" | "16:9";
   speech_model: "minimax-speech-2.8-turbo" | "minimax-speech-2.8-hd"; ambience: "auto" | "off";
   phase: string; error: string; plan?: Plan; file?: string; original?: string; reused?: boolean;
 };
@@ -43,7 +43,11 @@ export default function Studio({ kind, onToast, onRecharge }: {
     : plan.video_count
       ? t("{n} 张插画 · {m} 段云端视频 · 含配音和字幕", { n: plan.shots!, m: plan.video_count })
       : t("{n} 镜漫画 · 本机运镜 · 配音字幕 MP4", { n: plan.shots! });
-  const quality = speech_model === "minimax-speech-2.8-hd" ? t("高清音质 HD") : t("标准音质");
+  const voices: Record<Draft["voice"], string> = {
+    Cherry: t("甜美女声"), Marcus: t("清朗男声"), Gentleman: t("温润男声"), LittleGirl: t("灵动童声"),
+  };
+  const hd = speech_model === "minimax-speech-2.8-hd";
+  const quality = hd ? t("高清音质 HD") : t("标准音质");
   const price = t("预计 {price}，按虾盘云实际账单结算。", { price: estimate });
 
   async function run(task: "plan" | "script" | "submit" | "install") {
@@ -72,7 +76,7 @@ export default function Studio({ kind, onToast, onRecharge }: {
         if (!res.ok) throw new Error(res.error.message);
         edit({ text: String(res.result.text), original: text });
       } else {
-        if (!plan?.ready || !await askConfirm([summary, quality, price, t("将提交所填内容，已完成的相同素材会优先复用。")].join("\n"), t("确认付费生成？"))) return;
+        if (!plan?.ready || !await askConfirm([summary, voices[voice] + " · " + quality, price, t("将提交所填内容，已完成的相同素材会优先复用。")].join("\n"), t("确认付费生成？"))) return;
         update(kind, { phase: comic ? "正在制作漫剧，可切换页面，请勿退出应用。" : "正在合成配音…" });
         const res = await call(comic ? ACTION.RUNTIME_CREATOR_REEL_SUBMIT : ACTION.RUNTIME_CREATOR_TTS_SUBMIT, input, { confirmed: true });
         if (!res.ok) throw new Error(res.error.message);
@@ -116,19 +120,27 @@ export default function Studio({ kind, onToast, onRecharge }: {
             </select>
           </>}
           <select className={field} aria-label={t("音色")} disabled={busy} value={voice} onChange={e => edit({ voice: e.target.value as Draft["voice"] })}>
-            <option value="Cherry">{t("甜美女声")}</option><option value="Marcus">{t("清朗男声")}</option>
+            {Object.entries(voices).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
-          <select className={field} aria-label={t("配音音质")} disabled={busy} value={speech_model}
-            onChange={e => edit({ speech_model: e.target.value as Draft["speech_model"] })}>
-            <option value="minimax-speech-2.8-turbo">{t("标准音质")}</option>
-            <option value="minimax-speech-2.8-hd">{t("高清音质 HD")}</option>
-          </select>
-          {comic && <label className="flex items-center gap-1.5 px-1 text-[13px] text-ink-2">
-            <input type="checkbox" className="accent-accent" disabled={busy} checked={ambience === "auto"}
-              onChange={e => edit({ ambience: e.target.checked ? "auto" : "off" })} />
-            {t("自动环境声")}
-          </label>}
+          {voice === "LittleGirl" && <span className="self-center text-xs text-ink-2">{t("童声语速较慢，适合短台词。")}</span>}
         </div>
+        <details key={kind} className="group/advanced text-[13px] text-ink-2">
+          <summary data-testid="studio-advanced" className="w-fit cursor-pointer hover:text-ink-0">
+            {t("高级设置")}{hd && <span className="ml-2 font-medium text-accent group-open/advanced:hidden">{t("高清音质 HD")}</span>}
+          </summary>
+          <div className="mt-2 flex flex-wrap items-center gap-3">
+            <select className={field} aria-label={t("配音音质")} disabled={busy} value={speech_model}
+              onChange={e => edit({ speech_model: e.target.value as Draft["speech_model"] })}>
+              <option value="minimax-speech-2.8-turbo">{t("标准音质")}</option>
+              <option value="minimax-speech-2.8-hd">{t("高清音质 HD · 费用较高")}</option>
+            </select>
+            {comic && <label className="flex items-center gap-1.5">
+              <input type="checkbox" className="accent-accent" disabled={busy} checked={ambience === "auto"}
+                onChange={e => edit({ ambience: e.target.checked ? "auto" : "off" })} />
+              {t("自动环境声")}
+            </label>}
+          </div>
+        </details>
         <div className="flex flex-wrap items-center gap-3 border-t border-white/[0.08] pt-4">
           <div className="mr-auto flex-1 min-w-[170px] text-[13px] leading-6 text-ink-2">
             {plan ? <><p>{summary} · {quality}</p><strong className="text-ink-0">{price}</strong></> :

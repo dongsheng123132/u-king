@@ -156,3 +156,24 @@ test("HD voice preview and synthesis use the same model", t => {
   assert.equal(run("ok", ["--model", model]).model, model);
   assert.deepEqual(posts().map(p => p.model), [model]);
 });
+
+test("story voices resolve exactly and unsupported voices stop before spending", t => {
+  const { run, posts } = fixture(t, "tts");
+  const aliases = { Cherry:"female-tianmei", Marcus:"male-qn-qingse", Gentleman:"Chinese (Mandarin)_Gentleman", LittleGirl:"lovely_girl" };
+  assert.deepEqual(run("ok", ["--list-voices"]).aliases, aliases);
+  for (const invalid of ["unknown", "toString", "cute_boy", ""]) {
+    run("ok", ["--voice", invalid], false);
+    run("ok", ["--voice", invalid, "--dry-run"], false);
+  }
+  run("ok", ["--voice"], false);
+  run("ok", ["--voice=unknown"], false);
+  assert.equal(run("ok", ["--voice=Gentleman", "--dry-run"]).voice, aliases.Gentleman);
+  assert.deepEqual(posts(), []);
+  for (const [name,id] of Object.entries(aliases)) {
+    assert.equal(run("ok", ["--voice",name,"--dry-run"]).voice,id);
+    assert.equal(run("ok", ["--voice",id,"--dry-run"]).voice,id);
+    assert.equal(run("ok", ["--voice",name]).voice,id);
+    assert.equal(posts().at(-1).voice,id);
+  }
+  assert.equal(posts().length,4);
+});
