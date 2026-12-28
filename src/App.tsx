@@ -34,7 +34,8 @@ import {
   Trash2,
   Wand2,
 } from "lucide-react";
-import { Wizard } from "./Wizard";
+import type { SubTab } from "./Create";
+import { Wizard, TOOL_NAMES } from "./Wizard";
 // 工作台：U-Chat（Claude Code / 内置轻助手自动兜底）+ 终端 + 会话列表。
 // 维护助手（MaintenanceAssistant）已合并进工作台（装机/故障交接统一新开内置轻助手会话），不再保留双套聊天框。
 import { UWorkspace } from "./opencodex/UWorkspace";
@@ -195,7 +196,13 @@ export function App() {
   const [tab, setTab] = useState<TabId>("toolhub");
   const [detectingTools, setDetectingTools] = useState(true);
   // 「AI 创作」深链定位到对应工具。
-  const [createInitialSub, setCreateInitialSub] = useState<"draw" | "music" | "video" | "qrmerge" | "skillpack">("draw");
+  const [createInitialSub, setCreateInitialSub] = useState<SubTab>(() => {
+    try {
+      const last = localStorage.getItem("uking.studio.last");
+      if (last === "reel" || last === "tts") return last;
+    } catch { /* Storage unavailable. */ }
+    return "draw";
+  });
   // 旧 tab id 安全回退：外部 route_tab、书签、残留深链喂旧 id 时统一落到仍存在的页。
   // 旧 chat/termwb/maintenance 统一落工作台；localllm 落 AI 设置；draw/video/qrmerge 是 AI 创作的子页。
   useEffect(() => {
@@ -700,23 +707,22 @@ export function App() {
   };
 
   const openTool = async (t: ToolInfo, force = false) => {
+    // Stale cards and the launch fallback must never restart a retired installer.
+    if (RETIRED_INSTALLS.has(t.id) && !(t.id === "clawx" && t.installed && force)) {
+      flash(tr("此工具已停止提供新安装。请刷新工具列表。"));
+      return;
+    }
     if (t.id === "clawx") {
       if (clawxProgress) return;
       if (force && !await askConfirm(tr("确定重装 / 修复 ClawX 吗？会关闭正在运行的 ClawX，并重新下载约 400MB 安装包，期间请勿关闭。"))) return;
-      // ① 先「检测一次」：点击时拿一份最新探测结果，已装就直接打开 app —— 绝不因 state 旧了
-      //    就盲目重下 390MB 重装（客户实测：明明装了 ClawX，却又被装一遍）。
+      // Only explicit repairs of detected installations remain available.
       setClawxProgress("正在检测 ClawX…");
       const fresh = await refresh().catch(() => null);
-      const cur = fresh?.find((x) => x.id === "clawx");
-      if (!force && cur?.installed) {
+      if (!fresh?.some(x => x.id === "clawx" && x.installed)) {
         setClawxProgress(null);
-        flash(tr("已检测到 ClawX，正在打开…"));
-        launchClawxSoft(cur);
+        flash(tr("此工具已停止提供新安装。请刷新工具列表。"));
         return;
       }
-      // ② 确认没装才下载 + 静默安装（NSIS /S）。装完**不再自动接虾盘云**——用户主动装 ClawX
-      // 不等于同意切驱动；装完 refresh 后 setupState.clawx_needs_xiapan 会触发顶部提示条，
-      // 引导用户「自己点」接入（cc-switch 哲学，绝不静默改用户配置）。
       // 监听后端进度事件，实时显示「正在下载 12 MB / 安装中…」，不让人以为卡死。
       setClawxProgress("开始下载 ClawX（约 400 MB）…");
       let un: (() => void) | undefined;
@@ -1264,6 +1270,7 @@ export function App() {
                 onToast={flash}
                 onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)}
                 initialSub={createInitialSub}
+                onSelect={setCreateInitialSub}
                 skills={
                   <div className="space-y-6">
                     <SkillPack deviceKey={deviceKey} onToast={flash} onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)} />
@@ -1274,7 +1281,7 @@ export function App() {
               />
             ) : tab === "manage" ? (
               <Manager
-                onGoCodex={() => setTab("codex")}
+                onGoCodex={tools.some(tool => tool.id === "codex-app" && tool.installed) ? () => setTab("codex") : undefined}
                 onGoPage={(tb) => setTab(tb as TabId)}
                 onDeviceKeyChange={setDeviceKey}
                 onRecharge={(url) => openRechargeAndWatch(url)}
@@ -2610,7 +2617,7 @@ function MyAI({
                           <RefreshCw size={12} /> {tr("重装 / 修复")}
                         </button>
                       )}
-                      {t.action === "install" && t.launch_app !== "dsh-desktop" && (
+                      {t.action === "install" && TOOL_NAMES[t.id] && t.launch_app !== "dsh-desktop" && (
                         <button
                           onClick={() => onOpen(t)}
                           className="col-start-1 row-start-2 w-full inline-flex items-center justify-center gap-1 px-2.5 h-8 rounded-lg border border-white/[0.10] text-[12px] text-ink-2 hover:text-accent hover:bg-bg-2 transition-colors"

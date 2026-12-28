@@ -554,6 +554,9 @@ export function Manager({
   // 虾盘云卡片选中的模型（未动过则跟随当前生效/预设默认）
   const [modelSel, setModelSel] = useState<Record<string, string>>({});
   // 当前选中的工具 Tab（cc-switch 式：一次只看一个工具的 provider 列表）
+  // Keep existing ClawX configurations accessible even if the app is off this machine.
+  const showClawx = realInstalled(tools, "clawx") === true || toolInstalledOf(driver, "clawx") || !!driver?.active?.clawx;
+  const visibleToolTabs = TOOL_TABS.filter(tab => tab.target !== "clawx" || showClawx);
   const [activeTab, setActiveTab] = useState<string>("claude");
   // cc-switch 式：点行=选中(高亮)，点「启用」才真切。null=未选中任何
   const [selected, setSelected] = useState<string | null>(null);
@@ -1268,7 +1271,7 @@ export function Manager({
    */
   async function removeProvider(p: ProviderPreset) {
     const here = TOOL_LABELS[activeTab] ?? activeTab;
-    const others = TOOL_TABS.filter((x) => x.target !== activeTab).map((x) => x.label).join(" / ");
+    const others = visibleToolTabs.filter((x) => x.target !== activeTab).map((x) => x.label).join(" / ");
     const inUseHere = toolActiveOf(driver, activeTab) === p.id;
     const lines = [
       t("把「{name}」从 {tool} 的列表里移除？", { name: p.name, tool: here }),
@@ -1569,7 +1572,7 @@ export function Manager({
           ["providers", t("供应商库"), t("增删改各家 API，所有 AI 共用一份"), KeyRound],
           ["account", t("账号 · 充值"), t("余额 · 充值 · 内置 Key · 一键配好"), Wallet],
           ["usage", t("用量账单"), t("钱花在哪了"), BarChart3],
-          ["advanced", t("高级"), t("桌面 App / Codex 专区"), Settings],
+          ["advanced", t("高级"), onGoCodex ? t("桌面 App / Codex 专区") : t("工具状态"), Settings],
         ] as const).map(([id, label, hint, Icon]) => (
           <button
             key={id}
@@ -1869,7 +1872,7 @@ export function Manager({
         <div className="grid gap-4 lg:grid-cols-[minmax(210px,250px)_minmax(0,1fr)] items-start">
           {/* ① 左栏：装 */}
           <div className="grid grid-cols-2 lg:grid-cols-1 gap-2.5">
-          {TOOL_TABS.map((tab) => {
+          {visibleToolTabs.map((tab) => {
             const on = activeTab === tab.target;
             const inst = toolInstalledOf(driver, tab.target);
             const sm = toolSummary(tab.target);
@@ -2495,7 +2498,7 @@ export function Manager({
         <summary className="flex items-center gap-2 px-4 py-3 cursor-pointer select-none list-none text-[13px] font-medium text-ink-1 hover:bg-white/[0.02]">
           <Settings size={14} className="text-accent" />
           {t("更多设置")}
-          <span className="text-[10.5px] text-ink-4 font-normal">{t("桌面 App · Codex 专区")}</span>
+          <span className="text-[10.5px] text-ink-4 font-normal">{onGoCodex ? t("桌面 App · Codex 专区") : t("工具状态")}</span>
           <ChevronDown size={15} className="ml-auto text-ink-4 transition-transform group-open:rotate-180" />
         </summary>
         <div className="px-4 pb-4 pt-1 space-y-5">
@@ -2506,14 +2509,14 @@ export function Manager({
       {(
         <section className="rounded-card border border-white/[0.08] bg-bg-1/60 px-5 py-4 shadow-card">
           <div className="flex items-center justify-between gap-2 mb-3">
-            <h3 className="text-[14px] font-semibold text-ink-0">{t("桌面 App（图形版）")}</h3>
-            <span className="text-[10.5px] text-ink-4">{t("ClawX / Hermes 都可在上方 Tab 一键切")}</span>
+            <h3 className="text-[14px] font-semibold text-ink-0">{t("工具状态")}</h3>
+
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {[
               { icon: "clawx", name: "ClawX", installed: !!driver?.clawx_installed, model: driver?.clawx_model, goTab: "clawx" },
               { icon: "hermes", name: "Hermes", installed: !!driver?.hermes_installed, model: driver?.hermes_model, goTab: "hermes" },
-            ].map((app) => (
+            ].filter(app => app.icon !== "clawx" || showClawx).map((app) => (
               <div
                 key={app.icon}
                 className="flex items-center gap-3 rounded-xl border border-white/[0.06] bg-bg-1/60 px-4 py-3 hover:border-white/[0.12] transition-colors"
@@ -2531,7 +2534,7 @@ export function Manager({
                     )}
                   </div>
                   <div className="text-[11px] font-mono text-ink-4 truncate">
-                    {app.installed ? app.model || t("待配置模型") : t("去「我的 AI」安装")}
+                    {app.installed ? app.model || t("待配置模型") : app.icon === "clawx" ? t("保留已有配置") : t("去「我的 AI」安装")}
                   </div>
                 </div>
                 <button

@@ -1655,6 +1655,7 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
             },
             None,
         ),
+        creator::recent_action(),
         creator::plan_action(),
         creator::submit_action(actions::CREATOR_SCRIPT, "Write a comic storyboard", "Spend wallet credit on text only. Returns editable scene | narration lines. No images or videos."),
         creator::submit_action(actions::CREATOR_TTS, "Narrate text", "Spend wallet credit on Xiapan speech. Returns a local MP3."),

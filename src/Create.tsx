@@ -22,7 +22,7 @@ const Music = lazy(() => import("./components/Music").then((m) => ({ default: m.
 const QrMerge = lazy(() => import("./QrMerge").then((m) => ({ default: m.QrMerge })));
 
 /** 与 App.tsx 的 DeviceKey 同构（透传，不加工）。 */
-type SubTab = "draw" | "video" | "reel" | "tts" | "music" | "qrmerge" | "skillpack";
+export type SubTab = "draw" | "video" | "reel" | "tts" | "music" | "qrmerge" | "skillpack";
 
 const SUBS: { id: SubTab; label: string; icon: typeof ImageIcon }[] = [
   { id: "draw", label: "AI 作图", icon: ImageIcon },
@@ -49,6 +49,7 @@ export function Create({
   onRecharge,
   skills,
   initialSub = "draw",
+  onSelect,
 }: {
   deviceKey: DeviceKey | null;
   onToast: (s: string) => void;
@@ -57,17 +58,23 @@ export function Create({
   /** 一进来落在哪个子页。给 U-Workspace 的创作面板用：召唤「AI 视频专家」该直接看到视频页，
    *  不该让人先看见作图再自己点一下 —— 那一步是我们的信息架构漏给用户的。 */
   initialSub?: SubTab;
+  onSelect: (id: SubTab) => void;
 }) {
   const { t } = useI18n();
-  const [sub, setSub] = useState<SubTab>(initialSub);
+  const sub = initialSub;
   // 访问过的子页常驻渲染（display 切换保活）—— 与 App.tsx 的 TUI 保活同一手法
   const [mounted, setMounted] = useState<Set<SubTab>>(new Set([initialSub]));
   const go = (id: SubTab) => {
-    setSub(id);
-    setMounted((s) => (s.has(id) ? s : new Set(s).add(id)));
+    setMounted(prev => prev.has(id) ? prev : new Set(prev).add(id));
+    onSelect(id);
   };
   useEffect(() => {
-    setSub(initialSub);
+    // Remember only the type, never a script, output path or wallet. Do not
+    // restore panels that initiate network polling on the next launch.
+    try {
+      if (initialSub === "reel" || initialSub === "tts") localStorage.setItem("uking.studio.last", initialSub);
+      else localStorage.removeItem("uking.studio.last");
+    } catch { /* In-memory navigation still works. */ }
     setMounted((current) => current.has(initialSub) ? current : new Set(current).add(initialSub));
   }, [initialSub]);
 

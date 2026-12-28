@@ -89,6 +89,8 @@ export const ACTION = {
   RUNTIME_CREATOR_MUSIC_SUBMIT: "runtime.creator.music.submit",
   /** 虾盘云支持漫剧、配音和 AI 分镜。只在本机预览，kind 用 reel、tts 或 script。每行一镜，可写 画面 | 旁白。实际生成请进入 AI 创作。 */
   RUNTIME_CREATOR_PLAN: "runtime.creator.plan",
+  /** List up to eight existing outputs for this OS user from completed local receipts. No prompts, orders or remote calls. */
+  RUNTIME_CREATOR_RECENT: "runtime.creator.recent",
   /** Spend wallet credit on text only. Returns editable scene | narration lines. No images or videos. */
   RUNTIME_CREATOR_REEL_SCRIPT: "runtime.creator.reel.script",
   /** Spend wallet credit on illustration and speech, plus video only in video mode. Returns a complete subtitled MP4. Preview with runtime.creator.plan first. */
@@ -246,6 +248,7 @@ export type ActionInputMap = {
   "runtime.creator.image.retry_download": { expected_state_version?: string; id: number; retry_token: string; };
   "runtime.creator.music.submit": { expected_state_version?: string; prompt?: string; task_id?: string; };
   "runtime.creator.plan": { kind: "reel" | "tts" | "script"; mode?: "still" | "video"; ratio?: "9:16" | "16:9"; text: string; voice?: "Cherry" | "Marcus"; };
+  "runtime.creator.recent": { kind: "reel" | "tts"; };
   "runtime.creator.reel.script": { expected_state_version?: string; kind?: "script"; text: string; };
   "runtime.creator.reel.submit": { expected_state_version?: string; kind?: "reel"; mode?: "still" | "video"; ratio?: "9:16" | "16:9"; text: string; voice?: "Cherry" | "Marcus"; };
   "runtime.creator.tts.submit": { expected_state_version?: string; kind?: "tts"; text: string; voice?: "Cherry" | "Marcus"; };
@@ -346,6 +349,7 @@ export type ActionOutputMap = {
   "runtime.creator.image.retry_download": Record<string, unknown>;
   "runtime.creator.music.submit": Record<string, unknown>;
   "runtime.creator.plan": Record<string, unknown>;
+  "runtime.creator.recent": Record<string, unknown>;
   "runtime.creator.reel.script": Record<string, unknown>;
   "runtime.creator.reel.submit": Record<string, unknown>;
   "runtime.creator.tts.submit": Record<string, unknown>;

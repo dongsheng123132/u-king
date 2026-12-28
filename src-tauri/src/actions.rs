@@ -406,6 +406,7 @@ pub const CREATOR_IMAGE_RETRY_DOWNLOAD: &str = "runtime.creator.image.retry_down
 pub const CREATOR_VIDEO_SUBMIT: &str = "runtime.creator.video.submit";
 /// 同一钱包和请求复用歌曲任务单。结果不明时禁止再次下单。
 pub const CREATOR_MUSIC_SUBMIT: &str = "runtime.creator.music.submit";
+pub const CREATOR_RECENT: &str = "runtime.creator.recent";
 pub const CREATOR_PLAN: &str = "runtime.creator.plan";
 pub const CREATOR_SCRIPT: &str = "runtime.creator.reel.script";
 pub const CREATOR_REEL: &str = "runtime.creator.reel.submit";

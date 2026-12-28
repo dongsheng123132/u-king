@@ -75,6 +75,15 @@ async function check(mode) {
             return { ok: true, api: args.api, latency_ms: 1, reply: mode === "blank" ? " " : "demo" };
           case "action_parity_call": {
             const { action_id, input, confirmed } = args.request;
+            if (action_id === "runtime.creator.plan") {
+              calls.push(["plan", input.kind]);
+              return { ok: true, result: { ready:true, shots:3, video_count:0, billable_chars:64, estimate_cny:[0.1028,0.1028] } };
+            }
+            if (action_id === "runtime.creator.recent") {
+              calls.push(["recent", input.kind]);
+              return { ok: true, result: { items: [{file: "D:/demo/voice-0123456789abcdef.mp3", modified: 1789000000}] } };
+            }
+            if (action_id.startsWith("runtime.creator.")) { calls.push(["unexpected", action_id]); return {ok:true,result:{}}; }
             if (action_id === "runtime.driver.apply") {
               calls.push(["apply", input.provider_id, input.model, input.targets, input.api_key, input.expected_state_version, confirmed]);
               return { ok: true, result: { applied: { codex: "demo" }, state_version: "v2" } };
@@ -98,7 +107,7 @@ async function check(mode) {
   await page.goto("https://fixture.invalid/");
   const click = async id => {
     const target = page.getByTestId("cloud-" + id);
-    if (["music", "video", "cli"].includes(id) && !await target.isVisible()) {
+    if (["music", "video", "cli", "reel", "tts"].includes(id) && !await target.isVisible()) {
       await page.getByTestId("cloud-creative").click();
     }
     await target.click();
@@ -110,6 +119,54 @@ async function check(mode) {
     await page.close();
     console.log("passed", mode);
   };
+  if (mode === "studio") {
+    const snap = async name => {
+      if (process.env.UKING_PREVIEW) await page.screenshot({path:path.join(process.env.UKING_PREVIEW, name + ".png"), animations:"disabled"});
+    };
+    await page.setViewportSize({width:1120,height:760});
+    await page.getByTestId("cloud-creative").click();
+    await snap("create-home");
+    await click("reel");
+    await button("填入示例").waitFor();
+    await snap("first");
+    await button("填入示例").click();
+    const story = await page.locator("#reel").inputValue();
+    assert.equal(story.split("\n").length,3);
+    await button("免费预览费用").click();
+    await button("生成漫剧").waitFor();
+    assert.deepEqual(await calls(), [["plan","reel"]]);
+    await snap("reel");
+    await button("生成漫剧").click();
+    await waitCall("confirm");
+    assert.deepEqual((await calls()).map(row=>row[0]), ["plan","confirm"]);
+    await button("AI 写分镜").click();
+    await page.waitForFunction(()=>window.calls.length===3);
+    assert.equal(await page.locator("#reel").inputValue(),story);
+    await button("我的 AI").click();
+    await click("tts");
+    await page.locator("#tts").fill("unsaved local draft");
+    await page.getByTestId("create-reel").click();
+    assert.equal(await page.locator("#reel").inputValue(),story);
+    await page.getByTestId("create-tts").click();
+    assert.equal(await page.locator("#tts").inputValue(),"unsaved local draft");
+    await page.waitForFunction(()=>localStorage.getItem("uking.studio.last")==="tts");
+    assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)), /unsaved local draft|小猫在雨里/);
+    assert.deepEqual((await calls()).map(row=>row[0]),["plan","confirm","confirm"]);
+    await page.reload();
+    await page.getByTestId("cloud-start").waitFor();
+    await button("AI 创作").click();
+    await page.locator("#tts").waitFor();
+    assert.equal(await page.locator("#tts").inputValue(),"");
+    assert.deepEqual(await calls(),[]);
+    await page.getByTestId("studio-recent").click();
+    await page.getByText("voice-0123456789abcdef.mp3").waitFor();
+    await snap("voice-return");
+    await page.getByTestId("create-reel").click();
+    await page.locator("#reel").waitFor();
+    assert.equal(await page.getByText("voice-0123456789abcdef.mp3").count(),0);
+    expected.push(["recent","tts"]);
+    return finish();
+  }
   if (["deepseek-flash", model, "gemini-4-neon"].includes(mode)) {
     assert.equal(await page.getByTestId("cloud-music").isVisible(), false);
     const visible = await page.getByTestId("cloud-start").evaluate(el => [...el.querySelectorAll("button")].every(b => {
@@ -245,7 +302,7 @@ async function check(mode) {
 
 try {
   const modes = process.argv.slice(2);
-  for (const mode of modes.length ? modes : ["deepseek-flash", model, "gemini-4-neon", "recharge", "blocked", "support", "support-en", "no-node", "music", "video", "cli", "clean", "existing", "byok", "blank", "cancel"]) await check(mode);
+  for (const mode of modes.length ? modes : ["deepseek-flash", model, "gemini-4-neon", "recharge", "blocked", "support", "support-en", "no-node", "studio", "music", "video", "cli", "clean", "existing", "byok", "blank", "cancel"]) await check(mode);
 } finally {
   await browser.close();
 }

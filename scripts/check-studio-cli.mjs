@@ -80,10 +80,13 @@ if (url.pathname === '/v1/audio/speech') {
   assert.match(run("reel.script",{text:"demo"},true).text,/街灯/);
   const audio = run("tts.submit",voice,true);
   assert.equal(run("tts.submit",voice,true).file,audio.file);
+  assert.deepEqual(run("recent",{kind:"tts"}).items.map(item=>item.file),[audio.file]);
+  assert.deepEqual(run("recent",{kind:"reel"}).items,[]);
   for (let i=0;i<2;i++) run("tts.submit",{ ...voice,text:"timeout" },true,true);
   assert.equal(calls().length,3);
   const film = run("reel.submit",comic,true);
   assert.equal(film.duration,10);
+  assert.deepEqual(run("recent",{kind:"reel"}).items.map(item=>item.file),[film.file]);
   assert.equal(film.subtitles,2);
   assert.equal(run("reel.submit",comic,true).reused,true);
   assert.equal(calls().length,7);

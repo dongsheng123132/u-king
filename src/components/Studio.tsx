@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Clapperboard, FolderOpen, Loader2, Mic, Play, Sparkles, Wallet } from "lucide-react";
 import { ACTION, createTauriActionClient } from "../generated/action-client";
@@ -25,6 +25,46 @@ function update(kind: Kind, patch: Partial<Draft>) {
 const button = "inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.10] px-3 h-9 text-[13px] text-ink-1 hover:bg-white/[0.04] disabled:opacity-50";
 const primary = "inline-flex items-center justify-center gap-2 rounded-lg bg-accent px-4 h-10 text-[13px] font-semibold text-white hover:bg-accent-600 disabled:opacity-50";
 const field = "rounded-lg border border-white/[0.10] bg-bg-3 px-3 py-2 text-[13px] text-ink-0";
+
+type RecentFile = { file: string; modified: number };
+
+function RecentWorks({ kind, open }: { kind: Kind; open: (file: string, reveal: boolean) => void }) {
+  const { t, lang } = useI18n();
+  const [items, setItems] = useState<RecentFile[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(false);
+  async function show() {
+    if (loading) return;
+    if (items) { setItems(null); return; }
+    setLoading(true);
+    setError(false);
+    try {
+      const res = await call(ACTION.RUNTIME_CREATOR_RECENT, { kind });
+      if (!res.ok || !Array.isArray(res.result.items)) { setError(true); return; }
+      setItems(res.result.items as RecentFile[]);
+    } catch { setError(true); }
+    finally { setLoading(false); }
+  }
+  return <div className="border-t border-ink-3/15 pt-2 text-xs text-ink-2">
+    <button className="inline-flex items-center gap-1.5 py-1.5 text-accent" disabled={loading}
+      aria-expanded={!!items} data-testid="studio-recent" data-action-id={ACTION.RUNTIME_CREATOR_RECENT} onClick={() => void show()}>
+      <FolderOpen size={15}/>{items ? t("收起本机作品") : t("查看本机最近作品")}
+    </button>
+    {loading && <span role="status">{t("正在检查文件…")}</span>}
+    {error && <span role="alert">{t("无法读取本机作品，请稍后重试。")}</span>}
+    {items && (items.length === 0 ? <p>{t("没有找到已完成的本机作品。")}</p> :
+      <ul>{items.map(item => <li key={item.file} className="flex flex-wrap items-center gap-2 border-t border-ink-3/10 py-2">
+        <div className="min-w-0 flex-1">
+          <p className="font-medium text-ink-1">{kind === "tts" ? t("AI 配音") : t("AI 漫剧")} · {item.modified
+            ? new Date(item.modified * 1000).toLocaleString(lang === "zh" ? "zh-CN" : "en", { dateStyle: "medium", timeStyle: "short" })
+            : t("时间未知")}</p>
+          <p className="mt-1 truncate text-ink-3" title={item.file}>{item.file.split(/[\\/]/).pop()}</p>
+        </div>
+        <button className={button} onClick={() => open(item.file, false)}>{t("播放")}</button>
+        <button className={button} onClick={() => open(item.file, true)}>{t("在文件夹中显示")}</button>
+      </li>)}</ul>)}
+  </div>;
+}
 
 export default function Studio({ kind, onToast, onRecharge }: {
   kind: Kind; onToast: (s: string) => void; onRecharge: () => void;
@@ -81,8 +121,8 @@ export default function Studio({ kind, onToast, onRecharge }: {
       update(kind, { error: (e instanceof Error ? e.message : String(e)).replace(/^invalid_input: /, "") });
     } finally { update(kind, { phase: "" }); }
   }
-  function open(reveal: boolean) {
-    void invoke(reveal ? "reveal_produced_file" : "open_produced_file", { path: file })
+  function open(path: string, reveal: boolean) {
+    void invoke(reveal ? "reveal_produced_file" : "open_produced_file", { path })
       .catch(() => onToast(t("无法打开作品，请检查文件是否仍在本机。")));
   }
   return (
@@ -93,14 +133,15 @@ export default function Studio({ kind, onToast, onRecharge }: {
           <label htmlFor={kind} className="mr-auto font-semibold text-ink-0">{comic ? t("把故事变成漫剧") : t("把文字读成配音")}</label>
           <button className={button} onClick={onRecharge}><Wallet size={14} />{t("充值")}</button>
         </div>
-        <p className="text-[13px] leading-relaxed text-ink-2">{comic ? t("有创意就让 AI 写分镜。已有稿子可直接粘贴，每行一镜，用「画面 | 旁白」分开描述和台词。") : t("输入要朗读的内容，生成可直接使用的 MP3。")}</p>
+        <p className="text-[13px] leading-relaxed text-ink-2">{comic ? t("每行一个镜头。可以只写一句话，也可以用「画面 | 旁白」分开写。") : t("输入要朗读的内容，生成可直接使用的 MP3。")}</p>
+        {!text && <p className="text-xs text-accent">{t("第一次用？点「填入示例」，再点「免费预览费用」。预览不会提交作品。")}</p>}
         <textarea id={kind} value={text} maxLength={6000} rows={comic ? 6 : 5} disabled={busy}
           placeholder={example} onChange={e => edit({ text: e.target.value })}
           className={field + " block w-full resize-y leading-7 placeholder:text-ink-4 focus:border-accent/60 outline-none"} />
         <div className="flex flex-wrap items-center gap-2">
           {!text && <button className={button} disabled={busy} onClick={() => edit({ text: example })}>{t("填入示例")}</button>}
           {comic && <button className={button} disabled={busy || !text.trim()} data-action-id={ACTION.RUNTIME_CREATOR_REEL_SCRIPT}
-            onClick={() => void run("script")}><Sparkles size={14} />{t("AI 写分镜")}</button>}
+            onClick={() => void run("script")}><Sparkles size={14} />{t("AI 写分镜 · 按量计费")}</button>}
           {d.original && <button className={button} disabled={busy} onClick={() => edit({ text: d.original, original: undefined })}>{t("恢复原稿")}</button>}
           <span className="ml-auto text-xs text-ink-3">{text.length} / 6000</span>
         </div>
@@ -134,9 +175,10 @@ export default function Studio({ kind, onToast, onRecharge }: {
         {d.error && <p role="alert" className="break-words text-[13px] text-danger-400">{t(d.error)}</p>}
         {file && <div className="flex flex-wrap items-center gap-2 rounded-lg bg-bg-3 p-3 text-[13px] text-ink-1">
           <div className="min-w-0 flex-1"><div>{d.reused ? t("已取回原作品") : t("最近作品")}</div><p className="truncate text-xs text-ink-3" title={file}>{file.split(/[\\/]/).pop()}</p></div>
-          <button className={button} onClick={() => open(false)}><Play size={13}/>{t("播放")}</button>
-          <button className={button} onClick={() => open(true)}><FolderOpen size={13}/>{t("在文件夹中显示")}</button>
+          <button className={button} onClick={() => open(file, false)}><Play size={13}/>{t("播放")}</button>
+          <button className={button} onClick={() => open(file, true)}><FolderOpen size={13}/>{t("在文件夹中显示")}</button>
         </div>}
+        <RecentWorks key={kind + (file ?? "")} kind={kind} open={open} />
       </section>
     </div>
   );

@@ -35,6 +35,83 @@ fn fields(id: &str) -> Value {
     obj
 }
 
+// Look up completed local deliveries, without starting Node, touching the wallet,
+// rebuilding a draft or trusting a path supplied by the UI or a receipt.
+pub fn recent_action() -> Action {
+    readonly_req(
+        CREATOR_RECENT,
+        "Recent local comics or voice-overs",
+        "List up to eight existing outputs for this OS user from completed local receipts. No prompts, orders or remote calls.",
+        10_000,
+        json!({"kind": {"type": "string", "enum": ["reel", "tts"]}}),
+        &["kind"], &["items"],
+        |_, input, _| recent(&installer::user_home_dir(), input["kind"].as_str().unwrap_or_default()),
+    )
+}
+
+fn recent(home: &Path, kind: &str) -> Result<Value, String> {
+    use crate::fs::confined::Directory;
+    use std::io::{ErrorKind, Read};
+    let (prefix, ext) = match kind {
+        "reel" => ("comic", "mp4"),
+        "tts" => ("voice", "mp3"),
+        _ => return Err("invalid_input: 无效的作品类型".into()),
+    };
+    let dir = match Directory::root(home)
+        .and_then(|d| d.child(".uking".as_ref(), false))
+        .and_then(|d| d.child("creator".as_ref(), false))
+    {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(json!({"items": []})),
+        Err(_) => return Err("无法访问本机作品目录。".into()),
+    };
+    let mut items = Vec::new();
+    for name in dir.entries().map_err(|_| "无法读取本机作品目录。")? {
+        let Some(id) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let leaf = format!("{prefix}-{}.{ext}", &id[..16]);
+        let path = home.join(".uking").join("creator").join(&leaf);
+        let Ok(file) = dir.open_file(leaf.as_ref()) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else { continue };
+        if meta.len() < 1024 {
+            continue;
+        }
+        let Ok(receipt) = dir.open_file(name.as_ref()) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_reader::<_, Value>(receipt.take(16384)) else {
+            continue;
+        };
+        if record["status"] != "done"
+            || record["fingerprint"] != id
+            || record["file"].as_str().map(Path::new) != Some(path.as_path())
+        {
+            continue;
+        }
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|v| v.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|v| v.as_secs())
+            .unwrap_or(0);
+        items.push((modified, path));
+    }
+    items.sort_unstable_by(|a, b| b.cmp(a));
+    items.dedup();
+    let items: Vec<_> = items
+        .into_iter()
+        .take(8)
+        .map(|(time, file)| json!({"file": file, "modified": time}))
+        .collect();
+    Ok(json!({"items": items}))
+}
+
 pub fn plan_action() -> Action {
     readonly_req(CREATOR_PLAN,"Preview a comic or voice-over",
         "虾盘云支持漫剧、配音和 AI 分镜。只在本机预览，kind 用 reel、tts 或 script。每行一镜，可写 画面 | 旁白。实际生成请进入 AI 创作。", 45000,
@@ -153,6 +230,40 @@ fn run(id: &str, mut input: Value, _: &ProgressSink) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_only_lists_matching_deliveries_and_never_rewrites_receipts() {
+        use std::fs;
+        let sb = crate::testsandbox::enter("creator-local-files", &[]);
+        let home = sb.root();
+        let dir = home.join(".uking/creator");
+        assert_eq!(recent(home, "reel").unwrap()["items"], json!([]));
+        assert!(!dir.exists());
+        fs::create_dir_all(&dir).unwrap();
+        let id = "ab".repeat(32);
+        let receipt = dir.join(format!("{id}.json"));
+        let file = dir.join(format!("comic-{}.mp4", &id[..16]));
+        fs::write(&file, [0u8; 2048]).unwrap();
+        let record =
+            |path: &Path| json!({"status":"done","fingerprint":id,"file":path}).to_string();
+        fs::write(&receipt, record(&dir.join("foreign.mp4"))).unwrap();
+        assert_eq!(recent(home, "reel").unwrap()["items"], json!([]));
+        fs::write(&receipt, record(&file)).unwrap();
+        assert_eq!(recent(home, "tts").unwrap()["items"], json!([]));
+        assert_eq!(
+            recent(home, "reel").unwrap()["items"][0]["file"],
+            json!(file)
+        );
+        fs::remove_file(&file).unwrap();
+        assert_eq!(recent(home, "reel").unwrap()["items"], json!([]));
+        assert_eq!(fs::read_to_string(&receipt).unwrap(), record(&file));
+        #[cfg(unix)]
+        {
+            let other = home.join("other.txt");
+            fs::write(&other, [0u8; 2048]).unwrap();
+            std::os::unix::fs::symlink(other, &file).unwrap();
+            assert_eq!(recent(home, "reel").unwrap()["items"], json!([]));
+        }
+    }
     #[test]
     fn paid_creator_actions_are_gated_before_execution() {
         for id in [CREATOR_REEL, CREATOR_SCRIPT, CREATOR_TTS] {

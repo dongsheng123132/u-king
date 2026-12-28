@@ -1084,6 +1084,61 @@
         },
         {
           "surface": "cli",
+          "target": "cli:action run runtime.creator.recent --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_creator_recent"
+        }
+      ],
+      "description": "List up to eight existing outputs for this OS user from completed local receipts. No prompts, orders or remote calls.",
+      "effects": {
+        "audit_required": false,
+        "class": "read",
+        "confirmation": "never",
+        "reversible": true,
+        "risk": "low"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 10000
+      },
+      "id": "runtime.creator.recent",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "reel",
+              "tts"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "title": "Recent local comics or voice-overs"
+    },
+    {
+      "bindings": [
+        {
+          "surface": "desktop",
+          "target": "tauri:command/action_run"
+        },
+        {
+          "surface": "cli",
           "target": "cli:action run runtime.creator.plan --json --no-input"
         },
         {

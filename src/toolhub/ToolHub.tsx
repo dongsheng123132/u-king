@@ -913,7 +913,7 @@ export function ToolHub({
               已装判错时它是唯一出路（线上 issue #237：卸载了还显示已装、点了只能打开）——
               原来只在 myai 子页里有，而默认落地页是本页，大多数人找不到。调用同一个 `onOpen(t)`，
               只是重新走一遍安装；装机清单里除 DSH 外都不锁版本，所以同时就是升级到最新版。 */}
-          {t.action === "install" && t.launch_app !== "dsh-desktop" && (
+          {t.action === "install" && TOOL_NAMES[t.id] && t.launch_app !== "dsh-desktop" && (
             <button
               data-testid="toolhub-reinstall"
               data-tool-id={t.id}

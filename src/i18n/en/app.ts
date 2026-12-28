@@ -1,5 +1,18 @@
 /** 英文覆盖字典 · App 壳（App.tsx）。key = 中文原文，value = English。 */
 export const app: Record<string, string> = {
+  "时间未知": "Time unavailable",
+  "工具状态": "Tool status",
+  "保留已有配置": "Existing settings preserved",
+  "此工具已停止提供新安装。请刷新工具列表。": "New installs are no longer offered. Refresh the tool list.",
+  "做漫剧": "Make a comic",
+  "做配音": "Record a voice-over",
+  "第一次用？点「填入示例」，再点「免费预览费用」。预览不会提交作品。": "First time? Fill in the example, then preview the cost for free. Previewing does not submit a job.",
+  "每行一个镜头。可以只写一句话，也可以用「画面 | 旁白」分开写。": "One shot per line. Write a sentence or separate the scene and speech with Scene | Narration.",
+  "AI 写分镜 · 按量计费": "AI storyboard · pay per use",
+  "收起本机作品": "Hide local work",
+  "查看本机最近作品": "Recent local work",
+  "无法读取本机作品，请稍后重试。": "Could not read local work. Try again later.",
+  "没有找到已完成的本机作品。": "No completed work found on this computer.",
   "{n} 镜漫画 · 本机运镜 · 配音字幕 MP4": "{n} shots · Local motion · Narrated MP4 with captions",
   "每张插画会作为首帧生成一段视频，按实际时长计费。": "Each illustration starts a video clip. Charges depend on clip length.",
   "AI 漫剧": "AI comics",

@@ -92,12 +92,18 @@ try {
   const all = await tiles(fresh);
   for (const id of ["pi","hermes","dsh"]) assert.ok(all.includes(id));
   for (const id of ["codex-app","workbuddy","clawx"]) assert.ok(!all.includes(id));
+  await fresh.getByTestId("toolhub-batch-toggle").click();
+  for (const id of ["codex-app","workbuddy","clawx"]) assert.ok(!(await tiles(fresh)).includes(id));
+  await fresh.getByTestId("toolhub-batch-toggle").click();
   await fresh.getByTestId("lesson-toggle").click();
   assert.deepEqual(await calls(fresh), []);
   await fresh.getByTestId("lesson-install").click();
   await fresh.getByRole("button",{name:"继续终端练习"}).click();
   await fresh.getByTestId("lesson-launch").waitFor();
   assert.deepEqual(await calls(fresh), [["install_tool","claude-code"]]);
+  await fresh.getByRole("button",{name:/AI 设置/}).first().click();
+  await fresh.getByText("对话工作台", {exact:true}).first().waitFor();
+  assert.equal(await fresh.getByText("ClawX",{exact:true}).count(),0);
   await fresh.close();
 
   const old = await fixture("old");
@@ -115,6 +121,9 @@ try {
   assert.deepEqual(await calls(old), [["runtime.tool.launch","codex"],["runtime.lesson.prepare",id,true],
     ["open_terminal_window",{lessonId:id,cmd:"codex"}]]);
   assert.equal(await old.evaluate(() => localStorage.getItem("uking.lastChatEngine.old")), "codex");
+  await old.getByRole("button",{name:/AI 设置/}).first().click();
+  await old.getByText("ClawX",{exact:true}).first().waitFor();
+  assert.ok(!(await calls(old)).some(([name])=>["apply_provider","apply_xiapan_everywhere","install_tool"].includes(name)));
   await old.close();
 
   const term = await fixture("term", "?pane=terminal&cmd=codex&cwd=/fixture/market&lesson="+id);

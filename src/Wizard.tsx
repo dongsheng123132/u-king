@@ -156,19 +156,13 @@ type Msg = {
 let nextId = 1;
 
 // 队列里的每一步都用 `t(TOOL_NAMES[tool])` 做文案，**漏一个就显示 "undefined 安装成功"**。
-// 2026-10-21 目录收敛到 11 项（与 src-tauri/src/tools.rs 的 TOOL_SPECS 一致）：被删工具的
-// 文案一并摘掉 —— 留着就等于向导里还有入口，点下去清单里没有，只会报错。
 export const TOOL_NAMES: Record<string, string> = {
   "claude-code": "Claude Code CLI",
   pi: "pi",
   hermes: "Hermes Agent",
   dsh: "DeepSeek Harness",
   codex: "Codex CLI",
-  "codex-app": "Codex 桌面版",
-  openclaw: "OpenClaw CLI（原版）",
   opencode: "OpenCode",
-  clawx: "ClawX",
-  workbuddy: "WorkBuddy",
   "antigravity-cli": "Antigravity CLI（agy）",
   "uu-remote": "UU 远程",
 };
@@ -195,18 +189,7 @@ const ENV_NAMES: Record<string, string> = {
   markitdown: "MarkItDown（读客户拿来的 Word/Excel/PDF）",
 };
 
-/** Codex 桌面版目前只有 Windows 一键装（微软商店 MSIX；Mac 用户走官网 DMG） */
 const IS_WINDOWS = navigator.userAgent.includes("Windows");
-
-/** Codex 桌面版手动安装入口（自动装不上时的兜底，全是稳定可达的官方/镜像直链）。 */
-const CODEX_APP_LINKS = {
-  /** 微软商店 App 内页协议（直接拉起商店 App 到 Codex 页，点「获取」即可装） */
-  msStoreApp: "ms-windows-store://pdp/?productid=9PLM9XGG6VKS",
-  /** 微软商店网页版（商店 App 打不开时退而用浏览器，仍是官方页面） */
-  msStoreWeb: "https://apps.microsoft.com/detail/9PLM9XGG6VKS",
-  /** 国内镜像 MSIX 直链（约 664MB，浏览器下载后双击安装；商店渠道全不通时用） */
-  msixMirror: "https://codexapp.agentsmirror.com/latest/win",
-};
 
 /* ---------------- 主组件 ---------------- */
 
@@ -442,7 +425,7 @@ export function Wizard({
           ? detect.claude.found
           : preselect === "codex"
             ? detect.codex.found
-            : false; // openclaw 等：没有专门探测位，直接让用户装
+            : false; // 其它工具：没有专门探测位，直接让用户装
       if (!has) {
         push({ role: "uking", text: t("你在工具市场点了 {tool}，现在就装它？", { tool: t(TOOL_NAMES[preselect]) }) });
         const v = await ask([
@@ -471,104 +454,6 @@ export function Wizard({
       v === "both" ? ["claude-code", ...codexTools] : v === "codex-set" ? codexTools : [v];
     pushUser(v === "both" ? t("两个都装") : v === "codex-set" ? codexLabel : t("装 {tool}", { tool: t(TOOL_NAMES[v]) }));
     return installQueue();
-  }
-
-  /**
-   * Codex 桌面版「自己去下载」兜底引导。
-   *
-   * 自动装（winget 商店 / 镜像 MSIX）在部分客户机上就是装不上：
-   * 老 Windows 没装 App Installer（winget 缺失）、企业策略禁了旁加载、
-   * 660MB MSIX 被杀软拦、或网络太慢。这时别让用户卡死在「重试/AI 修复」，
-   * 直接给三条稳定的官方/镜像入口 + 文字步骤，让他自己点一下装上。
-   *
-   * 返回 true 表示用户表示「我已装好」（外层退出该工具的安装循环）。
-   */
-  async function manualCodexApp(): Promise<boolean> {
-    // 先弹出图文教程网页（内嵌在 exe，离线可用；真浏览器里商店链接才能点）
-    await invoke("open_codex_guide").catch(() => {});
-    push({
-      role: "uking",
-      text: t(
-        "没关系，我已经为你打开「Codex 手动安装教程」网页 📖，照着点几下就能装好。也可以直接用下面的按钮 👇\n\n【方式一·推荐】微软商店：点「打开微软商店」→ 在商店页点【获取 / 安装】，等进度跑完。\n【方式二】商店打不开就点「商店网页版」，用浏览器登录微软账号后点【获取】。\n【方式三】点「下载安装包」直接下安装包（约 664MB），下完在浏览器「下载」里双击它装。\n\n⚠️ 微软商店是后台慢慢装的：进度条跑到 100% 才算装好，刚点完可能这里还检测不到，属正常。",
-      ),
-    });
-    while (true) {
-      const v = await ask([
-        { label: t("打开微软商店 ⭐"), value: "store", tone: "gold" },
-        { label: t("商店网页版"), value: "web" },
-        { label: t("下载安装包（664MB）"), value: "msix" },
-        { label: t("看教程网页"), value: "guide" },
-        { label: t("装好了，重新检测"), value: "recheck", tone: "plain" },
-      ]);
-      if (v === "store") {
-        pushUser(t("打开微软商店"));
-        // 先拉商店 App；它没装/协议不响应时浏览器开网页版兜底
-        await openUrl(CODEX_APP_LINKS.msStoreApp).catch(async () => {
-          await openUrl(CODEX_APP_LINKS.msStoreWeb).catch(() => {});
-        });
-        push({ role: "uking", text: t("已为你拉起微软商店。在商店页点【获取 / 安装】，等进度条 100% 装完再回来点「装好了，重新检测」。") });
-        continue;
-      }
-      if (v === "web") {
-        pushUser(t("商店网页版"));
-        await openUrl(CODEX_APP_LINKS.msStoreWeb).catch(() => {});
-        push({ role: "uking", text: t("已打开微软商店网页版，点【获取】即可。装完回来点「装好了，重新检测」。") });
-        continue;
-      }
-      if (v === "msix") {
-        pushUser(t("下载安装包"));
-        await openUrl(CODEX_APP_LINKS.msixMirror).catch(() => {});
-        push({
-          role: "uking",
-          text: t("已开始下载 Codex 安装包（.msix，约 664MB）。下完到浏览器「下载」里双击它，按提示装好后回来点「装好了，重新检测」。"),
-        });
-        continue;
-      }
-      if (v === "guide") {
-        pushUser(t("看教程网页"));
-        await invoke("open_codex_guide").catch(() => {});
-        push({ role: "uking", text: t("已重新打开教程网页。") });
-        continue;
-      }
-      // 「装好了，重新检测」：连测几次（商店后台装完有滞后）；还检测不到就引导重启 U-King。
-      pushUser(t("装好了，重新检测"));
-      setBusy(true);
-      let found = false;
-      for (let i = 0; i < 3 && !found; i++) {
-        const det = await invoke<StackDetect>("detect_stack").catch(() => null);
-        if (det?.codex_app) found = true;
-        else if (i < 2) await new Promise((r) => setTimeout(r, 1500));
-      }
-      setBusy(false);
-      if (found) {
-        if (!ctx.current.installed.includes("codex-app")) ctx.current.installed.push("codex-app");
-        push({ role: "uking", text: t("✅ 检测到 Codex 桌面版已装好，继续帮你配驱动。") });
-        return true;
-      }
-      // 没检测到：最常见就是「商店刚装完，需重启 U-King 才认得」——明确告诉用户怎么做
-      const v2 = await ask([
-        { label: t("我再等等，重新检测"), value: "again", tone: "gold" },
-        { label: t("知道了，先跳过"), value: "skip", tone: "plain" },
-      ]);
-      if (v2 === "skip") {
-        pushUser(t("先跳过"));
-        push({
-          role: "uking",
-          text: t(
-            "好。如果商店里 Codex 已经装完了，这里还没认出来，多半是需要重启程序刷新 —— 把 U-King 整个关掉（右下角托盘图标 → 退出），再双击桌面/U盘里的 U-King.exe 重新打开，就能识别 Codex 了。",
-          ),
-        });
-        return true;
-      }
-      pushUser(t("再等等，重新检测"));
-      push({
-        role: "uking",
-        text: t(
-          "💡 提示：请先确认商店里 Codex 的进度条已经 100%（商店里按钮变成「打开」就是装完了）。确认装完后还检测不到的话，把 U-King 彻底关掉重开一次即可识别。",
-        ),
-      });
-      // 回到 while 顶部，用户可继续点「装好了，重新检测」
-    }
   }
 
   /**
@@ -622,11 +507,11 @@ export function Wizard({
   }
 
   /**
-   * 通用「看手动安装教程」兜底（Claude Code / OpenClaw / Hermes）。
+   * 通用「看手动安装教程」兜底（Claude Code / Hermes）。
    *
    * 这几个工具装失败时，弹出对应的图文教程（含可复制命令 + 通用补救），
    * 让用户照着在终端里装。detect_stack 只跟踪 claude，所以 Claude Code 能自动复检；
-   * openclaw/hermes 复检靠"重新跑一遍安装流"（install_tool 自带 verify），用户自报装好即重试。
+   * hermes 复检靠"重新跑一遍安装流"（install_tool 自带 verify），用户自报装好即重试。
    * 返回 true = 退出该工具的安装循环。
    */
   async function manualGuide(tool: string): Promise<boolean> {
@@ -654,7 +539,7 @@ export function Wizard({
         pushUser(t("先跳过"));
         return true;
       }
-      // 重新检测：Claude Code 能直接探；openclaw/hermes detect_stack 不跟踪，回安装循环重跑 verify。
+      // 重新检测：Claude Code 能直接探；hermes detect_stack 不跟踪，回安装循环重跑 verify。
       pushUser(t("我装好了，重新检测"));
       if (tool === "claude-code") {
         setBusy(true);
@@ -671,7 +556,7 @@ export function Wizard({
         });
         continue;
       }
-      // openclaw / hermes：让外层安装循环重跑一遍（带 verify），相当于"重试"
+      // hermes：让外层安装循环重跑一遍（带 verify），相当于"重试"
       push({ role: "uking", text: t("好，我再跑一遍安装验证看看是否已就绪…") });
       return false; // false → 不退出循环，回到 while 顶部重装+验证
     }
@@ -723,8 +608,6 @@ export function Wizard({
           text:
             tool === "claude-app"
               ? t("开始安装 Claude 桌面版（官方安装包，装完检测能否启动）…")
-              : tool === "codex-app"
-              ? t("开始安装 Codex 桌面版（微软商店渠道，不通自动切国内镜像，装完自动验证）…")
               : t("开始安装 {tool}（走 npmmirror 国内加速，装完自动验证）…", { tool: t(TOOL_NAMES[tool]) }),
         });
         const logId = push({ role: "uking", log: [], logDone: false });
@@ -749,12 +632,6 @@ export function Wizard({
             role: "uking",
             text: t("✅ {tool} 安装成功（{detail}）。", { tool: t(TOOL_NAMES[tool]), detail }),
           });
-          if (tool === "codex-app") {
-            push({
-              role: "uking",
-              text: t("提示：Codex 桌面版默认英文。在它的 Settings → Language 选「简体中文」可切中文，但该功能受 OpenAI 灰度控制，部分账号暂时只能英文（这是 OpenAI 侧的问题，非装机失败）。"),
-            });
-          }
         } else {
           const installErr = r.error ?? t("未知错误");
           push({
@@ -766,17 +643,12 @@ export function Wizard({
             }),
           });
           const opts: Choice[] = [];
-          // Codex 桌面版（商店/MSIX 渠道）失败时，「自己去下载」往往比 AI 修复更靠谱
-          // （winget 缺失 / 旁加载被禁 / 杀软拦 MSIX，自动装绕不过去），所以排在最前并置顶推荐。
-          if (tool === "codex-app") {
-            opts.push({ label: t("我自己去下载装 ⭐"), value: "manual", tone: "gold" });
-          }
           // Codex CLI 失败：平台二进制被镜像/代理跳过是常见死因，给可复制命令的图文教程兜底。
           if (tool === "codex") {
             opts.push({ label: t("照教程手动装 ⭐"), value: "manual-cli", tone: "gold" });
           }
-          // 其它工具（Claude Code / OpenClaw / Hermes）失败：给对应的图文手动教程（含可复制命令 + 通用补救）。
-          if (tool === "claude-code" || tool === "openclaw" || tool === "hermes") {
+          // 其它工具（Claude Code / Hermes）失败：给对应的图文手动教程（含可复制命令 + 通用补救）。
+          if (tool === "claude-code" || tool === "hermes") {
             opts.push({ label: t("看手动安装教程 ⭐"), value: "manual-guide", tone: "gold" });
           }
           if (aiRounds < 3) {
@@ -785,7 +657,7 @@ export function Wizard({
             opts.push({
               label: aiRounds === 0 ? t("交给轻助手（整理故障任务）") : t("再整理一轮转交（{n}/3）", { n: aiRounds + 1 }),
               value: "ai",
-              tone: tool === "codex-app" ? undefined : "gold",
+              tone: "gold",
             });
           }
           opts.push(
@@ -817,11 +689,6 @@ export function Wizard({
             });
             break;
           }
-          if (v === "manual") {
-            pushUser(t("我自己去下载装"));
-            await manualCodexApp();
-            break; // 手动引导给完即退出该工具循环，不再自动重试
-          }
           if (v === "manual-cli") {
             pushUser(t("照教程手动装"));
             await manualCodexCli();
@@ -829,7 +696,7 @@ export function Wizard({
           }
           if (v === "manual-guide") {
             pushUser(t("看手动安装教程"));
-            // 返回 true=用户自报装好/跳过→退出循环；false=回到顶部重跑安装+验证（openclaw/hermes）
+            // 返回 true=用户自报装好/跳过→退出循环；false=回到顶部重跑安装+验证（hermes）
             if (await manualGuide(tool)) break;
             else continue;
           }
@@ -1737,7 +1604,7 @@ function DetectCard({ d }: { d: StackDetect }) {
       <Row name="npm" probe={d.npm} />
       <Row name="Claude Code" probe={d.claude} />
       <Row name="Codex CLI" probe={d.codex} />
-      <Row name={t("Codex 桌面版")} extra={d.codex_app} />
+      {d.codex_app && <Row name={t("Codex 桌面版")} extra={d.codex_app} />}
       <Row name="Git" probe={d.git} />
       <Row name={t("Claude 桌面版")} extra={d.claude_desktop} />
     </div>
