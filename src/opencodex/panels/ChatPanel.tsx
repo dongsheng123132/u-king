@@ -10,6 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { Bot, FileEdit, Terminal as TermIcon, Eye, Globe, Wrench, RotateCcw, AlertTriangle, Copy, Check, X, ChevronDown, ChevronRight, Info, Play, Loader2, FolderOpen, Cpu, File as FileIcon, Sparkles } from "lucide-react";
 import { resolvePath } from "../term/fileLinks";
+import { useHistoryWindow } from "../HistoryWindow";
 import { usePanelHistory } from "./usePanelHistory";
 import { TurnRecovery, finishTurn, invokeTurn, lastUser, latestGap, pendingTurn, readForReview, recordEvent, turnGap, type TurnEnd, type TurnGap, type Stage } from "../TurnRecovery";
 import { DiffView } from "./DiffView";
@@ -913,17 +914,19 @@ export function ChatPanel({
   });
 
   // 草稿和输入法预编辑会频繁更新。历史、操作权限或回调变化时才重建消息和文件卡片。
-  const historyRows = useMemo(() => <>{items.map((it, i) =>
+  const { start, earlier } = useHistoryWindow(items.length, active);
+  const historyRows = useMemo(() => <>{items.slice(start).map((it, offset) => {
+    const i = start + offset;
     /* A3：本轮文件汇总放在消耗尾注上方，只在 usage 节点前插一次（2026-09-06 Astra UI 规格） */
-    it.kind === "usage" ? (
+    return it.kind === "usage" ? (
       <div key={i}>
         <TurnFiles files={collectTurnFiles(items, i, cwd)} onPreview={onPreview} />
         <Bubble item={it} onDismiss={busy || preparing ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
       </div>
     ) : (
       <Bubble key={i} cwd={cwd} item={it} onDismiss={busy || preparing ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
-    ),
-  )}</>, [items, cwd, busy, preparing, removeItem, onPreview, onRunInTerminal, onRecharge]);
+    );
+  })}</>, [start, items, cwd, busy, preparing, removeItem, onPreview, onRunInTerminal, onRecharge]);
 
   const notReadyMsg = t("未检测到 {agent}，可先检查安装情况。", { agent: agent === "codex" ? "Codex" : "Claude Code" });
 
@@ -1028,6 +1031,7 @@ export function ChatPanel({
               </div>
             </div>
           )}
+          {earlier}
           {historyRows}
           <TurnRecovery gap={recovery} engine={agent} taskId={taskId} restore={restore} files={reviewFiles}
             hasOpenTools={tail.some(it => it.kind === "tool" && !!it.unconfirmed)}

@@ -30,6 +30,7 @@ import { useDropZone, pathsToText } from "../lib/fileDrop";
 import { describeImages, fileLabel, ImageDescribeError, isImageFile, visionErrorText } from "../lib/vision";
 import { PendingImageChips, usePasteImages, usePendingImages } from "./PendingImages";
 import { MiniMd } from "../lib/miniMd";
+import { useHistoryWindow } from "./HistoryWindow";
 import { PanelBoundary } from "../components/PanelBoundary";
 import { TermPanel, type TermPanelApi } from "./panels/TermPanel";
 import { ChatPanel, ProducedFile, ReviewFiles, deliverableExt, humanizeError, isQuotaErrorText, producedFiles } from "./panels/ChatPanel";
@@ -1157,7 +1158,10 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   const shortcut = useMemo(() => legacyTerminalShortcut(sessionId), [sessionId]);
 
   // 轻助手的输入框和历史共用这个组件，打字时复用已渲染的工具输出、审批和 Markdown。
-  const lightHistory = useMemo(() => engine !== "uking" ? null : <>{items.map((it, i) => {
+  const firstApproval = useMemo(() => items.findIndex(it => it.type === "approval" && (!it.decided || it.decided === "pending")), [items]);
+  const { start, earlier } = useHistoryWindow(items.length, isActive && engine === "uking", firstApproval);
+  const lightHistory = useMemo(() => engine !== "uking" ? null : <>{items.slice(start).map((it, offset) => {
+    const i = start + offset;
     if (it.type === "approval") {
       const isCmd = it.tool === "run_command";
       const isUking = it.tool === "uking_action";
@@ -1319,7 +1323,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         )}
       </div>
     );
-  })}</>, [engine, items, busy, t, approve, workspace, openProducedFile, copyText, pasteToTerminal, onRecharge]);
+  })}</>, [start, engine, items, busy, t, approve, workspace, openProducedFile, copyText, pasteToTerminal, onRecharge]);
 
   return (
     <section ref={rowRef} className="flex gap-0 h-full min-h-0">
@@ -1535,6 +1539,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
               和 ChatPanel 只有一套的形制不一致）。（专家名片空态 2026-10-04 随专家墙删除。） */}
           <div className="flex-1 overflow-y-auto py-2 select-text" style={{ fontSize: chatFont }}>
             <div className="max-w-2xl mx-auto space-y-4">
+            {earlier}
             {lightHistory}
             {!busy && !preparing && hydrated && <TurnRecovery gap={recovery} taskId={sessionId} restore={restore}
               files={<ReviewFiles tools={reviewTools} cwd={workspace} onPreview={openProducedFile} />}

@@ -558,6 +558,7 @@ async function checkDraftPerformance(engine, size) {
     : { kind: "tool", id: String(i), name: "Read", input: { file_path: "demo.txt" }, output, done: true });
   const raw = JSON.stringify(rows);
   const page = await open(engine, engine === "uking" ? { archive: raw } : { broken: raw });
+  if (size > 250) await page.getByTestId("earlier-history").click();
   await page.waitForFunction(n => document.querySelectorAll("button").length >= n, size);
   const result = await editor(page).evaluate(async (el, output) => {
     // 用工具输出的行数计算作探针，避免按开发机的绝对耗时判定 CI 成败。
@@ -679,6 +680,33 @@ async function checkUpdateHandoff() {
   console.log("passed update double click, listener failure, retry and restart handoff");
 }
 
+async function measureLongHistory() {
+  const data = Array.from({length:5000}, (_,i) => i%4 === 0
+    ? {kind:"tool", name:"Write", id:String(i), done:true, input:{content:"文".repeat(300)}, output:"ok-"+i}
+    : i%4 === 1 ? {kind:"usage",inTok:i,outTok:10}
+    : {kind:"text",role:i%2?"assistant":"user",text:"sample-"+i});
+  const raw=JSON.stringify(data);
+  const start=Date.now();
+  const p=await open("claude", {files:{"demo-claude":{raw,revision:"a".repeat(64)}}});
+  await p.getByText("sample-4999",{exact:true}).waitFor();
+  console.log("long history", JSON.stringify({ms:Date.now()-start,bytes:Buffer.byteLength(raw),nodes:await p.locator("*").count()}));
+  assert.equal(await p.getByText("sample-2",{exact:true}).count(),0);
+  await send(p,"demo tail");
+  await finish(p,[{kind:"text",text:"demo persisted"}],"ok");
+  await p.waitForFunction(() => window.acks.length === 1);
+  const saved = await p.evaluate(async () => JSON.parse((await window.readPanel("demo-claude")).raw));
+  assert.deepEqual(saved.slice(0,data.length),data);
+  assert.equal(saved.at(-1).text,"demo persisted");
+  await p.reload();
+  await p.getByTestId("resume-session").click();
+  await p.getByText("demo persisted",{exact:true}).waitFor();
+  await p.getByTestId("earlier-history").click();
+  await p.getByText("sample-2",{exact:true}).waitFor();
+  assert.equal(await p.evaluate(() => window.turns.length),0);
+  await p.close();
+  console.log("passed folded save and full 5000-row history after reload");
+}
+
 async function checkNativeConflict() {
   const nativeLegacy = JSON.stringify([{type:"text",role:"user",content:"demo original",extra:"preserve"}]);
   const conflict = await open("uking",{nativeLegacy,archive:JSON.stringify([
@@ -787,6 +815,7 @@ async function checkWorkspaceSafety() {
 }
 
 try {
+  await measureLongHistory();
   await checkNativeConflict();
   await checkRepairDraft();
   await checkWorkspaceSafety();
