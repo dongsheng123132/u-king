@@ -84,7 +84,12 @@ fn load(task: &str) -> io::Result<Option<Snapshot>> {
     }))
 }
 
+#[cfg(test)]
 fn save_snapshot(task: &str, raw: &str, expected: Option<&str>) -> io::Result<String> {
+    commit(task, raw, expected, false)
+}
+
+fn commit(task: &str, raw: &str, expected: Option<&str>, migrating: bool) -> io::Result<String> {
     let (marker, name) = identity(task)?;
     count(raw)?;
     let revision = digest(raw);
@@ -92,12 +97,39 @@ fn save_snapshot(task: &str, raw: &str, expected: Option<&str>) -> io::Result<St
     active(&chats, &marker)?;
     let dir = panels(&chats, true)?;
     let old = raw_file(&dir, &name)?;
+    if migrating {
+        if old.as_deref().is_some_and(|v| v != raw) {
+            return Err(io::Error::other("旧版与当前记录不同，已保留两份"));
+        }
+        // Never replace the original, even when returning from an older app.
+        let backup = format!("{name}.legacy");
+        if raw_file(&dir, &backup)?.is_none() {
+            replace_checked(&dir, &backup, raw, None)?;
+            #[cfg(unix)]
+            chats.sync()?;
+        }
+        if raw_file(&dir, &backup)?.as_deref() != Some(raw) {
+            return Err(io::Error::other("旧版记录副本不一致，已保留原件"));
+        }
+    }
     if old.as_deref() == Some(raw) {
         return Ok(revision); // retry after a lost acknowledgement
     }
     if old.as_deref().map(digest).as_deref() != expected {
         return Err(io::Error::other("对话存档已变化，已拒绝覆盖"));
     }
+    let creating = old.is_none();
+    replace_checked(&dir, &name, raw, old)?;
+    #[cfg(unix)]
+    if creating {
+        chats.sync()?;
+    }
+    #[cfg(windows)]
+    let _ = creating;
+    Ok(revision)
+}
+
+fn replace_checked(dir: &Directory, name: &str, raw: &str, old: Option<String>) -> io::Result<()> {
     let check = || {
         if raw_file(&dir, &name)? != old {
             return Err(io::Error::other("对话存档已变化，已拒绝覆盖"));
@@ -116,14 +148,11 @@ fn save_snapshot(task: &str, raw: &str, expected: Option<&str>) -> io::Result<St
     {
         dir.write_file(OsStr::new(&name), raw.as_bytes(), old.is_none(), check)?;
         dir.sync()?;
-        if old.is_none() {
-            chats.sync()?;
-        }
     }
     if raw_file(&dir, &name)?.as_deref() != Some(raw) {
         return Err(io::Error::other("对话存档写入后校验失败"));
     }
-    Ok(revision)
+    Ok(())
 }
 
 #[tauri::command]
@@ -139,9 +168,15 @@ pub async fn panel_history_save(
     task_id: String,
     raw: String,
     expected_revision: Option<String>,
+    migrating: Option<bool>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        save_snapshot(&task_id, &raw, expected_revision.as_deref())
+        commit(
+            &task_id,
+            &raw,
+            expected_revision.as_deref(),
+            migrating.unwrap_or(false),
+        )
     })
     .await
     .map_err(|_| "无法保存对话存档".to_string())?
@@ -170,6 +205,7 @@ pub(super) fn purge(chats: &Directory, session: &str) -> io::Result<()> {
     if let Some(dir) = optional(panels(chats, false))? {
         for engine in ["claude", "codex"] {
             let (_, name) = identity(&format!("{session}-{engine}"))?;
+            remove_file(&dir, &format!("{name}.legacy"))?;
             remove_file(&dir, &name)?;
         }
     }
@@ -203,6 +239,26 @@ mod tests {
             save_snapshot(TASK, "[]", Some(&next)).unwrap();
             assert_eq!(load(TASK).unwrap().unwrap().raw, "[]");
             assert!(save_snapshot(TASK, OLD, None).is_err());
+        });
+    }
+
+    #[test]
+    fn original_survives_interruption_and_downgrade_until_purge() {
+        crate::testsandbox::with_sandbox("panel-original", &[], |root| {
+            let rev = commit(TASK, OLD, None, true).unwrap();
+            let file = root.join("chats/panels").join(identity(TASK).unwrap().1);
+            let backup = file.with_extension("json.legacy");
+            std::fs::remove_file(&file).unwrap(); // interrupted before main file
+            assert!(commit(TASK, NEW, None, true).is_err());
+            assert_eq!(commit(TASK, OLD, None, true).unwrap(), rev);
+            assert_eq!(commit(TASK, OLD, None, true).unwrap(), rev);
+            save_snapshot(TASK, NEW, Some(&rev)).unwrap();
+            assert!(commit(TASK, OLD, None, true).is_err());
+            assert_eq!(load(TASK).unwrap().unwrap().raw, NEW);
+            assert_eq!(std::fs::read_to_string(&backup).unwrap(), OLD);
+            chat_session_archive("demo".into(), "demo".into(), None).unwrap();
+            crate::chat_session_purge("demo".into()).unwrap();
+            assert!(!backup.exists() && !file.exists());
         });
     }
 

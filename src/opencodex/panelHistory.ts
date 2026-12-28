@@ -53,8 +53,8 @@ async function read(taskId: string) {
   return file;
 }
 
-async function write(taskId: string, raw: string, expectedRevision: string | null) {
-  return revision(await withDeadline(invoke("panel_history_save", { taskId, raw, expectedRevision })));
+async function write(taskId: string, raw: string, expectedRevision: string | null, migrating = false) {
+  return revision(await withDeadline(invoke("panel_history_save", { taskId, raw, expectedRevision, migrating })));
 }
 
 async function migrate(taskId: string) {
@@ -65,11 +65,10 @@ async function migrate(taskId: string) {
     // Preserve the exact original (including old tool payloads). A crash between
     // committing and removing the key is safe. Diverging copies are never merged by guess.
     parse(legacy);
-    if (file === null) {
-      const saved = await write(taskId, legacy, null);
-      file = await read(taskId);
-      if (file?.revision !== saved) throw new Error("History verification failed");
-    }
+    if (file && file.raw !== legacy) throw new Error("History conflict");
+    const saved = await write(taskId, legacy, file?.revision ?? null, true);
+    file = await read(taskId);
+    if (file?.revision !== saved) throw new Error("History verification failed");
     if (file.raw !== legacy || localStorage.getItem(key) !== legacy) throw new Error("History conflict");
     localStorage.removeItem(key);
   }
