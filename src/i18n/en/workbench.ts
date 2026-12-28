@@ -1,5 +1,6 @@
 /** 英文覆盖字典 · OpenCodex / U-Workspace 工作台（opencodex/*）。 */
 export const workbench: Record<string, string> = {
+  "旧记录尚未迁移，请先打开会话核对。": "Open the session and verify the old history before archiving.",
   "旧维护记录（只读）": "Previous maintenance chats (read-only)",
   "未找到旧维护记录": "Previous maintenance chat not found",
   "对话或草稿尚未处理完，已暂停升级。": "Finish the conversation or handle pending drafts before updating.",

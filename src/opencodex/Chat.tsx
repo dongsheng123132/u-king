@@ -18,6 +18,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Bot, Check, ChevronRight, Copy, FileText, Film, FolderOpen, Image as ImageIcon, Loader2, Maximize2, MessageSquare, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Paperclip, RotateCcw, ShieldCheck, Sparkles, Terminal, X, ZoomIn, ZoomOut } from "lucide-react";
 import { cn } from "../lib/cn";
+import { serial, withDeadline, revision } from "./historyIO";
 import { legacyTerminalShortcut, legacyChatKey, promptTitle, rememberChatEngine, savedChatEngine } from "./session";
 import { trimHistoryForPayload } from "./historyTrim";
 import { useViewport } from "../lib/useViewport";
@@ -39,7 +40,7 @@ import { QuickPrompts } from "./QuickPrompts";
 import { useComposerMenu } from "./ComposerMenu";
 import { AttachButton, Composer } from "./Composer";
 import { buildSystemPrompt } from "./experts";
-import { TurnRecovery, ackSavedTurns, finishTurn, invokeTurn, lastUser, latestGap, pendingTurn, recordEvent, turnGap, validStoredGap, type Stage, type TurnEnd, type TurnGap } from "./TurnRecovery";
+import { TurnRecovery, commitAndAck, finishTurn, invokeTurn, lastUser, latestGap, pendingTurn, recordEvent, turnGap, validStoredGap, type Stage, type TurnEnd, type TurnGap } from "./TurnRecovery";
 import { releaseYield, reportTermWidth } from "../lib/yieldChain";
 import type { ProviderPreset } from "../Wizard";
 import type { DeviceKey } from "../lib/types";
@@ -162,11 +163,12 @@ function isChatArchive(rows: unknown): rows is Item[] {
   });
 }
 
+const savedTools = new WeakSet<ToolItem>();
 function sanitizeForArchive(items: Item[]) {
   return items
     .filter((it) => it.type !== "approval")
     .map((it) =>
-      it.type === "tool"
+      it.type === "tool" && !savedTools.has(it)
         ? { ...it, b64: undefined, oldStr: undefined, newStr: undefined, output: it.output && it.output.length > 4000 ? it.output.slice(0, 4000) + "\n…（历史已截断）" : it.output }
         : it,
     );
@@ -182,37 +184,58 @@ function readLegacyArchive(sessionId: string): Item[] | null {
     return null;
   }
 }
-/** 删旧 localStorage 存档（只在后端已确认有数据/已写入后调，绝不先删后写）。 */
-function dropLegacyArchive(sessionId: string) {
-  try { localStorage.removeItem(legacyChatKey(sessionId)); } catch { /* ignore */ }
-}
-/**
- * 同步初值：只有旧 localStorage 有数据时才先用它（水合 effect 会把 legacy 合进后端数据
- * 再统一 replace 落盘 + 删 key）；没有就给空数组等水合。**绝不在加载完成前触发保存。**
- */
-function loadChatItemsSync(sessionId: string): Item[] {
-  return readLegacyArchive(sessionId) ?? [];
-}
-async function fetchChatItems(sessionId: string): Promise<{ ok: true; items: Item[] } | { ok: false }> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const r = await invoke<unknown[]>("chat_archive_load", { sessionId });
-      if (!isChatArchive(r)) throw new Error("Invalid chat archive");
-      return { ok: true, items: r };
-    } catch {
-      if (attempt === 0) {
-        await new Promise((resolve) => window.setTimeout(resolve, 200));
+type NativeHistory = { items: Item[]; save: (rows: Item[]) => Promise<void> };
+
+async function openNativeHistory(sessionId: string): Promise<NativeHistory> {
+  return serial(sessionId, async () => {
+    const read = async () => {
+      const file = await withDeadline(invoke<{ items: Item[]; revision: string }>("chat_archive_snapshot", { sessionId }));
+      if (!isChatArchive(file.items)) throw Error("Invalid chat archive");
+      revision(file.revision);
+      return file;
+    };
+    let file = await read();
+    const write = async (items: Item[]) => {
+      file.revision = revision(await withDeadline(invoke("chat_archive_commit", {
+        sessionId, items, expectedRevision: file.revision,
+      })));
+    };
+    const key = legacyChatKey(sessionId);
+    const raw = localStorage.getItem(key);
+    if (raw !== null) {
+      const old = JSON.parse(raw);
+      if (!isChatArchive(old)) throw Error("Invalid legacy chat");
+      if (old.length && !file.items.length) {
+        await write(old);
+        const verified = await read();
+        if (verified.revision !== file.revision) throw Error("Archive changed during migration");
+        file = verified;
       }
+      // Rust may sort object keys. Compare all fields, preserving array order.
+      const canonical = (rows: Item[]) => JSON.stringify(rows, (_, value) =>
+        value && typeof value === "object" && !Array.isArray(value)
+          ? Object.fromEntries(Object.keys(value).sort().map(k => [k,value[k]])) : value);
+      if (canonical(old) !== canonical(file.items) || localStorage.getItem(key) !== raw) {
+        throw Error("History conflict");
+      }
+      localStorage.removeItem(key);
     }
-  }
-  return { ok: false };
-}
-function saveChatItems(sessionId: string, items: Item[]): Promise<boolean> {
-  const trimmed = sanitizeForArchive(items);
-  return enqueueSessionSave(sessionId, trimmed).then(ok => {
-    if (ok) ackSavedTurns(trimmed, sessionId, "chat");
-    return ok;
+    return { items:file.items, save: rows => serial(sessionId, () => write(rows)) };
   });
+}
+
+async function fetchChatItems(sessionId: string) {
+  try { return await openNativeHistory(sessionId); }
+  catch {
+    await new Promise(resolve => window.setTimeout(resolve, 200));
+    return openNativeHistory(sessionId).catch(() => null);
+  }
+}
+
+function saveChatItems(sessionId: string, items: Item[], history: NativeHistory | null) {
+  if (!history) return Promise.resolve(false);
+  const snapshot = sanitizeForArchive(items);
+  return enqueueSessionSave(sessionId, () => commitAndAck(snapshot, sessionId, "chat", () => history.save(snapshot)));
 }
 
 export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = "", isActive = true, onKeepAliveChange, onTitle, onInstallClaude, onRecharge, taskName, onStatus, paneMode = "chat" }: { onToast?: (m: string) => void; sessionId?: string; initialWorkspace?: string; isActive?: boolean; /** 当会话存在存活终端、正在运行或有待落盘消息时通知宿主免于 LRU 淘汰 */ onKeepAliveChange?: (pin: boolean) => void; onTitle?: (t: string) => void; onInstallClaude?: () => void; onRecharge?: () => void; taskName?: string;
@@ -228,11 +251,13 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   // 对话大脑：默认 Claude Code（世界级 agent，底层走虾盘云 deepseek·同计费·免配置）。
   // 2026-10-04 起大脑下拉只提供 Claude Code（其余引擎先藏不删）。没装 Claude 时下方会引导一键装。
   // 从内存态恢复：空闲会话被 LRU 淘汰再切回时保留用户选过的轻助手/引擎，不重置回默认 Claude。
-  const [engine, setEngine] = useState<Engine>(() => getSessionUiState(sessionId).engine ?? savedChatEngine(sessionId));
+  const [engine, setEngine] = useState<Engine>(() => getSessionUiState(sessionId).engine ??
+    (sessionId.startsWith("sess-tool-uking-") && !initialWorkspace ? "uking" : savedChatEngine(sessionId)));
   useEffect(() => {
     patchSessionUiState(sessionId, { engine });
   }, [sessionId, engine]);
-  const [items, setItems] = useState<Item[]>(() => loadChatItemsSync(sessionId));
+  const nativeHistory = useRef<NativeHistory | null>(null);
+  const [items, setItems] = useState<Item[]>(() => readLegacyArchive(sessionId) ?? []);
   const [busy, setBusy] = useState(false);
   const [preparing, setPreparing] = useState(false);
   const preparingRef = useRef(false);
@@ -278,7 +303,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     }
     lastSaveAt.current = Date.now();
     inFlightSaveRef.current += 1;
-    const saved = saveChatItems(sid, snapshot);
+    const saved = saveChatItems(sid, snapshot, nativeHistory.current);
     latestSaveRef.current = saved;
     return saved.then((ok) => {
       inFlightSaveRef.current = Math.max(0, inFlightSaveRef.current - 1);
@@ -308,27 +333,17 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     setHydrated(false);
     storedItemsRef.current = null;
     let alive = true;
-    const hadLegacy = readLegacyArchive(sessionId) !== null;
+    nativeHistory.current = null;
     fetchChatItems(sessionId).then((res) => {
       if (!alive) return;
-      if (!res.ok) {
+      if (!res) {
         hydrateFailedRef.current = true;
         setQueuePaused(true);
         onToastRef.current?.(tRef.current("读取会话历史失败，请切换会话或稍后重试"));
         return;
       }
-      const arr = res.items;
-      const prev = latestItemsRef.current;
-      let next: Item[];
-      if (arr.length > 0 && prev.length > 0) {
-        // 两边都有：以「更长的一方」为准（粗略但安全的启发——正常流程二者应相等）
-        next = arr.length >= prev.length ? arr : prev;
-      } else if (arr.length > 0) {
-        next = arr;
-      } else {
-        next = prev; // 后端空：保留本地（可能是 legacy 初值或全新会话）
-      }
-      const needsWrite = next.length > 0 && (hadLegacy || next !== arr);
+      nativeHistory.current = res;
+      let next = res.items;
       const last = next[lastUser(next)];
       const restored = last?.type === "text" ? last.queued : undefined;
       if ((last?.type === "text" && last.gap) || restored?.length) setQueuePaused(true);
@@ -337,21 +352,13 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         setQueue((waiting) => waiting.length ? [...restored, ...waiting] : restored);
       }
       next = closePending(next);
+      for (const row of next) if (row.type === "tool") savedTools.add(row);
       storedItemsRef.current = next;
       latestItemsRef.current = next;
       loadedRef.current = true;
       hydratedRef.current = true;
       setItems(next);
       setHydrated(true);
-      if (needsWrite) {
-        const epoch = ++saveEpochRef.current;
-        setSavePending(true);
-        void commitSave(sessionId, withQueue(next, savedQueueRef.current), epoch).then((ok) => {
-          if (ok && hadLegacy) dropLegacyArchive(sessionId);
-        });
-      } else if (hadLegacy) {
-        dropLegacyArchive(sessionId);
-      }
     });
     return () => { alive = false; };
   }, [sessionId, commitSave, hydrateNonce]);
@@ -426,7 +433,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     const pending = pendingSaveInfoRef.current;
     if (pending && pending.items.length > 0) {
       pendingSaveInfoRef.current = null;
-      void saveChatItems(pending.sid, pending.items);
+      void saveChatItems(pending.sid, pending.items, nativeHistory.current);
     }
   }, []);
 
@@ -1082,7 +1089,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     });
   }, [model, workspace, mode, sessionId, systemText, t, onStatus, effectiveKey, effectiveBase, activeProvider, commitSave]);
 
-  // 统一同步发送槽：send（含识图异步回来后）、护照交接、自动出队全走这里。
+  // 统一同步发送槽：send（含识图异步回来后）、自动出队全走这里。
   // - 历史未读完（LRU 重挂水合中）先入队等待水合完成，确保首轮一定带上完整历史且不被迟到快照覆盖；
   // - 用同步 ref 占槽，杜绝并发入口推进 generation 夺走正在运行的前一轮；
   // - 会话进入归档栅栏时直接拦下新发送。

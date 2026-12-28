@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { openPanelHistory } from "../panelHistory";
-import { ackSavedTurns } from "../TurnRecovery";
+import { commitAndAck } from "../TurnRecovery";
 import type { PanelItem } from "./ChatPanel";
 
 export function usePanelHistory(taskId: string, agent: "claude" | "codex", streaming: boolean) {
@@ -37,8 +37,7 @@ export function usePanelHistory(taskId: string, agent: "claude" | "codex", strea
     writing.current = true;
     lastWrite.current = Date.now();
     try {
-      await target.save(snapshot);
-      ackSavedTurns(snapshot, taskId, agent);
+      await commitAndAck(snapshot, taskId, agent, () => target.save(snapshot));
       if (target !== file.current) return false;
       if (seq === sequence.current) {
         setSaved(snapshot);

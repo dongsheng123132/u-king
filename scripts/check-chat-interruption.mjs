@@ -34,7 +34,7 @@ async function open(engine, options = {}, page) {
     if (url.hostname !== "fixture.invalid" || !file.startsWith(dist + path.sep)) return route.abort();
     return route.fulfill({ path: file });
   });
-  await page.addInitScript(({ engine, missing, broken, archive, repair, group, hasUpdate, blockMigration, quota }) => {
+  await page.addInitScript(({ engine, missing, broken, archive, nativeLegacy, repair, group, hasUpdate, blockMigration, quota }) => {
     const task = { id: "demo", name: "demo", dir: "D:/demo", tool: engine, order: 1,
       status: "idle", kind: "tool", last_opened_at: Date.now(), created_at: Date.now() };
     localStorage.setItem("uking.lang", "zh");
@@ -44,6 +44,7 @@ async function open(engine, options = {}, page) {
       if (repair) localStorage.setItem("uking.maint.sessions",JSON.stringify([{id:"maint-old",title:"old demo"}]));
       if (repair) sessionStorage.setItem("uking.repair-draft.demo", repair);
       if (broken) localStorage.setItem("uking.chatpanel.demo-" + engine, broken);
+      if (nativeLegacy) localStorage.setItem("uking.chat.demo",nativeLegacy);
       if (archive) localStorage.setItem("fixture.archive", archive);
       if (quota) {
         localStorage.setItem("uking.chatpanel.model.claude", "demo");
@@ -125,9 +126,13 @@ async function open(engine, options = {}, page) {
             return;
           case "chat_archive_load":
             if (args.sessionId === "maint-old") return [{type:"text",role:"assistant",content:"old response"}];
+            return [];
+          case "chat_archive_snapshot":
             window.archiveReads++;
-            return window.readArchive ? window.readArchive() : JSON.parse(localStorage.getItem("fixture.archive") || "[]");
-          case "chat_archive_replace": {
+            return { revision: String(window.archiveWrites).padStart(64,"0"),
+              items: window.readArchive ? await window.readArchive() : JSON.parse(localStorage.getItem("fixture.archive") || "[]") };
+          case "chat_archive_commit": {
+            if (args.expectedRevision !== String(window.archiveWrites).padStart(64,"0")) throw Error("stale");
             if (window.saveBlocked) throw new Error("demo save failed");
             const last = args.items.findLast((row) => row.role === "user");
             if (last?.gap?.status === "pending" && last.content === window.holdPending) {
@@ -144,7 +149,7 @@ async function open(engine, options = {}, page) {
             else localStorage.setItem("fixture.archive", JSON.stringify(args.items));
             window.archiveWrites++;
             window.lastQueued = args.items.find((row) => row.queued)?.queued;
-            return;
+            return String(window.archiveWrites).padStart(64,"0");
           }
           case "list_tasks": return group ? [task, {...task,id:"other",name:"other"}] : [task];
           case "get_env": return { platform: "windows", home_dir: "D:/demo", installed: true };
@@ -671,6 +676,27 @@ async function checkUpdateHandoff() {
   console.log("passed update double click, listener failure, retry and restart handoff");
 }
 
+async function checkNativeConflict() {
+  const nativeLegacy = JSON.stringify([{type:"text",role:"user",content:"demo original",extra:"preserve"}]);
+  const conflict = await open("uking",{nativeLegacy,archive:JSON.stringify([
+    {type:"text",role:"user",content:"other"},{type:"text",role:"assistant",content:"new answer"},
+  ])});
+  await conflict.waitForFunction(() => window.archiveReads >= 2);
+  assert.deepEqual(await conflict.evaluate(() => [localStorage.getItem("uking.chat.demo"),window.archiveWrites,window.acks.length,window.turns.length]),[nativeLegacy,0,0,0]);
+  await conflict.close();
+  const p = await open("uking",{nativeLegacy});
+  await p.waitForFunction(() => !localStorage.getItem("uking.chat.demo"));
+  assert.equal(await p.evaluate(() => localStorage.getItem("fixture.archive")),nativeLegacy);
+  await p.evaluate(() => { window.archiveWrites++; });
+  await editor(p).fill("stale draft");
+  await editor(p).press("Control+Enter");
+  await p.getByText(/未能保存这次对话/).waitFor();
+  assert.equal(await editor(p).inputValue(),"stale draft");
+  assert.deepEqual(await p.evaluate(() => [window.turns.length,window.acks.length,localStorage.getItem("fixture.archive")]),[0,0,nativeLegacy]);
+  await p.close();
+  console.log("passed divergent native history, stale writer, draft retained, zero dispatch and zero ack");
+}
+
 async function checkRepairDraft() {
   const app = await readFile("src/App.tsx","utf8");
   assert.equal((app.match(/on(?:AskAI|AskAiToFix|HandoffToAssistant)=\{openRepairDraft\}/g) || []).length,4);
@@ -734,6 +760,7 @@ async function checkWorkspaceSafety() {
 }
 
 try {
+  await checkNativeConflict();
   await checkRepairDraft();
   await checkWorkspaceSafety();
   await checkUpdateHandoff();

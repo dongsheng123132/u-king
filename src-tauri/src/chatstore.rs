@@ -100,7 +100,7 @@ fn parse_lines(raw: &str) -> impl Iterator<Item = io::Result<serde_json::Value>>
         })
 }
 
-fn save(session_id: &str, items: &[serde_json::Value], append: bool) -> io::Result<()> {
+fn save(session_id: &str, items: &[serde_json::Value], append: bool, expected: Option<&str>) -> io::Result<String> {
     let name = filename(session_id)?;
     let (_guard, chats) = lock_chats_create()?;
     if let Some(archived) = optional(archived_dir(&chats, false))? {
@@ -109,15 +109,15 @@ fn save(session_id: &str, items: &[serde_json::Value], append: bool) -> io::Resu
         }
     }
     let mut data = Vec::new();
+    let mut old = String::new();
     if let Some(file) = open_file(&chats, &name)? {
         if append && file.metadata()?.len() > MAX_ARCHIVE_BYTES {
             return Err(io::Error::other("这个会话的存档已到大小上限，请新建一个会话继续"));
         }
-        let mut old = String::new();
         (&file).read_to_string(&mut old)?;
         for line in parse_lines(&old) { line?; }
         if append {
-            data = old.into_bytes();
+            data.extend_from_slice(old.as_bytes());
             if !data.is_empty() && !data.ends_with(b"\n") {
                 data.push(b'\n');
             }
@@ -127,9 +127,74 @@ fn save(session_id: &str, items: &[serde_json::Value], append: bool) -> io::Resu
         serde_json::to_writer(&mut data, item)?;
         data.write_all(b"\n")?;
     }
-    chats.write_file(OsStr::new(&name), &data, false, || {
-        open_file(&chats, &name).map(|_| ())
+    let revision = blake3::hash(&data).to_hex().to_string();
+    if old.as_bytes() == data && !data.is_empty() {
+        return Ok(revision); // acknowledgement lost after a successful commit
+    }
+    if expected.is_some_and(|v| v != native_revision(&old)) {
+        return Err(io::Error::other("对话已在其他窗口更新，已拒绝覆盖"));
+    }
+    let check = || {
+        if read_native(&chats, &name)? != old {
+            return Err(io::Error::other("对话已在其他窗口更新，已拒绝覆盖"));
+        }
+        Ok(())
+    };
+    #[cfg(windows)]
+    chats.write_file_with_flush(OsStr::new(&name), &data, false, true, check)?;
+    #[cfg(unix)]
+    {
+        chats.write_file(OsStr::new(&name), &data, false, check)?;
+        chats.sync()?;
+    }
+    if read_native(&chats, &name)?.as_bytes() != data {
+        return Err(io::Error::other("保存对话后校验失败"));
+    }
+    Ok(revision)
+}
+
+fn native_revision(raw: &str) -> String {
+    blake3::hash(raw.as_bytes()).to_hex().to_string()
+}
+
+fn read_native(dir: &Directory, name: &str) -> io::Result<String> {
+    let mut raw = String::new();
+    if let Some(mut file) = open_file(dir, name)? {
+        file.read_to_string(&mut raw)?;
+    }
+    Ok(raw)
+}
+
+#[derive(Serialize)]
+pub struct NativeSnapshot {
+    items: Vec<serde_json::Value>,
+    revision: String,
+}
+
+fn native_snapshot(id: &str) -> io::Result<NativeSnapshot> {
+    let name = filename(id)?;
+    let raw = match lock_chats_existing()? {
+        Some((_guard, dir)) => read_native(&dir, &name)?,
+        None => String::new(),
+    };
+    Ok(NativeSnapshot {
+        items: parse_lines(&raw).collect::<io::Result<_>>()?,
+        revision: native_revision(&raw),
     })
+}
+
+#[tauri::command]
+pub async fn chat_archive_snapshot(session_id: String) -> Result<NativeSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || native_snapshot(&session_id))
+        .await.map_err(|_| "读取会话失败".to_owned())?.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn chat_archive_commit(
+    session_id: String, items: Vec<serde_json::Value>, expected_revision: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || save(&session_id, &items, false, Some(&expected_revision)))
+        .await.map_err(|_| "保存会话失败".to_owned())?.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -140,30 +205,20 @@ pub fn chat_archive_append(
     if items.is_empty() {
         return Ok(());
     }
-    save(&session_id, &items, true).map_err(|e| format!("追加聊天存档失败：{e}"))
+    save(&session_id, &items, true, None).map(|_| ()).map_err(|e| format!("追加聊天存档失败：{e}"))
 }
 
 #[tauri::command]
 pub fn chat_archive_load(session_id: String) -> Result<Vec<serde_json::Value>, String> {
-    let load = || -> io::Result<_> {
-        let name = filename(&session_id)?;
-        let mut raw = String::new();
-        if let Some((_guard, dir)) = lock_chats_existing()? {
-            if let Some(mut file) = open_file(&dir, &name)? {
-                file.read_to_string(&mut raw)?;
-            }
-        }
-        parse_lines(&raw).collect()
-    };
-    load().map_err(|e| format!("读取聊天存档失败：{e}"))
+    native_snapshot(&session_id).map(|s| s.items).map_err(|e| format!("读取聊天存档失败：{e}"))
 }
 
-#[tauri::command]
+// Used only by local self-checks. The WebView must submit its read revision.
 pub fn chat_archive_replace(
     session_id: String,
     items: Vec<serde_json::Value>,
 ) -> Result<(), String> {
-    save(&session_id, &items, false).map_err(|e| format!("替换聊天存档失败：{e}"))
+    save(&session_id, &items, false, None).map(|_| ()).map_err(|e| format!("替换聊天存档失败：{e}"))
 }
 
 #[tauri::command]
@@ -463,6 +518,22 @@ pub(crate) fn purge_archived_session(session_id: String, on_purged: impl FnOnce(
 mod tests {
     use super::*;
     use crate::chat_session_purge;
+
+    #[test]
+    fn stale_native_writers_cannot_replace_a_new_reply() {
+        crate::testsandbox::with_sandbox("native-version", &[], |_| {
+            let old = native_snapshot("demo").unwrap().revision;
+            let first = [serde_json::json!({"type":"text","content":"first"})];
+            let second = [serde_json::json!({"type":"text","content":"second"})];
+            let v = save("demo", &first, false, Some(&old)).unwrap();
+            assert_eq!(save("demo", &first, false, Some(&old)).unwrap(), v);
+            assert!(save("demo", &second, false, Some(&old)).is_err());
+            assert_eq!(native_snapshot("demo").unwrap().items, first);
+            save("demo", &second, false, Some(&v)).unwrap();
+            assert!(save("demo", &first, false, Some(&v)).is_err());
+            assert_eq!(native_snapshot("demo").unwrap().items, second);
+        });
+    }
 
     #[test]
     fn archive_path_rejects_traversal_and_weird_ids() {

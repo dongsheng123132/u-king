@@ -34,7 +34,8 @@ async function check(mode) {
           case "get_setup_state": return { next_step: "done" };
           case "get_device_key": return { key: "sk-demo", charged: true, balance: { text: "¥ 10.00" }, recharge_url: "https://fixture.invalid/recharge?key=demo" };
           case "upsert_task": return args.task;
-          case "chat_archive_load": return [];
+          case "chat_archive_snapshot": return {items:[],revision:"0".repeat(64)};
+          case "chat_archive_commit": return "1".repeat(64);
           case "chat_send":
             calls.push(["chat", args.model, args.apiKey, args.baseUrl, args.workspace]);
             args.onEvent.onmessage({ kind: "done", status: "ok" });

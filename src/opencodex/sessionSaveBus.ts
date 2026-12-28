@@ -3,7 +3,7 @@
  *
  * 解决三类问题：
  * 1. 持久化与归档竞态（P1）：
- *    - 同一会话的多次 `chat_archive_replace` 按序串行提交（合并等待中的旧快照），
+ *    - 同一会话的多次 `chat_archive_commit` 按序串行提交，
  *      确保 `Chat.tsx` 只有在「最新一次保存真正落盘成功」后才解除保活；
  *    - 追踪每个会话的运行状态（`busy`）：会话正在回复/停止收尾中时拒绝归档，
  *      绝不丢掉流式尾部消息；
@@ -14,7 +14,6 @@
  *    - 空闲会话被 `UWorkspace` 从 DOM 回收后，用户选过的对话引擎（例如「轻助手」）和
  *      未发送草稿（轻助手与 Claude/Codex 面板各自独立）保存在内存 Map 里，切回重挂时原样恢复。
  */
-import { invoke } from "@tauri-apps/api/core";
 import { chatEngineKey } from "./session";
 import type { Engine } from "./types";
 
@@ -27,11 +26,6 @@ type SessionUiState = {
   followDriver?: boolean;
 };
 
-type QueuedBatch = {
-  seq: number;
-  items: unknown[];
-};
-
 type SaveSlot = {
   /** 当前正在执行（或排队）的写链尾部 Promise。 */
   chain: Promise<void>;
@@ -39,8 +33,6 @@ type SaveSlot = {
   seq: number;
   /** 最近一次已经落盘成功的序号。 */
   persistedSeq: number;
-  /** 等待下一轮落盘的最新快照（合并期间多次变更，避免写放大）。 */
-  queued: QueuedBatch | null;
   /** 注册在挂载组件上的去抖冲刷器：归档前调用它把去抖区里的最新消息立即送入保存队列。 */
   flusher: (() => Promise<boolean>) | null;
   /** 是否正在回复或停止收尾中：为 true 时拒绝归档。 */
@@ -100,7 +92,6 @@ function getSlot(sid: string): SaveSlot {
       chain: Promise.resolve(),
       seq: 0,
       persistedSeq: 0,
-      queued: null,
       flusher: null,
       busy: false,
       closing: false,
@@ -128,39 +119,16 @@ export function isSessionClosing(sid: string): boolean {
   return updating || Boolean(slot && (slot.closing || slot.archiving));
 }
 
-/**
- * 串行提交一次会话快照到 `chat_archive_replace`。
- * 返回 Promise 在包含本次（或更新）快照的落盘完成后 resolve（成功 true / 失败或被归档拦下 false）。
- */
-export function enqueueSessionSave(sid: string, items: unknown[]): Promise<boolean> {
+/** Queue the actual write. A different snapshot must never acknowledge this one. */
+export function enqueueSessionSave(sid: string, write: () => Promise<void>): Promise<boolean> {
   const slot = getSlot(sid);
-  if (slot.archiving || items.length === 0) return Promise.resolve(false);
-
+  if (slot.archiving) return Promise.resolve(false);
   const seq = ++slot.seq;
-  slot.queued = { seq, items };
-
-  const run = slot.chain.then(async () => {
-    // 若先前合并写入已经成功落盘到 >= seq 的快照，本次直接视为成功。
-    if (slot.persistedSeq >= seq) return true;
-    const batch = slot.queued;
-    slot.queued = null;
-    if (!batch || batch.items.length === 0) {
-      return slot.persistedSeq >= seq;
-    }
-    try {
-      await invoke("chat_archive_replace", { sessionId: sid, items: batch.items });
-      slot.persistedSeq = Math.max(slot.persistedSeq, batch.seq);
-      return true;
-    } catch {
-      return false;
-    }
-  });
-
-  slot.chain = run.then(
-    () => undefined,
-    () => undefined,
-  );
-
+  const run = slot.chain.then(write).then(() => {
+    slot.persistedSeq = seq;
+    return true;
+  }, () => false);
+  slot.chain = run.then(() => {});
   return run;
 }
 
@@ -205,7 +173,6 @@ export async function flushSessionBeforeArchive(sid: string): Promise<ArchivePre
     }
   }
   await slot.chain;
-  slot.queued = null;
 
   if (!flushedOk || slot.persistedSeq < targetSeq) {
     slot.closing = false;
@@ -223,7 +190,6 @@ export function releaseSessionArchiveLock(sid: string): void {
     slot.archiving = false;
     slot.seq = 0;
     slot.persistedSeq = 0;
-    slot.queued = null;
   }
 }
 
@@ -247,7 +213,6 @@ export function clearSessionMemory(sid: string): void {
   const slot = saveSlots.get(sid);
   if (slot) {
     slot.flusher = null;
-    slot.queued = null;
     slot.busy = false;
     slot.closing = false;
     slot.archiving = false;

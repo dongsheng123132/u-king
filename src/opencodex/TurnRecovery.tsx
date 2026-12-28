@@ -100,7 +100,9 @@ export function finishTurn<T extends Row>(items: T[], gap?: TurnGap): T[] {
 }
 
 const acknowledged = new WeakSet<object>();
-export function ackSavedTurns(items: Row[], taskId: string, engine: Engine) {
+/** Only acknowledge the exact snapshot whose write and revision check succeeded. */
+export async function commitAndAck(items: Row[], taskId: string, engine: Engine, write: () => Promise<void>) {
+  await write();
   for (const item of items) {
     if (!(ack in item) || !item[ack] || acknowledged.has(item[ack])) continue;
     const token = item[ack];

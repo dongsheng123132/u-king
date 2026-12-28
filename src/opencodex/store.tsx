@@ -387,6 +387,9 @@ export function WorkbenchProvider({ children, onSaveError }: {
       external_ref: null,
       last_opened_at: now,
       created_at: now,
+      // Home was only a grouping key for repair/cloud chats. A restore
+      // must not turn it into an authorised workspace.
+      tool: a.id.startsWith("sess-tool-uking-") ? "uking" : undefined,
       kind: "task",
       project: dir ? normDir(dir) : null,
     };

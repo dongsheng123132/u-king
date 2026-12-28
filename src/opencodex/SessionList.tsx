@@ -10,6 +10,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { Task } from "./types";
 import { dirBasename, normDir } from "./types";
 import { useWorkbench } from "./store";
+import { legacyChatKey } from "./session";
 import { SessionJump } from "./SessionJump";
 import { recentSessions, relativeTimeLabel, sessionMatcher, sessionTime } from "./sessionRecency";
 import { useI18n } from "../i18n";
@@ -182,6 +183,13 @@ export function SessionList({ onToast, visible = true }: {
       return "failed";
     }
     try {
+      // A legacy-only session must be opened and verified before its card can disappear.
+      if (localStorage.getItem(legacyChatKey(id)) !== null) {
+        releaseSessionArchiveLock(id);
+        if (!opts?.silentBusy) openSession(id);
+        onToast?.(tr("旧记录尚未迁移，请先打开会话核对。"));
+        return "failed";
+      }
       await migratePanelSession(id);
       await invoke("chat_session_archive", {
         sessionId: id,

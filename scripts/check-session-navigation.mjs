@@ -119,7 +119,9 @@ async function fixture(options = {}) {
           case "action_parity_call": return { ok: true, result: { packs: [] } };
           default:
             if (cmd.startsWith("plugin:event|")) return 1;
-            if (cmd.startsWith("list_") || cmd === "chat_archived_list" || cmd === "chat_archive_load") return [];
+            if (cmd === "chat_archive_snapshot") return {items:[],revision:"0".repeat(64)};
+            if (cmd === "chat_archive_commit") return "1".repeat(64);
+            if (cmd.startsWith("list_") || cmd === "chat_archived_list") return [];
             return null;
         }
         localStorage.setItem("fixture.tasks", JSON.stringify(tasks));
@@ -180,7 +182,7 @@ try {
   const resume = p.getByTestId("resume-session");
   await resume.waitFor();
   assert.match(await resume.innerText(), /整理拍摄清单/);
-  assert.equal(await p.evaluate(() => calls.includes("chat_archive_load")), false);
+  assert.equal(await p.evaluate(() => calls.includes("chat_archive_snapshot")), false);
   await resume.click();
   await p.locator('[data-drop-session="demo-2"]').waitFor();
   await p.evaluate(() => window.finishDetection());
@@ -247,7 +249,7 @@ try {
   await current.waitFor();
   const rect = await current.boundingBox();
   assert.ok(rect && rect.y >= 0 && rect.y + rect.height <= many.viewportSize().height);
-  assert.equal(await many.evaluate(() => calls.filter((c) => c === "chat_archive_load").length), 1);
+  assert.equal(await many.evaluate(() => calls.filter((c) => c === "chat_archive_snapshot").length), 1);
   await many.close();
 
   const fresh = await fixture({ empty: true });

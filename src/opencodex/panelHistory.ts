@@ -3,18 +3,9 @@ import { panelChatKey } from "./session";
 import { validStoredGap } from "./TurnRecovery";
 import type { PanelItem } from "./panels/ChatPanel";
 
-type Snapshot = { raw: string; revision: string };
-const tails = new Map<string, Promise<void>>();
+import { serial, withDeadline, revision } from "./historyIO";
 
-// Mount, background migration and saves share one queue per task, including across
-// React remounts. Each open handle keeps its own revision to reject stale writers.
-function serial<T>(taskId: string, run: () => Promise<T>): Promise<T> {
-  const result = (tails.get(taskId) ?? Promise.resolve()).then(run);
-  const tail = result.then(() => {}, () => {});
-  tails.set(taskId, tail);
-  void tail.then(() => { if (tails.get(taskId) === tail) tails.delete(taskId); });
-  return result;
-}
+type Snapshot = { raw: string; revision: string };
 
 function parse(raw: string): PanelItem[] {
   const arr = JSON.parse(raw);
@@ -24,24 +15,6 @@ function parse(raw: string): PanelItem[] {
     return it?.kind === "usage" && typeof it.inTok === "number" && typeof it.outTok === "number";
   })) throw new Error("Invalid panel history");
   return arr;
-}
-
-function revision(value: unknown): string {
-  if (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value)) throw new Error("Invalid history receipt");
-  return value;
-}
-
-// A blocked drive must not freeze the composer indefinitely. A late write cannot
-// authorise dispatch or remove a legacy key. The backend checks every revision.
-async function withDeadline<T>(request: Promise<T>): Promise<T> {
-  let timer: number | undefined;
-  try {
-    return await Promise.race([request, new Promise<never>((_, reject) => {
-      timer = window.setTimeout(() => reject(new Error("History I/O timeout")), 30000);
-    })]);
-  } finally {
-    window.clearTimeout(timer);
-  }
 }
 
 async function read(taskId: string) {
@@ -78,7 +51,7 @@ async function migrate(taskId: string) {
 export async function migratePanelSession(session: string) {
   for (const engine of ["claude", "codex"]) {
     const taskId = session + "-" + engine;
-    await serial(taskId, async () => {
+    await serial(taskId.replace(/-(claude|codex)$/, ""), async () => {
       if (localStorage.getItem(panelChatKey(taskId)) !== null) await migrate(taskId);
     });
   }
@@ -96,7 +69,7 @@ export async function migratePanelHistories() {
   } catch { return; }
   for (const taskId of ids) {
     try {
-      await serial(taskId, async () => {
+      await serial(taskId.replace(/-(claude|codex)$/, ""), async () => {
         if (localStorage.getItem(panelChatKey(taskId)) !== null) await migrate(taskId);
       });
     } catch { /* Preserve this key. Opening the panel shows a retry action. */ }
@@ -118,14 +91,14 @@ function toolCopy(it: PanelItem): PanelItem {
 }
 
 export function openPanelHistory(taskId: string) {
-  return serial(taskId, async () => {
+  return serial(taskId.replace(/-(claude|codex)$/, ""), async () => {
     const file = await migrate(taskId);
     let expected = file?.revision ?? null;
     const items = (file ? parse(file.raw) : []).map(it => it.kind === "tool" && !it.done
       ? { ...it, done: true, isError: true, unconfirmed: true } : it);
     const copies = new WeakMap<PanelItem, PanelItem>();
     for (const item of items) if (item.kind === "tool") copies.set(item, item);
-    const save = (rows: PanelItem[]) => serial(taskId, async () => {
+    const save = (rows: PanelItem[]) => serial(taskId.replace(/-(claude|codex)$/, ""), async () => {
       const raw = JSON.stringify(rows.map(row => {
         if (row.kind !== "tool") return row;
         let copy = copies.get(row);
