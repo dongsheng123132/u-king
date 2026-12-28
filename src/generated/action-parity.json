@@ -1091,7 +1091,7 @@
           "target": "mcp:tool/runtime_creator_plan"
         }
       ],
-      "description": "虾盘云支持漫剧、配音和 AI 分镜。只在本机预览，kind 用 reel、tts 或 script。每行一镜，可写 画面 | 旁白。实际生成请进入 AI 创作。",
+      "description": "虾盘云支持漫剧、配音和 AI 分镜。只在本机预览，kind 用 reel、tts 或 script。每行一镜，可写 画面 | 旁白 或 画面 | 角色：台词 | 角色：回应。预览自动分配的音色和费用。实际生成请进入 AI 创作。",
       "effects": {
         "audit_required": false,
         "class": "read",
@@ -1150,11 +1150,11 @@
             "type": "string"
           },
           "text": {
-            "description": "Script idea, narration, or one comic shot per line. Use scene | speech to separate them.",
+            "description": "Script idea, narration, or one comic shot per line. Use scene | narration or scene | speaker: line | speaker: reply. Named roles receive consistent voices.",
             "type": "string"
           },
           "voice": {
-            "description": "Sweet female (default), clear male, warm male narrator or expressive child voice for short lines.",
+            "description": "Voice for narration or standalone speech. Dialogue roles are cast separately.",
             "enum": [
               "Cherry",
               "Marcus",
@@ -1194,7 +1194,7 @@
           "target": "mcp:tool/runtime_creator_reel_script"
         }
       ],
-      "description": "Spend wallet credit on text only. Returns editable scene | narration lines. No images or videos.",
+      "description": "Spend wallet credit on text only. Returns editable shots with narration, named dialogue and suggested voices. No images or videos.",
       "effects": {
         "audit_required": true,
         "class": "write",
@@ -1224,7 +1224,7 @@
             "type": "string"
           },
           "text": {
-            "description": "Script idea, narration, or one comic shot per line. Use scene | speech to separate them.",
+            "description": "Script idea, narration, or one comic shot per line. Use scene | narration or scene | speaker: line | speaker: reply. Named roles receive consistent voices.",
             "type": "string"
           }
         },
@@ -1294,11 +1294,11 @@
             "type": "string"
           },
           "text": {
-            "description": "Script idea, narration, or one comic shot per line. Use scene | speech to separate them.",
+            "description": "Script idea, narration, or one comic shot per line. Use scene | narration or scene | speaker: line | speaker: reply. Named roles receive consistent voices.",
             "type": "string"
           },
           "voice": {
-            "description": "Sweet female (default), clear male, warm male narrator or expressive child voice for short lines.",
+            "description": "Voice for narration or standalone speech. Dialogue roles are cast separately.",
             "enum": [
               "Cherry",
               "Marcus",
@@ -1397,11 +1397,11 @@
             "type": "string"
           },
           "text": {
-            "description": "Script idea, narration, or one comic shot per line. Use scene | speech to separate them.",
+            "description": "Script idea, narration, or one comic shot per line. Use scene | narration or scene | speaker: line | speaker: reply. Named roles receive consistent voices.",
             "type": "string"
           },
           "voice": {
-            "description": "Sweet female (default), clear male, warm male narrator or expressive child voice for short lines.",
+            "description": "Voice for narration or standalone speech. Dialogue roles are cast separately.",
             "enum": [
               "Cherry",
               "Marcus",

@@ -7,9 +7,10 @@ import { askConfirm } from "../lib/confirm";
 
 const call = createTauriActionClient(invoke, { surface: "desktop" });
 type Kind = "tts" | "reel";
-type Plan = { ready: boolean; blockers?: string[]; estimate_cny: number[]; billable_chars: number; shots?: number; video_count?: number };
+type Voice = NonNullable<ActionInputMap["runtime.creator.plan"]["voice"]>;
+type Plan = { cast?: { name: string; voice: Voice }[]; ready: boolean; blockers?: string[]; estimate_cny: number[]; billable_chars: number; shots?: number; video_count?: number };
 type Draft = {
-  text: string; voice: NonNullable<ActionInputMap["runtime.creator.plan"]["voice"]>; mode: "still" | "video"; ratio: "9:16" | "16:9";
+  text: string; voice: Voice; mode: "still" | "video"; ratio: "9:16" | "16:9";
   speech_model: "minimax-speech-2.8-turbo" | "minimax-speech-2.8-hd"; ambience: "auto" | "off";
   phase: string; error: string; plan?: Plan; file?: string; original?: string; reused?: boolean;
 };
@@ -35,7 +36,7 @@ export default function Studio({ kind, onToast, onRecharge }: {
   const { phase, text, voice, mode, ratio, speech_model, ambience, plan, file } = d;
   const comic = kind === "reel";
   const busy = !!phase;
-  const example = comic ? t("小猫在雨里捡到一封信。\n它跟着脚印跑过石桥。\n桥那头，一只小狗正在等它。") : t("欢迎来到今天的故事。请闭上眼睛，听一听窗外的雨声。");
+  const example = comic ? t("雨里，小猫捡到一封信 | 信上只有一个爪印。\n小猫跑过石桥 | 它跟着小小的脚印，跑过石桥。\n小狗撑着红伞 | 小猫：是你写的？ | 小狗：嗯，想和你一起回家。") : t("欢迎来到今天的故事。请闭上眼睛，听一听窗外的雨声。");
   const edit = (patch: Partial<Draft>) => update(kind, { ...patch, error: "", plan: undefined });
   const estimate = plan ? "¥" + [...new Set(plan.estimate_cny)].join(" – ¥") : "";
   const summary = !plan ? "" : !comic
@@ -46,6 +47,9 @@ export default function Studio({ kind, onToast, onRecharge }: {
   const voices: Record<Draft["voice"], string> = {
     Cherry: t("甜美女声"), Marcus: t("清朗男声"), Gentleman: t("温润男声"), LittleGirl: t("灵动童声"),
   };
+  const cast = comic && plan?.cast?.some(role => role.name !== "旁白")
+    ? plan.cast.map(role => (role.name === "旁白" ? t("旁白") : role.name) + " · " + voices[role.voice]).join("　")
+    : "";
   const hd = speech_model === "minimax-speech-2.8-hd";
   const quality = hd ? t("高清音质 HD") : t("标准音质");
   const price = t("预计 {price}，按虾盘云实际账单结算。", { price: estimate });
@@ -76,7 +80,7 @@ export default function Studio({ kind, onToast, onRecharge }: {
         if (!res.ok) throw new Error(res.error.message);
         edit({ text: String(res.result.text), original: text });
       } else {
-        if (!plan?.ready || !await askConfirm([summary, voices[voice] + " · " + quality, price, t("将提交所填内容，已完成的相同素材会优先复用。")].join("\n"), t("确认付费生成？"))) return;
+        if (!plan?.ready || !await askConfirm([summary, cast || voices[voice], quality, price, t("将提交所填内容，已完成的相同素材会优先复用。")].join("\n"), t("确认付费生成？"))) return;
         update(kind, { phase: comic ? "正在制作漫剧，可切换页面，请勿退出应用。" : "正在合成配音…" });
         const res = await call(comic ? ACTION.RUNTIME_CREATOR_REEL_SUBMIT : ACTION.RUNTIME_CREATOR_TTS_SUBMIT, input, { confirmed: true });
         if (!res.ok) throw new Error(res.error.message);
@@ -99,7 +103,7 @@ export default function Studio({ kind, onToast, onRecharge }: {
           <label htmlFor={kind} className="mr-auto font-semibold text-ink-0">{comic ? t("把故事变成漫剧") : t("把文字读成配音")}</label>
           <button className={button} onClick={onRecharge}><Wallet size={14} />{t("充值")}</button>
         </div>
-        <p className="text-[13px] leading-relaxed text-ink-2">{comic ? t("有创意就让 AI 写分镜。已有稿子可直接粘贴，每行一镜，用「画面 | 旁白」分开描述和台词。") : t("输入要朗读的内容，生成可直接使用的 MP3。")}</p>
+        <p className="text-[13px] leading-relaxed text-ink-2">{comic ? t("每行一个镜头。写「画面 | 旁白」或「画面 | 角色：台词」，对白会自动分配音色。") : t("输入要朗读的内容，生成可直接使用的 MP3。")}</p>
         <textarea id={kind} value={text} maxLength={6000} rows={comic ? 6 : 5} disabled={busy}
           placeholder={example} onChange={e => edit({ text: e.target.value })}
           className={field + " block w-full resize-y leading-7 placeholder:text-ink-4 focus:border-accent/60 outline-none"} />
@@ -119,7 +123,7 @@ export default function Studio({ kind, onToast, onRecharge }: {
               <option value="9:16">{t("竖屏 9:16")}</option><option value="16:9">{t("横屏 16:9")}</option>
             </select>
           </>}
-          <select className={field} aria-label={t("音色")} disabled={busy} value={voice} onChange={e => edit({ voice: e.target.value as Draft["voice"] })}>
+          <select className={field} title={comic ? t("旁白音色") : t("音色")} aria-label={t("音色")} disabled={busy} value={voice} onChange={e => edit({ voice: e.target.value as Draft["voice"] })}>
             {Object.entries(voices).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
           {voice === "LittleGirl" && <span className="self-center text-xs text-ink-2">{t("童声语速较慢，适合短台词。")}</span>}
@@ -143,7 +147,8 @@ export default function Studio({ kind, onToast, onRecharge }: {
         </details>
         <div className="flex flex-wrap items-center gap-3 border-t border-white/[0.08] pt-4">
           <div className="mr-auto flex-1 min-w-[170px] text-[13px] leading-6 text-ink-2">
-            {plan ? <><p>{summary} · {quality}</p><strong className="text-ink-0">{price}</strong></> :
+            {plan ? <><p>{summary} · {quality}</p>
+              {cast && <p data-testid="studio-cast" className="break-words">{cast}</p>}<strong className="text-ink-0">{price}</strong></> :
               !comic ? t("先免费核对用量，确认后才会扣费。") : mode === "still"
                 ? t("默认只生成插画和配音，运镜与剪辑在本机完成。")
                 : t("每张插画会作为首帧生成一段视频，按实际时长计费。")}

@@ -9,6 +9,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readReceipt, writeReceipt, withLock, validMedia } from "./xiapan-files.mjs";
+import { scriptShots } from "./reel-cast.mjs";
 import { digest } from "./reel-assets.mjs";
 import { estimateCost, DEFAULT_SPEECH, SPEECH_RATES, VOICE_ALIASES } from "./xiapan-api.mjs";
 import { requestJson, resolveKey } from "./xiapan-http.mjs";
@@ -39,17 +40,7 @@ function run(script, args, input, timeout = 30000) {
 }
 
 function story(text, voice, mode, ratio) {
-  const rows = text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  if (!rows.length || rows.length > 40) invalid("每行一镜，最多 40 镜。");
-  const shots = rows.map((row, i) => {
-    const [scene, speech = scene, ...extra] = row.split(/[|｜]/).map(s => s.trim());
-    if (extra.length || !scene || !speech || [scene, speech].some(s => /^--|^-h$/.test(s)))
-      invalid("第 " + (i + 1) + " 镜请填写「画面 | 旁白」或一句旁白。");
-    if ([...speech].length > 48 || [...scene].length > 300)
-      invalid("第 " + (i + 1) + " 镜过长，请将旁白拆为每行 48 字以内，画面描述不超过 300 字。");
-    return { image: scene, lines: [{ speaker: "A", text: speech }] };
-  });
-  return { mode, ratio, shots, characters: { A: { voice } }, subtitle: true,
+  return { mode, ratio, ...scriptShots(text, voice), subtitle: true,
     style: "同一部彩色漫画，清晰墨线，柔和光影，保持人物服饰和外形一致，不画文字、对话框和水印",
     image_model: "gpt-image-2.6-1k", video_model: "doubao-seedance-2-0-mini-260615",
     resolution: "720p", size: ratio === "9:16" ? "1024x1536" : "1536x1024" };
@@ -58,7 +49,7 @@ function story(text, voice, mode, ratio) {
 function draft(text, key) {
   const model = scriptModel;
   const result = requestJson("/v1/chat/completions", key, { model, max_tokens: 1800, messages: [
-    { role: "system", content: "将创意写成有起因转折结局的原创短漫。只输出3至6行纯文本，每行格式为画面 | 旁白。用竖线分隔。每镜画面重复主角外貌服饰，描述具体动作，旁白用与原文相同语言的自然短句，12到24字。不加序号、标题、代码块。" },
+    { role: "system", content: "将创意写成有起因转折结局的原创短漫。只输出3至6行纯文本，每行一镜，格式为画面 | 旁白或画面 | 角色：台词 | 角色：台词。每镜画面重复主角外貌服饰，描述具体动作。保留原稿对白，有角色时用简短对话推动剧情。按剧本性格为每位说话角色选择合适且不同的声音，仅首次出场时在角色名后加（灵动童声）、（清朗男声）、（甜美女声）或（温润男声），例如小兔（灵动童声）：你来了？后续角色名保持一致。旁白不标音色。每镜一至两句，童声限短台词。原文语言，每句不超过24字。不加序号、标题、代码块。" },
     { role: "user", content: text }
   ] }, 100000);
   const script = result?.choices?.[0]?.message?.content;
@@ -101,6 +92,7 @@ async function main() {
     const script = board ? "gen-reel.mjs" : "gen-tts.mjs";
     const p = run(script, [...args, "--dry-run"], board ? undefined : text);
     const units = p.billable_chars;
+    const cast = p.cast;
     // Local rate card, before reuse. Ranges include 5–15 s per generated clip.
     if ((board ? p.speech_model : p.model) !== speech_model) fail("配音模型与预览不一致，请更新创作技能。");
     const base = units * SPEECH_RATES[speech_model] / 100000 + (p.image_count || 0) * 0.03;
@@ -120,7 +112,7 @@ async function main() {
       const old = readReceipt(receipt, fingerprint);
       if (old?.status === "done" && typeof old.file === "string" && dirname(old.file) === dir &&
           validMedia(old.file, board ? "video" : "audio") && lstatSync(old.file).isFile() && old.digest === digest(old.file))
-        return { ok: true, kind, file: old.file, reused: true, duration: old.duration, shots: old.shots, subtitles: old.subtitles, caption_count: old.caption_count, speech_model };
+        return { ok: true, kind, file: old.file, reused: true, duration: old.duration, shots: old.shots, subtitles: old.subtitles, caption_count: old.caption_count, speech_model, cast };
       if (!board && old && old.status !== "rejected") fail("原配音可能已扣费，请先核对原订单，已停止重复提交。");
       const out = join(dir, (board ? "comic-" : "voice-") + fingerprint.slice(0, 16) + (board ? ".mp4" : ".mp3"));
       if (!board) writeReceipt(receipt, { fingerprint, status: "submitting" });
@@ -134,10 +126,10 @@ async function main() {
       }
       const { file, duration, shots, clips, subtitles, caption_count } = result;
       if (dirname(file) !== dir || !validMedia(file, board ? "video" : "audio") ||
-          (board && (shots !== board.shots.length || clips !== shots || subtitles !== shots || result.degraded)))
+          (board && (shots !== board.shots.length || clips !== shots || subtitles !== p.dialogue_lines || !Number.isInteger(caption_count) || caption_count < subtitles || result.degraded)))
         fail("交付不完整，已保留制作记录，请检查素材。");
       writeReceipt(receipt, { fingerprint, status: "done", file, digest: digest(file), duration, shots, subtitles, caption_count, speech_model });
-      return { ok: true, kind, file, duration, shots, subtitles, caption_count, speech_model };
+      return { ok: true, kind, file, duration, shots, subtitles, caption_count, speech_model, cast };
     });
   } finally { rmSync(temp, { recursive: true, force: true }); }
 }

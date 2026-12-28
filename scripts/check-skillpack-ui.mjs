@@ -33,6 +33,7 @@ try {
       invoke: async (cmd, args = {}) => {
         if (cmd.startsWith("plugin:event|")) return 1;
         switch (cmd) {
+          case "prepare_music_runtime": return true;
           case "get_env": return { platform: "macos", home_dir: "/demo", installed: true };
           case "get_driver_status": return { active: {} };
           case "get_device_key": return { key, charged: true, balance: { text: "demo" } };
@@ -49,6 +50,12 @@ try {
           case "action_parity_call": {
             const { action_id, input } = args.request;
             const ok = result => ({ ok: true, version: 1, action_id, execution_id: "demo", result });
+            if (action_id === "runtime.creator.plan") {
+              if (input.voice !== "Gentleman" || !input.text.includes("小狗：")) throw new Error("missing dialogue");
+              return ok({ready:true,shots:3,estimate_cny:[0.104,0.104],cast:[
+                {name:"旁白",voice:"Gentleman"},{name:"小猫",voice:"LittleGirl"},{name:"小狗",voice:"Marcus"}
+              ]});
+            }
             if (action_id === "runtime.skillpack.inspect") {
               if (!inspected++) throw new Error("demo-inspection-error");
               return ok({ packs: [{ name: "uking-aigc", what: "demo pack", dirs: installed ? 1 : 0, installed }] });
@@ -77,15 +84,19 @@ try {
   assert.deepEqual(await page.locator('[data-testid^="create-group-"]').allTextContents(), ["做图片", "做视频", "做声音"]);
   assert.equal(await page.getByTestId("create-skillpack").isVisible(), false);
   await click("create-group-video");
-  await page.locator("textarea#reel").fill("小猫在雨里捡到一封信。");
+  await page.getByRole("button",{name:"填入示例",exact:true}).click();
+  const scene = await page.locator("textarea#reel").inputValue();
   const quality = page.getByLabel("配音音质");
   const voice = page.getByLabel("音色", { exact:true });
   assert.deepEqual(await voice.locator("option").allTextContents(), ["甜美女声", "清朗男声", "温润男声", "灵动童声"]);
   assert.equal(await quality.isVisible(), false);
   await voice.selectOption("Gentleman");
+  await page.getByRole("button",{name:"免费预览费用",exact:true}).click();
+  assert.match(await page.getByTestId("studio-cast").textContent(), /旁白 · 温润男声.*小猫 · 灵动童声.*小狗 · 清朗男声/);
   await click("studio-advanced");
   assert.equal(await quality.inputValue(), "minimax-speech-2.8-turbo");
   await quality.selectOption("minimax-speech-2.8-hd");
+  assert.equal(await page.getByTestId("studio-cast").count(),0);
   await page.getByLabel("自动环境声").uncheck();
   await click("studio-advanced");
   assert.match(await page.getByTestId("studio-advanced").textContent(), /HD/);
@@ -98,7 +109,7 @@ try {
   await click("studio-advanced");
   assert.equal(await quality.inputValue(), "minimax-speech-2.8-turbo");
   await click("create-group-video");
-  assert.equal(await page.locator("textarea#reel").inputValue(), "小猫在雨里捡到一封信。");
+  assert.equal(await page.locator("textarea#reel").inputValue(), scene);
   assert.equal(await voice.inputValue(), "Gentleman");
   assert.equal(await quality.isVisible(), false);
   await click("studio-advanced");

@@ -70,7 +70,7 @@ function buildSkillPackBlob(dir: string): string {
   return [
     "使用本机 U-King 的 uking-aigc 技能。先读该目录的 SKILL.md，再从技能目录运行脚本。",
     `技能目录为 ${dir}`,
-    "做漫剧和配音可用 creator.mjs --file request.json --dry-run，先预览预算。配音默认标准音质，仅明确要求高清时在请求中设 speech_model 为 minimax-speech-2.8-hd。只有得到明确授权才能改用 --yes。",
+    "做漫剧和配音可用 creator.mjs --file request.json --dry-run。每镜可写 画面 | 角色：台词 | 角色：回应，先核对 cast 和预算。配音默认标准音质，仅明确要求高清时在请求中设 speech_model 为 minimax-speech-2.8-hd。只有得到明确授权才能改用 --yes。",
     "作图用 gen-image.mjs，视频用 gen-video.mjs，配音和转写用 gen-tts.mjs 和 gen-asr.mjs。",
     "有歌词的歌曲用 gen-music.mjs，背景配乐用 gen-bgm.mjs。先用 --dry-run 预览请求。",
     "脚本位于 scripts 子目录。运行 node scripts/list-models.mjs --json 可以核对可用模型。",
@@ -275,7 +275,7 @@ export function SkillPack({
       <section className="rounded-card border border-white/[0.06] bg-bg-2 px-5 py-4 space-y-3" data-testid="creative-cli">
         <h3 className="text-[13px] font-semibold text-ink-0">{t("用命令行做漫剧和配音")}</h3>
         <p className="text-xs text-ink-2">{t("把示例保存为 request.json。先免费预览，确认预算后再执行对应的生成命令。")}</p>
-        <CodeBlock text={JSON.stringify({kind:"reel",text:"小猫在雨里捡到一封信。\n它沿着脚印走向石桥。"})} onToast={onToast} />
+        <CodeBlock text={JSON.stringify({kind:"reel",voice:"Gentleman",text:"雨里，小猫捡到一封信 | 信上只有一个爪印。\n小猫跑过石桥 | 它跟着小小的脚印，跑过石桥。\n小狗撑着红伞 | 小猫：是你写的？ | 小狗：嗯，想和你一起回家。"})} onToast={onToast} />
         <CodeBlock text="./u-king-mini action run runtime.creator.plan --input-file request.json --no-input --json" onToast={onToast} />
         <p className="text-xs text-ink-2">{t("配音将 reel 改为 tts。复用预览文件，获得付费授权后在对应命令末尾加 --yes。")}</p>
         {["reel", "tts"].map(type => <CodeBlock key={type} text={`./u-king-mini action run runtime.creator.${type}.submit --input-file request.json --json --no-input`} onToast={onToast} />)}

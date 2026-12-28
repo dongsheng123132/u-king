@@ -87,9 +87,9 @@ export const ACTION = {
   RUNTIME_CREATOR_IMAGE_RETRY_DOWNLOAD: "runtime.creator.image.retry_download",
   /** With explicit approval, give a prompt to spend device wallet credit or a task_id alone to retrieve a song without a new order. Identical prompts reuse the wallet's local receipt. If delivery fails, keep the task ID and retry retrieval only. Requires Node.js 20 or later. */
   RUNTIME_CREATOR_MUSIC_SUBMIT: "runtime.creator.music.submit",
-  /** 虾盘云支持漫剧、配音和 AI 分镜。只在本机预览，kind 用 reel、tts 或 script。每行一镜，可写 画面 | 旁白。实际生成请进入 AI 创作。 */
+  /** 虾盘云支持漫剧、配音和 AI 分镜。只在本机预览，kind 用 reel、tts 或 script。每行一镜，可写 画面 | 旁白 或 画面 | 角色：台词 | 角色：回应。预览自动分配的音色和费用。实际生成请进入 AI 创作。 */
   RUNTIME_CREATOR_PLAN: "runtime.creator.plan",
-  /** Spend wallet credit on text only. Returns editable scene | narration lines. No images or videos. */
+  /** Spend wallet credit on text only. Returns editable shots with narration, named dialogue and suggested voices. No images or videos. */
   RUNTIME_CREATOR_REEL_SCRIPT: "runtime.creator.reel.script",
   /** Spend wallet credit on illustration and speech, plus video only in video mode. Returns a complete subtitled MP4. Preview with runtime.creator.plan first. */
   RUNTIME_CREATOR_REEL_SUBMIT: "runtime.creator.reel.submit",

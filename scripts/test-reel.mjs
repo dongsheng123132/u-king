@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { scriptShots } from "../src-tauri/skills/aigc/scripts/reel-cast.mjs";
 import { camera, captions, comicAss, weather, measureSpeech } from "../src-tauri/skills/aigc/scripts/reel-finish.mjs";
 
 const src = fileURLToPath(new URL("../src-tauri/skills/aigc/scripts/", import.meta.url));
@@ -23,7 +24,7 @@ function local(t) {
     assert.equal(result.status, 0, result.stderr);
     return result.stdout;
   };
-  for (const name of ["gen-reel", "gen-stitch", "reel-finish", "reel-assets", "xiapan-files", "xiapan-api", "xiapan-http"]) {
+  for (const name of ["gen-reel", "gen-stitch", "reel-cast", "reel-finish", "reel-assets", "xiapan-files", "xiapan-api", "xiapan-http"]) {
     copyFileSync(join(src, name + ".mjs"), join(dir, name + ".mjs"));
   }
   for (const kind of ["tts", "image", "video"]) {
@@ -193,4 +194,40 @@ test("overlong narration blocks image orders and delivery", t => {
   assert.match(result.error, /旁白过长/);
   assert.deepEqual(calls().map(c => c[0]), ["tts"]);
   assert.equal(existsSync(join(dir,"film.mp4")), false);
+});
+
+test("auto-casting respects named speakers, never reads labels, and reuses a line across shots", t => {
+  const { story, run, calls, ff, dir } = local(t);
+  ff("testsrc2=size=320x240", "-frames:v", "1", "demo.png");
+  ff("sine=frequency=320:duration=1:sample_rate=32000", "-b:a", "96k", "demo.mp3");
+  const board = { ...story, voice:"Gentleman", characters:{ 小猫:{}, 小狗:{} }, shots:[
+    { image:"窗外", lines:[{text:"故事开始。"}, {speaker:"小猫",text:"是你写的？"}] },
+    { image:"屋里", lines:[{speaker:"小猫",text:"是你写的？"}, {speaker:"小狗",text:"嗯，想和你一起回家。"}] },
+  ] };
+  const result = run(board, ["--keep"]);
+  assert.equal(result.shots,2);
+  assert.equal(result.subtitles,4);
+  assert.equal(result.caption_count,4);
+  assert.deepEqual(calls().filter(a=>a[0]==="tts").map(a=>[a[2],a[4]]),[
+    ["故事开始。","Gentleman"],["是你写的？","LittleGirl"],["嗯，想和你一起回家。","Marcus"]
+  ]);
+  const render = readdirSync(join(dir,"session")).find(s => s.startsWith(".render-"));
+  const ass = readFileSync(join(dir,"session",render,"lines.ass"), "utf8");
+  assert.match(ass,/小狗：嗯，想和你一起回家/);
+  assert.doesNotMatch(ass,/旁白：/);
+});
+
+test("voice hints are scoped to a whole script, narrator-only requests retain their original cache keys", () => {
+  const speech = "露台 | 旁白：天亮了。 | 小猫：走吗？\n巷口｜小狗: 好！｜小猫（灵动童声）：来吧。";
+  const board = scriptShots(speech, "Gentleman");
+  assert.deepEqual(board.characters, {旁白:{voice:"Gentleman"},小猫:{voice:"LittleGirl"},小狗:{voice:"Marcus"}});
+  assert.deepEqual(board.shots[1].lines, [{speaker:"小狗",text:"好！"},{speaker:"小猫",text:"来吧。"}]);
+  assert.deepEqual(scriptShots("夜 | 灯亮了。", "Cherry"), {
+    shots:[{image:"夜",lines:[{speaker:"A",text:"灯亮了。"}]}],characters:{A:{voice:"Cherry"}}
+  });
+  const roles = scriptShots("车站 | 甲：一 | 乙：二 | 丙：三 | 丁：四\n船 | 戊：五 | 甲：六","Marcus");
+  assert.equal(new Set(Object.values(roles.characters).map(c=>c.voice)).size,4);
+  assert.equal(roles.shots[1].lines[1].speaker,"甲");
+  for (const text of ["家 | 兔子：", "车站 | 哥哥：--key", "桥 | 小猫：好 | 小狗（不明）：走", "家 | 甲（童声）：嗯 | 甲（女声）：好","河边 | a | b | c | d | e"])
+    assert.throws(()=>scriptShots(text,"Gentleman"),e=>e.invalid);
 });
