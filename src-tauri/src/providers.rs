@@ -8534,7 +8534,7 @@ fn curl_post_json_status(
 }
 
 /// 带超时的 POST JSON。作图返回 1~2MB base64 + 模型出图本身慢，60s 不够（实测客户机
-/// curl 退出码 28：60s 内只收到 286KB/1.7MB → 超时）。作图链路用 180s。
+/// curl 退出码 28：60s 内只收到 286KB/1.7MB → 超时）。作图链路的等待时间由 IMAGE_GEN_TIMEOUT_S 控制。
 fn curl_post_json_timeout(
     url: &str,
     headers: &[String],
@@ -9068,8 +9068,7 @@ pub struct ImageResult {
     pub model: String,
     /// 上游改写后的实际 prompt（DALL·E 系会返回）
     pub revised_prompt: Option<String>,
-    /// 若本图是「原模型被安全系统拒绝后自动换模型重画」出来的，这里记原模型的友好名
-    /// （如 "GPT Image 2"）。前端据此提示客户「已自动换 Seedream 重画」。正常出图为 None。
+    /// 兼容旧版响应。新请求只提交所选模型一次。
     pub fallback_from: Option<String>,
 }
 
@@ -9164,7 +9163,7 @@ pub fn set_draw_route(provider_id: &str, model: &str) -> Result<DrawRoute, Strin
         ));
     }
     // 🔴 非默认路径**必须**指定模型。留空看着像"用作图页选的那个"，可作图页那个下拉列的是
-    // 虾盘云的模型 id（gpt-image-2 / seedream-4-0 …），拿去打别人的端点基本必 404 ——
+    // 虾盘云的模型 id（gpt-image-2 / qwen-image-2.0 …），拿去打别人的端点基本必 404 ——
     // 而且客户端一切正常、报错来自上游，客户只会归因成"这功能坏了"。
     // 一个含义是谎话的选项，不如不给。虾盘云那条不受此限：它的模型真相源就是作图页。
     if id != XIAPAN_ID && model.trim().is_empty() {
@@ -9238,6 +9237,15 @@ impl DrawEndpoint {
             _ => requested.to_string(),
         }
     }
+
+    /// 历史记录和手填值可能还指向已下线的内置模型。自定义供应商独立管理模型名。
+    fn request_model(&self, requested: &str) -> Result<String, String> {
+        let model = self.effective_model(requested);
+        if self.builtin && matches!(model.trim(), "qwen-image" | "qwen-image-edit-plus" | "seedream-4-0") {
+            return Err("这个作图模型已下线。请重新选择模型，确认价格后再提交。".into());
+        }
+        Ok(model)
+    }
 }
 
 /// 解析作图路由。**所有出图路径都从这里问一次**（GUI / 影核动作 / 小程序 / agent 工具）。
@@ -9287,120 +9295,59 @@ pub fn draw_route_view() -> DrawRouteView {
 /// 改到 600s（原先两边都卡在 300s，只改客户端超时无效——nginx 会先把连接掐掉）。
 const IMAGE_GEN_TIMEOUT_S: u32 = 600;
 
-/// 「安全拒绝」兜底模型：GPT Image（Azure）拒了真人 / 敏感照片编辑时换它重画。
-/// 选 seedream-4-0（字节）——挑的是**审核宽松**：对真实照片编辑不挑剔、中文听得懂、
-/// `/v1/images/edits` 端点 1024×1024 直接可用（seedream-4-5 要 ≥3.6M 像素尺寸，gemini 系不支持
-/// edits 端点，故选 4-0）。这条看的是「换个不那么严的审核」，不是「换个更稳的供应商」。
-const SAFETY_FALLBACK_EDIT_MODEL: &str = "seedream-4-0";
-
-/// 「上游挂了」兜底模型 —— 挑的标准和上面**完全不同**：要的是**供应商独立**。
-///
-/// 2026-07-28 排查实锤（虾盘云 new-api abilities 路由表）：
-///   · gpt-image-2   → 渠道 5  图像中转 A
-///   · seedream-4-0  → 渠道 7  图像中转 A（**同一家**）
-///   · qwen-image / qwen-image-edit-plus → 渠道 2 阿里云百炼（**国内直连，不过任何中转商**）
-/// 所以上游故障时**绝不能**兜到 seedream —— 那是从一个中转商摔到同一个中转商，
-/// 中转商整体限速/欠费时（这正是当天的故障形态）两个一起死。只有阿里直连是真正独立的第二条腿。
-/// 两个端点分开配：qwen-image 只支持文生图，改图要用 qwen-image-edit-plus（两者均已对
-/// IMAGE_SIZES 各档实测通过）。
-const OUTAGE_FALLBACK_GEN_MODEL: &str = "qwen-image";
-const OUTAGE_FALLBACK_EDIT_MODEL: &str = "qwen-image-edit-plus";
-
-/// 是否为上游「内容安全系统拒绝」错误（GPT Image 的 Azure 安全过滤最典型：真人肖像 / 品牌 IP）。
-/// 用于判断值不值得自动换个更宽松的模型重试一次。
-fn is_safety_rejection(e: &str) -> bool {
-    let low = e.to_lowercase();
-    low.contains("safety system")
-        || low.contains("rejected by the safety")
-        || low.contains("content filter")
-        || low.contains("content_policy")
-        || low.contains("content policy")
-}
-
-/// 是否为「上游供应商自己挂了」——换个模型就能好，重试同一个模型没用。
-///
-/// 2026-07-28 实锤：gpt-image-2 的海外中转商出口 IP 被 Cloudflare 限速，全量返回
-/// `429 {"upstream_message":"OpenAI was rate limited by Cloudflare (error code: 1015)"}`。
-/// 服务端把它翻成「请求太频繁…避免连续快速点击生成按钮」，**归属判反**：客户没点快，
-/// 等多久都不会好。这种情况下唯一有效的动作是换供应商，所以后端直接替他换一次。
-///
-/// 判定**故意收窄**，只认「换个供应商就能解决」的：
-///   · 429 / rate limit / Cloudflare 1015 / 服务器繁忙 / 过载
-///   · 5xx / bad gateway / 网关抖动
-/// 明确**不认**（换模型无济于事，换了只会白烧一次钱）：
-///   · 余额不足、Key 无效     —— 换哪个模型都一样没钱
-///   · 安全拒绝               —— 走上面 `is_safety_rejection` 那条路
-///   · 尺寸不合法             —— 参数错，换模型只会换个报错
-///   · 超时                   —— 已经等了 10 分钟，再换一个模型等于让客户再等 10 分钟
-fn is_upstream_outage(e: &str) -> bool {
-    let low = e.to_lowercase();
-    // 先排除「换模型也救不了」的，避免关键词误伤（如余额报错里恰好带 5xx 字样）
-    if low.contains("quota")
-        || low.contains("insufficient")
-        || low.contains("invalid token")
-        || low.contains("unauthorized")
-        || e.contains("余额不足")
-        || e.contains("额度不足")
-        || is_safety_rejection(e)
+/// 上游可能已接单。不能根据本地超时推断失败后再提交付费请求。
+fn image_timeout(error: &str) -> bool {
+    let low = error.to_ascii_lowercase();
+    if low.starts_with("http 4") && !low.starts_with("http 408") { return false; }
+    low.starts_with("http 408：")
+        || low.starts_with("http 504：")
+        || low.starts_with("http 504 ")
         || low.contains("timed out")
         || low.contains("timeout")
-        || e.contains("(28)")
-        || e.contains("超时")
-    {
-        return false;
-    }
-    low.contains("rate limit")
-        || low.contains("rate_limited")
-        || low.contains("too many requests")
-        || low.contains("error code: 1015")
-        || low.contains("overloaded")
-        || low.contains("bad gateway")
-        || low.contains("service unavailable")
-        || low.contains("\"429\"")
-        || low.contains(" 429")
-        || low.contains("(429)")
-        || low.contains("502")
-        || low.contains("503")
-        || low.contains("504")
-        || e.contains("太频繁")
-        || e.contains("限流")
-        || e.contains("繁忙")
+        || error.contains("(28)")
+        || error.contains("超时")
 }
 
-/// 模型 id → 给客户看的友好名（`fallback_from` 用；前端据此提示「已自动换 X 重画」）。
-fn friendly_image_model_name(id: &str) -> String {
-    match id {
-        "gpt-image-2" => "GPT Image 2".to_string(),
-        "seedream-4-0" => "Seedream 4.0".to_string(),
-        "qwen-image" | "qwen-image-edit-plus" => "通义千问图片".to_string(),
-        other => other.to_string(),
+#[test]
+fn retired_image_models_are_not_submitted_or_silently_repriced() {
+    let route = DrawEndpoint::builtin();
+    for id in ["qwen-image", "qwen-image-edit-plus", "seedream-4-0"] {
+        assert!(route.request_model(id).unwrap_err().contains("已下线"));
+        let mut custom = route.clone();
+        custom.builtin = false;
+        custom.model = Some(id.to_string());
+        assert_eq!(custom.request_model("demo").unwrap(), id);
+    }
+    for id in ["gpt-image-2.6-1k", "gpt-image-2", "qwen-image-2.0"] {
+        assert_eq!(route.request_model(id).unwrap(), id);
     }
 }
 
-/// seedream 兜底时的尺寸：seedream-4-0 认「宽x高」像素值（实测 1024×1024 可用），不认 "auto" /
-/// 比例文字。故用户尺寸是合法 WxH 就沿用（保留竖/横构图意图），否则退回 1024×1024。
-fn seedream_edit_size(size: &str) -> String {
-    let s = size.trim();
-    let parts: Vec<&str> = s.split(|c| c == 'x' || c == 'X').collect();
-    if parts.len() == 2
-        && parts[0].trim().parse::<u32>().is_ok()
-        && parts[1].trim().parse::<u32>().is_ok()
-    {
-        s.to_string()
-    } else {
-        "1024x1024".to_string()
+#[test]
+fn image_timeout_survives_legacy_json_and_html() {
+    let route = DrawEndpoint::builtin();
+    for body in [
+        r#"{"error":{"message":"上游图片服务暂时异常","code":"upstream_error"}}"#,
+        r#"{"error":{"message":"作图服务响应超时","code":"upstream_timeout"}}"#,
+        "<html>Gateway Timeout</html>",
+    ] {
+        let err = parse_provider_response(&format!("{body}\n504")).unwrap_err();
+        assert!(image_timeout(&err));
+        let shown = friendlier_image_error(err, &route);
+        assert!(shown.contains("超时") && shown.contains("核对"));
     }
+    for err in ["HTTP 503：服务繁忙", "HTTP 400：size 1504x1504", "HTTP 401：unauthorized", "HTTP 400：invalid timeout parameter"] {
+        assert!(!image_timeout(err));
+    }
+    assert!(image_timeout("curl 退出码 (28)"));
+    assert!(image_timeout("The upstream image service timed out."));
 }
 
-/// 把底层 curl 超时（退出码 28 / "timed out"）翻成小白能懂、且对「已经在用 gpt-image-2」也成立的
-/// 话术（旧文案一律叫人「改用 GPT Image 2」，但人家正是用它超时的，自相矛盾）。其余错误原样透出。
-///
-/// 🔴 **钱和 Key 那两条必须跟着路由走**（2026-08-22 解绑虾盘云时补的）：客户把作图改到自己
-/// 那家之后，钱压根不在虾盘云扣、Key 也不是我们发的 —— 再劝他「点右上角充值」是把人往
-/// 反方向指。这个项目栽过同型的跟头（Mac 上念 Windows 的装机清单）：**平台/路由分支只做到
-/// 后端、文案层没跟上，跑道全绿而客户看到的是错的**。
 fn friendlier_image_error(e: String, route: &DrawEndpoint) -> String {
     let low = e.to_lowercase();
+    if image_timeout(&e) {
+        return "作图响应超时，尚未收到完整图片。请先核对生成记录和消费明细，避免重复提交。".to_string();
+    }
     // 余额不足（预扣失败）：翻成人话 + 引导充值（与视频侧一致，别把它当 bug）
     if low.contains("quota is not enough") || e.contains("余额不足") || low.contains("insufficient") {
         return if route.builtin {
@@ -9437,12 +9384,6 @@ fn friendlier_image_error(e: String, route: &DrawEndpoint) -> String {
 可以在尺寸下拉里选预设（已内置「3:4 竖图」），或按这条报错里给出的可用档位手填。"
             .to_string();
     }
-    if e.contains("(28)") || low.contains("timed out") || low.contains("timeout") {
-        return "出图超时了：这张图偏复杂（文字 / 要素越多，AI 画得越久），或当前网络较慢。\
-建议 ① 把描述精简一点 ② 尺寸先用「1:1 方图」 ③ 过一两分钟再重试一次。\
-（已把最长等待放宽到 10 分钟，仍超时多半是这一张太复杂）"
-            .to_string();
-    }
     // 网关/反代瞬时抖动：上游返回 502/503/504 的 HTML 错误页而非 JSON，之前直接把整段
     // <html>...openresty... 原文糊给用户看（issue #120 实锤）。识别出来翻成人话，别吓人。
     if low.contains("<html") && (low.contains("502") || low.contains("503") || low.contains("504")
@@ -9466,8 +9407,7 @@ fn sanitize_quality(q: Option<&str>) -> &'static str {
     }
 }
 
-/// 文生图跑一次（**不翻译**报错）—— 原始报错要留给 `is_upstream_outage` / `is_safety_rejection`
-/// 判定用；翻译在最外层统一做（与 `generate_image_edit::edit_once` 同一约定）。
+/// 单次文生图，错误由调用方统一处理。
 fn generate_once(
     gen_url: &str,
     api_key: &str,
@@ -9511,7 +9451,7 @@ pub fn generate_image(
     if prompt.trim().is_empty() {
         return Err("请先输入要画的内容".into());
     }
-    let model = &route.effective_model(model);
+    let model = &route.request_model(model)?;
     let model = model.as_str();
 
     // 逐次落日志：作图是投诉最多的功能，而在此之前这条链路**一行日志都不写** ——
@@ -9528,51 +9468,8 @@ pub fn generate_image(
         ),
     );
 
-    let first = generate_once(&route.gen_url, api_key, prompt, model, size, quality);
-    if let Err(e) = &first {
-        crate::ulog::write("draw", &format!("主模型 {model} 失败：{e}"));
-    }
-
-    // 两种「换个模型就能好」的失败自动重画一次，客户零操作。**兜到不同的模型**，理由见两个常量的注释。
-    //
-    // 安全拒绝这条对文生图同样必要，别以为只有改真人照片才会踩：2026-07-28 实测
-    // 「烧烤店海鲜烤串宣传图」这么一句人畜无害的话就被 Azure 安全系统拒了（同一句写详细点又能过，
-    // qwen 侧完全没问题）——纯误杀。客户看到「安全系统拒绝了这个提示词」只会一头雾水。
-    //
-    // 🔴 **只在默认（虾盘云）路径上兜底**。两个兜底模型 id 是按虾盘云的渠道路由表挑的
-    // （见两个常量的注释：qwen-image 走阿里直连、seedream 走图像中转 A）——
-    // 客户自己的端点上多半根本没有这两个 id，兜过去只会把一个能看懂的上游报错换成
-    // 「model not found」，还白等一轮 10 分钟。
-    let fallback_model = match &first {
-        _ if !route.builtin => None,
-        Err(e) if is_upstream_outage(e) => Some(OUTAGE_FALLBACK_GEN_MODEL),
-        Err(e) if is_safety_rejection(e) => Some(SAFETY_FALLBACK_EDIT_MODEL),
-        _ => None,
-    }
-    .filter(|fb| *fb != model);
-
-    let result = match (first, fallback_model) {
-        (Ok(img), _) => Ok(img),
-        // 兜底模型不认 quality（那是 gpt-image 系专属），传 None。
-        (Err(e), Some(fb)) => {
-            crate::ulog::write("draw", &format!("触发兜底：{model} → {fb}"));
-            match generate_once(&route.gen_url, api_key, prompt, fb, size, None) {
-                Ok(mut img) => {
-                    crate::ulog::write("draw", &format!("兜底 {fb} 出图成功"));
-                    img.fallback_from = Some(friendly_image_model_name(model));
-                    Ok(img)
-                }
-                // 兜底也没成 → 回**原始**报错。别把兜底模型的报错糊给客户，
-                // 那会让他以为是自己选的模型坏了（他选的是 gpt-image-2）。
-                Err(e2) => {
-                    // 两条报错都留痕：客户只看得到原始那条，排障时另一条往往才是真因。
-                    crate::ulog::write("draw", &format!("兜底 {fb} 也失败：{e2}"));
-                    Err(e)
-                }
-            }
-        }
-        (Err(e), None) => Err(e),
-    };
+    // 切换模型需要用户重新选择。自动重画可能重复收费或改变单价。
+    let result = generate_once(&route.gen_url, api_key, prompt, model, size, quality);
 
     // 统一翻中文：上游 error body（余额不足 / 安全拒绝 / 尺寸不支持）和 curl 层报错都过这一道，
     // 否则英文原文直接糊给客户看（老 bug：friendlier 只套了 curl 层，漏了 body 层）。
@@ -9608,7 +9505,7 @@ pub fn generate_image_edit(
     if images_b64.is_empty() {
         return Err("请先拖入或选择至少一张参考图".into());
     }
-    let model = &route.effective_model(model);
+    let model = &route.request_model(model)?;
     let model = model.as_str();
 
     let pid = std::process::id();
@@ -9642,39 +9539,8 @@ pub fn generate_image_edit(
     std::fs::write(&prompt_file, prompt.as_bytes())
         .map_err(|e| format!("写提示词临时文件失败: {e}"))?;
 
-    // 先按用户选的模型跑一次（edit_once 返回**未翻译**的原始报错，便于识别失败类型）。
-    let first = edit_once(&route.edit_url, api_key, &prompt_file, model, size, &paths);
-
-    // 两种「换个模型就能好」的失败，自动换一次再试（客户零操作）。**两条路兜到不同的模型**，
-    // 因为要解决的问题根本不同：
-    //   ① 安全拒绝  → 换审核更宽松的 Seedream（同为中转商无所谓，问题出在审核不在可用性）；
-    //   ② 上游挂了  → 必须换**供应商独立**的阿里直连，绝不能兜到同样走图像中转 A 的 Seedream。
-    // 换模型无济于事的失败（余额不足 / 尺寸不合法 / 超时）不在这里兜——见 is_upstream_outage 的注释。
-    // 非默认路径一律不兜（理由同文生图那处：这两个 id 是虾盘云渠道表里的，别家没有）。
-    let fallback_model = match &first {
-        _ if !route.builtin => None,
-        Err(e) if is_upstream_outage(e) => Some(OUTAGE_FALLBACK_EDIT_MODEL),
-        Err(e) if is_safety_rejection(e) => Some(SAFETY_FALLBACK_EDIT_MODEL),
-        _ => None,
-    }
-    .filter(|fb| *fb != model);
-
-    let result = match (first, fallback_model) {
-        (Ok(img), _) => Ok(img),
-        (Err(e), Some(fb)) => {
-            let fb_size = seedream_edit_size(size);
-            match edit_once(&route.edit_url, api_key, &prompt_file, fb, &fb_size, &paths) {
-                Ok(mut img) => {
-                    img.fallback_from = Some(friendly_image_model_name(model));
-                    Ok(img)
-                }
-                // 兜底也没成 → 回**原始**报错。别把兜底模型的报错糊给客户，
-                // 那会让他以为是自己选的模型坏了。
-                Err(_) => Err(e),
-            }
-        }
-        (Err(e), None) => Err(e),
-    };
+    // 与文生图相同，参考图只发给用户选择的模型一次。
+    let result = edit_once(&route.edit_url, api_key, &prompt_file, model, size, &paths);
 
     // 清理临时文件（无论成败）
     for p in &paths {
@@ -9687,8 +9553,7 @@ pub fn generate_image_edit(
         .map_err(|e| friendlier_image_error(e, &route))
 }
 
-/// 跑一次图生图（build multipart args + curl + parse）。返回**未翻译**的原始报错，
-/// 便于上层 `is_safety_rejection` 判断要不要换模型兜底；翻中文由调用方在最后统一做。
+/// 单次改图，保留 HTTP 状态，兼容只返回通用错误文案的旧网关。
 fn edit_once(
     edit_url: &str,
     api_key: &str,
@@ -9708,7 +9573,7 @@ fn edit_once(
     // ⚠️ 不传 response_format：gpt-image-2（默认/推荐模型）的 **edits 端点拒绝 response_format**
     // → HTTP 400 "Unknown parameter: 'response_format'"（2026-06-22 Mac 裸网实测）。gpt-image-2 本就
     // 默认回 b64；seedream/wanx 无论传不传都回 url（忽略它）。所以 edits 一律不传，最稳。
-    let mut args: Vec<&str> = vec!["-sS", "-m", &tmo, "-X", "POST", edit_url, "-H", &auth];
+    let mut args: Vec<&str> = vec!["-sS", "-m", &tmo, "-X", "POST", edit_url, "-H", &auth, "-w", "\n%{http_code}"];
     args.extend([
         "-F", &model_arg,
         "-F", &prompt_arg,
@@ -9721,8 +9586,7 @@ fn edit_once(
     }
 
     let out = curl(&args)?;
-    let v: Value = serde_json::from_str(&out)
-        .map_err(|_| format!("图生图响应不是 JSON：{}", snippet(&out, 300)))?;
+    let v = parse_provider_response(&out)?;
     parse_image_response(&v, model)
 }
 

@@ -230,33 +230,16 @@ function effectiveModel(model: string, hasRefs: boolean): string {
   return IMAGE_MODELS.find((x) => x.edits !== false)?.id ?? model;
 }
 
-/**
- * 出图失败后，这条该给什么建议？—— 得看**是哪种失败、用的哪个模型**。
- *
- * 老版本对所有非超时失败一律回一句「建议用 GPT Image 2，Seedream/万相存境外 CDN 下不回来」。
- * 2026-07-28 这句同时踩了三个错：
- *   ① gpt-image-2 的上游被 Cloudflare 限速（1015）全量 429 时，客户**正用着它**，被劝去用它；
- *   ② 那句话把唯一还能用的国产模型劝退了；
- *   ③ 「万相存境外 CDN」本身就不对 —— 阿里系（qwen-image/万相）回的是国内乌兰察布 OSS。
- *
- * 返回空串 = 不追加建议（超时类后端话术已经给全了，再补一句只会更吵）。
- */
-function failureHint(error: string, model: string, t: TFn): string {
-  const e = error || "";
-  // 超时：后端已给出完整可操作话术（精简描述 / 换方图 / 过会儿重试），别再叠加。
-  if (/\(28\)|timed out|超时/i.test(e)) return "";
-  if (/重新生成可能再次计费|本地图片缺失或损坏/.test(e)) return "";
-  if (/境外\s*CDN|下载失败|传回来时网络中断/i.test(e)) {
+/** 超时和下载中断可能已有生成结果。不要引导立即重画。 */
+function failureHint(error: string, t: TFn): string {
+  if (/重新生成可能再次计费|本地图片缺失或损坏|避免重复提交/.test(error)) return "";
+  if (/\(28\)|timed out|timeout|超时|\b504\b|境外\s*CDN|下载失败|传回来时网络中断/i.test(error)) {
     return t("请先检查服务商的历史记录，重新生成可能再次计费。");
   }
-  // 上游限流 / 服务端繁忙：**不是客户点太快**，等也没用，得换供应商。
-  if (/太频繁|限流|rate.?limit|繁忙|忙不过来|\b429\b|overloaded/i.test(e)) {
-    return model.startsWith("gpt-image")
-      ? t("这是「GPT Image 2」的海外上游被限速了，不是你点太快，等多久都一样。点上面的模型下拉换成「Seedream 4.0」或「通义千问图片」（国产直连）就能出图。")
-      : t("这个模型的上游这会儿被限速了。点上面的模型下拉换一个模型再试。");
+  if (/太频繁|限流|rate.?limit|繁忙|忙不过来|\b(429|502|503)\b|overloaded/i.test(error)) {
+    return t("请稍后再试。切换模型前请确认价格。");
   }
-  // 其余非超时失败：给个中性的逃生口提示，别再钦定某个模型。
-  return t("可以点上面的模型下拉换一个模型再试（不同模型的上游是独立的，一个挂了另一个通常还在）。");
+  return "";
 }
 
 /** 跑一次作图：有参考图走图生图（edits），否则文生图（generations）。完成后通知当前作图页刷新历史。 */
@@ -293,9 +276,7 @@ async function runGenerate(onToast: (s: string) => void, t: TFn) {
       : await invoke<ImageResult>("generate_image", { prompt, model, size, quality });
     const ok = r.b64 || r.url;
     if (ok && r.fallback_from) {
-      // 后端自动换了模型重画（原模型被安全系统拒 / 原模型的上游挂了），得如实告诉客户换成了谁 ——
-      // 别再写死「已自动换 Seedream」：兜底模型按失败类型分两种（见 providers.rs 两个 FALLBACK 常量），
-      // 写死那句在换成通义千问时就是假话。`r.model` 是实际出图的模型，以它为准。
+      // 兼容仍返回替代模型信息的旧版后端。
       onToast(t("{from} 这次没画成，已自动换 {to} 重画好了", { from: r.fallback_from, to: r.model }));
     } else {
       onToast(ok ? t("出图成功") : t("未拿到图片"));
@@ -305,6 +286,10 @@ async function runGenerate(onToast: (s: string) => void, t: TFn) {
     if (msg.includes("服务已返回结果，但图片未能完整下载")) {
       // 下载中断已经记入作图历史，避免误报出图失败或建议再次付费生成。
       onToast(t("图片下载未完成，请查看作图记录。"));
+      return;
+    }
+    if (msg.includes("作图响应超时")) {
+      onToast(t("作图响应超时，尚未收到完整图片。请先核对生成记录和消费明细，避免重复提交。"));
       return;
     }
     // 余额/Key/网络/服务端过载/安全审核都不是 bug —— 别污染 bug 仓库，给人话。
@@ -411,7 +396,7 @@ export function Draw({
    * 作图走哪家（后端 `~/.uking/draw-route.json` 的回显）。
    *
    * 🔴 客户在「AI 设置」里把作图改到自己那家之后，这一页**必须当场说出来**：
-   * 底下那个模型下拉里列的是虾盘云的模型 id（gpt-image-2 / seedream-4-0 …），
+   * 底下那个模型下拉里列的是虾盘云的模型 id（gpt-image-2 / qwen-image-2.0 …），
    * 打到别人的端点上基本必 404 —— 一个选了必错的下拉，比没有下拉坏得多。
    * 所以自定义路由时：顶部挂 banner 说清走的谁，下面那个下拉整个收起来。
    * `null` = 还没拉到（首帧）→ 按默认渲染，别闪一下再变。
@@ -775,10 +760,8 @@ export function Draw({
                         ? "服务已返回结果，但图片未能完整下载。请先检查服务商的历史记录，重新生成可能再次计费。"
                         : it.error) : t("这条记录没有图片，请先检查已另存的副本。")}
                     </div>
-                    {/* 建议按「哪种失败 + 用的哪个模型」给（failureHint），别再一律钦定 GPT Image 2 ——
-                        它自己挂的时候，那句话正好把客户劝进死胡同。 */}
                     {(() => {
-                      const hint = it.error && !/传回来时网络中断/.test(it.error) && failureHint(it.error, it.model || "", t);
+                      const hint = it.error && !/传回来时网络中断/.test(it.error) && failureHint(it.error, t);
                       return hint ? <div className="text-ink-4">{hint}</div> : null;
                     })()}
                     <div className="pt-0.5">
