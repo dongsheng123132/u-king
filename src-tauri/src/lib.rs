@@ -8828,6 +8828,8 @@ pub fn run() {
             tasks::rename_task,
             tasks::record_task_activity,
             tasks::remove_task,
+            chatstore::panel::panel_history_load,
+            chatstore::panel::panel_history_save,
             chatstore::chat_archive_append,
             chatstore::chat_archive_load,
             chatstore::chat_archive_replace,

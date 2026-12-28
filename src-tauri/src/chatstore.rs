@@ -13,6 +13,8 @@
 //! 消息按 JSONL 保存。追加和替换都通过同目录的临时文件提交，归档在目录句柄之间移动。
 //! 活跃区与归档区共用一把锁，保存不能与移动或更新清单交错。
 
+pub(crate) mod panel;
+
 use crate::fs::confined::Directory;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -328,6 +330,13 @@ pub fn chat_session_archive(
         let (_guard, chats) = lock_chats_create()?;
         let archived = archived_dir(&chats, true)?;
         let mut manifest = read_archived_manifest(&archived)?;
+        let (panel_rows, panel_bytes) = panel::stats(&chats, &session_id)?;
+        if panel_rows > 0 && open_file(&chats, &filename)?.is_none()
+            && open_file(&archived, &filename)?.is_none()
+        {
+            // Panel-only sessions need a marker so the same restore and purge paths apply.
+            chats.write_file(OsStr::new(&filename), b"", true, || Ok(()))?;
+        }
         let Some(mut file) = open_file(&chats, &filename)? else {
             if open_file(&archived, &filename)?.is_some() {
                 if let Some(entry) = manifest
@@ -353,8 +362,8 @@ pub fn chat_session_archive(
             session_id,
             name: name.trim().to_string(),
             dir: dir.filter(|d| !d.trim().is_empty()),
-            message_count: history.lines().filter(|l| !l.trim().is_empty()).count() as u64,
-            size_bytes,
+            message_count: panel_rows + history.lines().filter(|l| !l.trim().is_empty()).count() as u64,
+            size_bytes: size_bytes + panel_bytes,
             archived_at_ms: now_ms(),
         };
         manifest
@@ -430,6 +439,11 @@ pub(crate) fn purge_archived_session(session_id: String, on_purged: impl FnOnce(
             return Ok(());
         };
         let mut manifest = read_archived_manifest(&archived)?;
+        if manifest.sessions.iter().any(|s| s.session_id == session_id)
+            && open_file(&archived, &name)?.is_some() && open_file(&chats, &name)?.is_none()
+        {
+            panel::purge(&chats, &session_id)?;
+        }
         remove_file(&archived, &name)?;
         let before = manifest.sessions.len();
         manifest.sessions.retain(|s| s.session_id != session_id);

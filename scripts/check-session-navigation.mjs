@@ -61,6 +61,8 @@ async function fixture(options = {}) {
       invoke: async (cmd, args) => {
         window.calls.push(cmd);
         switch (cmd) {
+          case "panel_history_load": return null;
+          case "panel_history_save": return "a".repeat(64);
           case "chat_send": {
             if (!lite) throw new Error("unexpected chat");
             window.lastTurn = [args.approvalMode, args.workspace, args.messages[0].content];

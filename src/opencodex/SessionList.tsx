@@ -25,6 +25,7 @@ import { useI18n } from "../i18n";
 import { AnchoredMenu } from "../components/AnchoredMenu";
 import { askConfirm } from "../lib/confirm";
 import { useWorkbenchOffer } from "./useWorkbenchOffer";
+import { migratePanelSession } from "./panelHistory";
 import { clearSessionMemory, clearSessionUiState, flushSessionBeforeArchive, isSessionBusy, releaseSessionArchiveLock } from "./sessionSaveBus";
 
 /**
@@ -198,6 +199,7 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
       return "failed";
     }
     try {
+      await migratePanelSession(id);
       await invoke("chat_session_archive", {
         sessionId: id,
         name: task?.name ?? "",

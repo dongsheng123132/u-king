@@ -1660,7 +1660,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
               </div>
             ) : engine === "claude" || engine === "codex" ? (
               /* claude / codex：都走结构化卡片（ChatPanel + agent/claude.rs / agent/codex.rs 的 JSONL） */
-              <ChatPanel key={engine} taskId={`${sessionId}-${engine}`} cwd={workspace} active={isActive} agent={engine} title={taskName} onRunInTerminal={pasteToTerminal}
+              <ChatPanel key={`${sessionId}-${engine}`} taskId={`${sessionId}-${engine}`} cwd={workspace} active={isActive} agent={engine} title={taskName} onRunInTerminal={pasteToTerminal}
                 onFirstPrompt={(text) => onTitle?.(promptTitle(text))}
                 onStatus={(status) => {
                   if (status === "running") rememberChatEngine(sessionId, engine);

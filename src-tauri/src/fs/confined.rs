@@ -207,7 +207,6 @@ mod platform {
             }
         }
 
-        #[cfg(target_os = "macos")]
         pub(crate) fn sync(&self) -> io::Result<()> {
             self.0.sync_all()
         }
@@ -598,6 +597,17 @@ mod platform {
             new_only: bool,
             check: impl Fn() -> io::Result<()>,
         ) -> io::Result<()> {
+            self.write_file_with_flush(leaf, data, new_only, false, check)
+        }
+
+        pub(crate) fn write_file_with_flush(
+            &self,
+            leaf: &OsStr,
+            data: &[u8],
+            new_only: bool,
+            write_through: bool,
+            check: impl Fn() -> io::Result<()>,
+        ) -> io::Result<()> {
             let temp = super::temp_name();
             let temp = OsStr::new(&temp);
             let mut file = OpenOptions::new()
@@ -610,7 +620,7 @@ mod platform {
             let result = result.and_then(|()| {
                 for delay in [25, 50, 100, 200] {
                     check()?;
-                    match self.commit(temp, leaf, new_only) {
+                    match self.commit(temp, leaf, new_only, write_through) {
                         Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
                             std::thread::sleep(Duration::from_millis(delay));
                         }
@@ -618,7 +628,7 @@ mod platform {
                     }
                 }
                 check()?;
-                self.commit(temp, leaf, new_only)
+                self.commit(temp, leaf, new_only, write_through)
             });
             if result.is_err() {
                 let _ = self.remove(temp);
@@ -626,7 +636,7 @@ mod platform {
             result
         }
 
-        fn commit(&self, temp: &OsStr, leaf: &OsStr, new_only: bool) -> io::Result<()> {
+        fn commit(&self, temp: &OsStr, leaf: &OsStr, new_only: bool, write_through: bool) -> io::Result<()> {
             use std::os::windows::ffi::OsStrExt;
             #[link(name = "kernel32")]
             unsafe extern "system" {
@@ -642,7 +652,8 @@ mod platform {
             };
             // Paths are anchored by the open, non-reparse ancestor handles. Omitting
             // MOVEFILE_REPLACE_EXISTING makes creation fail if the leaf already exists.
-            let flags = u32::from(!new_only);
+            const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+            let flags = u32::from(!new_only) | if write_through { MOVEFILE_WRITE_THROUGH } else { 0 };
             if unsafe { MoveFileExW(wide(temp).as_ptr(), wide(leaf).as_ptr(), flags) } != 0 {
                 Ok(())
             } else {

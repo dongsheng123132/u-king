@@ -105,6 +105,12 @@ setInterval(() => {
  */
 const isTerminalWindow = new URLSearchParams(location.search).get("pane") === "terminal";
 
+if (!isTerminalWindow) {
+  window.setTimeout(() => {
+    void import("./opencodex/panelHistory").then(m => m.migratePanelHistories()).catch(() => {});
+  }, 0);
+}
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <ErrorBoundary>
