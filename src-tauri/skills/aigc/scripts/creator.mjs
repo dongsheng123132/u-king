@@ -10,7 +10,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readReceipt, writeReceipt, withLock, validMedia } from "./xiapan-files.mjs";
 import { digest } from "./reel-assets.mjs";
-import { estimateCost } from "./xiapan-api.mjs";
+import { estimateCost, DEFAULT_SPEECH, SPEECH_RATES } from "./xiapan-api.mjs";
 import { requestJson, resolveKey } from "./xiapan-http.mjs";
 
 // Finder/CLI installations of the full Homebrew build are keg-only.
@@ -23,7 +23,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const hash = s => createHash("sha256").update(s).digest("hex");
 const fail = message => { throw new Error(message); };
 const invalid = message => { throw Object.assign(new Error(message), { invalid: true }); };
-const check = (value, choices) => choices.includes(value) ? value : invalid("选项无效，请检查创作类型、音色和画幅。");
+const check = (value, choices) => choices.includes(value) ? value : invalid("选项无效，请检查创作类型、音质、音色、环境声和画幅。");
 
 function run(script, args, input, timeout = 30000) {
   const r = spawnSync(process.execPath, [join(here, script), ...args, "--json", "--quiet"],
@@ -77,7 +77,7 @@ async function main() {
   try { req = JSON.parse(readFileSync(flags.file, "utf8").replace(/^\uFEFF/, "")); }
   catch { invalid("无法读取创作请求，请检查 UTF-8 JSON 文件。"); }
   const kind = check(req?.kind, ["tts", "reel", "script"]);
-  const fields = ["kind", "text", ...(kind === "script" ? [] : ["voice"]), ...(kind === "reel" ? ["mode", "ratio"] : [])];
+  const fields = ["kind", "text", ...(kind === "script" ? [] : ["voice", "speech_model"]), ...(kind === "reel" ? ["mode", "ratio", "ambience"] : [])];
   if (Object.keys(req).some(k => !fields.includes(k))) invalid("请求含不适用的字段。");
   const text = typeof req.text === "string" && req.text.trim();
   if (!text || text.includes("\0") || text.length > 6000) invalid("请输入创作内容，最多 6000 字。");
@@ -86,21 +86,27 @@ async function main() {
     if (preview) return { ok: true, dry_run: true, kind, model: scriptModel, ready: true };
     return draft(text, resolveKey({}));
   }
+  const speech_model = req.speech_model === undefined ? DEFAULT_SPEECH : check(req.speech_model, Object.keys(SPEECH_RATES));
   const temp = mkdtempSync(join(tmpdir(), "uking-studio-"));
   try {
     const storyFile = join(temp, "shots.json");
     const board = kind === "reel" ? story(text, voice, check(req.mode ?? "still", ["still", "video"]),
       check(req.ratio ?? "9:16", ["9:16", "16:9"])) : null;
-    if (board) writeFileSync(storyFile, JSON.stringify(board), { mode: 0o600 });
-    const args = board ? ["--storyboard", storyFile] : ["--voice", voice];
+    if (board) {
+      board.speech_model = speech_model;
+      board.ambience = req.ambience === undefined ? "auto" : check(req.ambience, ["auto", "off"]);
+      writeFileSync(storyFile, JSON.stringify(board), { mode: 0o600 });
+    }
+    const args = board ? ["--storyboard", storyFile] : ["--voice", voice, "--model", speech_model];
     const script = board ? "gen-reel.mjs" : "gen-tts.mjs";
     const p = run(script, [...args, "--dry-run"], board ? undefined : text);
     const units = p.billable_chars;
     // Local rate card, before reuse. Ranges include 5–15 s per generated clip.
-    const base = units * 0.0002 + (p.image_count || 0) * 0.03;
+    if ((board ? p.speech_model : p.model) !== speech_model) fail("配音模型与预览不一致，请更新创作技能。");
+    const base = units * SPEECH_RATES[speech_model] / 100000 + (p.image_count || 0) * 0.03;
     const video = p.video_count ? p.video_count * (estimateCost(p.video_model, 5, p.resolution) ?? NaN) : 0;
-    const plan = { ...p, kind, voice, billable_chars: units, ready: p.ready ?? true,
-      estimate_cny: [base + video, base + 3 * video].map(n => +n.toFixed(4)) };
+    const plan = { ...p, kind, voice, speech_model, billable_chars: units, ready: p.ready ?? true,
+      estimate_cny: [base + video, base + 3 * video].map(n => +n.toFixed(5)) };
     if (!Number.isFinite(units) || !plan.estimate_cny.every(Number.isFinite)) fail("无法估算用量，请检查创作技能版本。");
     if (preview) return plan;
     if (!plan.ready) fail(plan.blockers.join("；"));
@@ -114,7 +120,7 @@ async function main() {
       const old = readReceipt(receipt, fingerprint);
       if (old?.status === "done" && typeof old.file === "string" && dirname(old.file) === dir &&
           validMedia(old.file, board ? "video" : "audio") && lstatSync(old.file).isFile() && old.digest === digest(old.file))
-        return { ok: true, kind, file: old.file, reused: true, duration: old.duration, shots: old.shots, subtitles: old.subtitles };
+        return { ok: true, kind, file: old.file, reused: true, duration: old.duration, shots: old.shots, subtitles: old.subtitles, caption_count: old.caption_count, speech_model };
       if (!board && old && old.status !== "rejected") fail("原配音可能已扣费，请先核对原订单，已停止重复提交。");
       const out = join(dir, (board ? "comic-" : "voice-") + fingerprint.slice(0, 16) + (board ? ".mp4" : ".mp3"));
       if (!board) writeReceipt(receipt, { fingerprint, status: "submitting" });
@@ -126,12 +132,12 @@ async function main() {
         if (!board && e.rejected) writeReceipt(receipt, { fingerprint, status: "rejected" });
         throw e;
       }
-      const { file, duration, shots, clips, subtitles } = result;
+      const { file, duration, shots, clips, subtitles, caption_count } = result;
       if (dirname(file) !== dir || !validMedia(file, board ? "video" : "audio") ||
           (board && (shots !== board.shots.length || clips !== shots || subtitles !== shots || result.degraded)))
         fail("交付不完整，已保留制作记录，请检查素材。");
-      writeReceipt(receipt, { fingerprint, status: "done", file, digest: digest(file), duration, shots, subtitles });
-      return { ok: true, kind, file, duration, shots, subtitles };
+      writeReceipt(receipt, { fingerprint, status: "done", file, digest: digest(file), duration, shots, subtitles, caption_count, speech_model });
+      return { ok: true, kind, file, duration, shots, subtitles, caption_count, speech_model };
     });
   } finally { rmSync(temp, { recursive: true, force: true }); }
 }

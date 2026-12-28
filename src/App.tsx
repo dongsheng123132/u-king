@@ -34,7 +34,7 @@ import {
   Trash2,
   Wand2,
 } from "lucide-react";
-import type { SubTab } from "./Create";
+import type { SubTab } from "./lib/creationGroups";
 import { Wizard, TOOL_NAMES } from "./Wizard";
 // 工作台：U-Chat（Claude Code / 内置轻助手自动兜底）+ 终端 + 会话列表。
 // 维护助手（MaintenanceAssistant）已合并进工作台（装机/故障交接统一新开内置轻助手会话），不再保留双套聊天框。

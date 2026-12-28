@@ -106,11 +106,13 @@ async function check(mode) {
   const expected = [];
   await page.goto("https://fixture.invalid/");
   const click = async id => {
-    const target = page.getByTestId("cloud-" + id);
-    if (["music", "video", "cli", "reel", "tts"].includes(id) && !await target.isVisible()) {
+    const tab = { music: "tts", video: "reel" }[id] ?? id;
+    const target = page.getByTestId("cloud-" + tab);
+    if (["draw", "cli", "reel", "tts"].includes(tab) && !await target.isVisible()) {
       await page.getByTestId("cloud-creative").click();
     }
     await target.click();
+    if (tab !== id) await page.getByTestId("create-" + id).click();
   };
   const waitCall = cmd => page.waitForFunction(c => window.calls.some(([key]) => key === c), cmd);
   const finish = async () => {
@@ -125,6 +127,7 @@ async function check(mode) {
     };
     await page.setViewportSize({width:1120,height:760});
     await page.getByTestId("cloud-creative").click();
+    assert.deepEqual(await page.getByTestId("cloud-start").locator("details:has([data-testid=cloud-creative]) button").allTextContents(), ["做图片", "做视频", "做声音", "CLI 与技能"]);
     await snap("create-home");
     await click("reel");
     await button("填入示例").waitFor();
@@ -139,15 +142,18 @@ async function check(mode) {
     await button("生成漫剧").click();
     await waitCall("confirm");
     assert.deepEqual((await calls()).map(row=>row[0]), ["plan","confirm"]);
+    await page.getByLabel("配音音质").selectOption("minimax-speech-2.8-hd");
+    assert.equal(await button("生成漫剧").isVisible(), false);
+    assert.equal(await button("免费预览费用").isEnabled(), true);
     await button("AI 写分镜").click();
     await page.waitForFunction(()=>window.calls.length===3);
     assert.equal(await page.locator("#reel").inputValue(),story);
     await button("我的 AI").click();
     await click("tts");
     await page.locator("#tts").fill("unsaved local draft");
-    await page.getByTestId("create-reel").click();
+    await page.getByTestId("create-group-video").click();
     assert.equal(await page.locator("#reel").inputValue(),story);
-    await page.getByTestId("create-tts").click();
+    await page.getByTestId("create-group-sound").click();
     assert.equal(await page.locator("#tts").inputValue(),"unsaved local draft");
     await page.waitForFunction(()=>localStorage.getItem("uking.studio.last")==="tts");
     assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)), /unsaved local draft|小猫在雨里/);
@@ -161,14 +167,18 @@ async function check(mode) {
     await page.getByTestId("studio-recent").click();
     await page.getByText("voice-0123456789abcdef.mp3").waitFor();
     await snap("voice-return");
-    await page.getByTestId("create-reel").click();
+    await page.getByTestId("create-group-video").click();
     await page.locator("#reel").waitFor();
     assert.equal(await page.getByText("voice-0123456789abcdef.mp3").count(),0);
+    await button("我的 AI").click();
+    await click("draw");
+    assert.equal(await page.getByTestId("create-group-image").getAttribute("aria-pressed"),"true");
+    await page.waitForFunction(()=>localStorage.getItem("uking.studio.last")===null);
     expected.push(["recent","tts"]);
     return finish();
   }
   if (["deepseek-flash", model, "gemini-4-neon"].includes(mode)) {
-    assert.equal(await page.getByTestId("cloud-music").isVisible(), false);
+    assert.equal(await page.getByTestId("cloud-tts").isVisible(), false);
     const visible = await page.getByTestId("cloud-start").evaluate(el => [...el.querySelectorAll("button")].every(b => {
       const r = b.getBoundingClientRect();
       return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && r.top >= 0;

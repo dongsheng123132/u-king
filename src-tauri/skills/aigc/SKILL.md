@@ -18,6 +18,8 @@ description: 用虾盘云制作漫剧、短剧、配音、歌曲、歌词、纯�
 ```
 
 - 只做 MP3 用 `{"kind":"tts","text":"欢迎回家","voice":"Marcus"}`。Cherry 为女声，Marcus 为男声。
+- 漫剧和配音默认标准音质 `minimax-speech-2.8-turbo`。只有明确要求高清配音时才在请求里加 `"speech_model":"minimax-speech-2.8-hd"`，先重新预览。HD 费用更高，未开通或失败时不自动切换模型重试。
+- 漫剧自动调整人声音量、按短句打字幕。默认 `ambience` 为 `auto`，识别到雨景时在本机合成雨声，雨中跑动可带脚步声。只要人声就设为 `off`。这些后期处理不产生云端费用。
 - 漫剧可选 `ratio` 为 `16:9` 或默认 `9:16`。默认 `mode` 为 `still`。只有明确要逐镜生成视频时才设为 `video`，费用更高。
 - 需要另请云端写分镜才用 `kind: "script"`，只传 text，单独确认文字费用。结果是可编辑的分镜稿，不能当作成片。
 - `node scripts/creator.mjs --file request.json --dry-run --json` 本地预览。检查 ready、blockers 和 estimate_cny 估算区间，说明实际按钱包账单结算。漫剧需要 FFmpeg、ffprobe 和字幕滤镜。

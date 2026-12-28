@@ -13,7 +13,9 @@ const KNOWN = {
   "doubao-seedance-2-0-mini-260615": "★视频默认 · 快·省 · 文生/图生视频 · gen-video.mjs",
   "doubao-seedance-2-0-fast-260128": "视频 · 质量/价格平衡档",
   "doubao-seedance-2-0-260128": "视频 · 最高清商用档",
-  "gpt-4o-mini-tts": "★语音默认 · 文字转语音/配音 · gen-tts.mjs（音色 alloy/nova/onyx…）",
+  "minimax-speech-2.8-turbo": "★语音默认 · 标准配音 · gen-tts.mjs",
+  "minimax-speech-2.8-hd": "高清配音 · gen-tts.mjs --model minimax-speech-2.8-hd",
+  "gpt-image-2.6-1k": "漫剧默认插画 · gen-image.mjs --model gpt-image-2.6-1k",
 };
 
 // 按 id 命名归类（虾盘云无每模型能力元数据，靠命名 + 已知表）。

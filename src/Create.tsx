@@ -1,16 +1,8 @@
-/**
- * AI 创作 —— AI 作图 / 视频片段 / 漫剧 / 配音 / AI 歌曲 / CLI 与技能 / 海报二维码。
- *
- * 信息架构梳理：作图、视频片段和海报二维码是可直接使用的创作能力，统一放在核心入口「AI 创作」，
- * 不再散落在侧栏其它位置。（创作画布 2026-10-04 删除，见收敛方案证据表。）
- *
- * 本页只是壳：内部标签切换 + 懒挂载保活（访问过的 tab 用 display 切换不卸载，
- * 作图历史/视频轮询等页内状态不丢）。三个原页面（Draw/Video/QrMerge）保持独立、
- * 原路由不动（AI 专家页等深链仍可直达）。删除本页只需动 App.tsx + Sidebar（铁律④）。
- */
-import { lazy, type ReactNode, Suspense, useEffect, useState } from "react";
-import { Clapperboard, PanelsTopLeft, Mic, ExternalLink, Image as ImageIcon, Music2, QrCode, Terminal } from "lucide-react";
+// 三个创作入口共用原来的子页和深链。访问过的作图、视频等页面保活。
+import { lazy, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
+import { Ellipsis, ExternalLink, Terminal } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { creationGroups as groups, type SubTab } from "./lib/creationGroups";
 import { cn } from "./lib/cn";
 import { useI18n } from "./i18n";
 import type { DeviceKey } from "./lib/types";
@@ -21,19 +13,67 @@ const Studio = lazy(() => import("./components/Studio"));
 const Music = lazy(() => import("./components/Music").then((m) => ({ default: m.Music })));
 const QrMerge = lazy(() => import("./QrMerge").then((m) => ({ default: m.QrMerge })));
 
-/** 与 App.tsx 的 DeviceKey 同构（透传，不加工）。 */
-export type SubTab = "draw" | "video" | "reel" | "tts" | "music" | "qrmerge" | "skillpack";
-
-const SUBS: { id: SubTab; label: string; icon: typeof ImageIcon }[] = [
-  { id: "draw", label: "AI 作图", icon: ImageIcon },
-  // 视频是可被 CLI 编排复用的原子片段；这里直接提供视频片段入口。
-  { id: "video", label: "视频片段", icon: Clapperboard },
-  { id: "reel", label: "AI 漫剧", icon: PanelsTopLeft },
-  { id: "tts", label: "AI 配音", icon: Mic },
-  { id: "music", label: "AI 歌曲", icon: Music2 },
-  { id: "qrmerge", label: "AI 海报二维码", icon: QrCode },
-  { id: "skillpack", label: "CLI 与技能", icon: Terminal },
-];
+function CreationTabs({ sub, select, onToast }: {
+  sub: SubTab; select: (id: SubTab) => void; onToast: (s: string) => void;
+}) {
+  const { t } = useI18n();
+  const current = groups.find(group => group.tabs.some(([id]) => sub === id));
+  const more = useRef<HTMLDetailsElement>(null);
+  const go = (id: SubTab) => {
+    if (more.current) more.current.open = false;
+    select(id);
+  };
+  useEffect(() => {
+    const dismiss = (e: PointerEvent) => {
+      if (more.current?.open && !more.current.contains(e.target as Node)) more.current.open = false;
+    };
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, []);
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
+      <nav aria-label={t("AI 创作")} className="flex gap-1 rounded-xl bg-bg-3 p-1">
+        {groups.map(({ id, label, icon: Icon, tabs }) => (
+          <button key={id} data-testid={`create-group-${id}`} aria-pressed={id === current?.id}
+            onClick={() => go(tabs[0][0])}
+            className={cn("inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-[13px] font-medium sm:px-3.5",
+              id === current?.id ? "bg-accent/[0.14] text-accent" : "text-ink-2 hover:bg-white/[0.05]")}>
+            <Icon size={15} />{t(label)}
+          </button>
+        ))}
+      </nav>
+      <div className="order-last flex items-center gap-4 px-1 text-[13px] md:order-none">
+        {current ? current.tabs.map(([id, label]) => (
+          <button key={id} data-testid={`create-${id}`} aria-pressed={id === sub} onClick={() => go(id)}
+            className={cn("h-8 border-b-2", id === sub ? "border-accent font-medium text-ink-0" : "border-transparent text-ink-3 hover:text-ink-1")}>
+            {t(label)}
+          </button>
+        )) : <span className="text-ink-1">{t("CLI 与技能")}</span>}
+      </div>
+      <details ref={more} className="relative ml-auto text-[13px] text-ink-2"
+        onBlur={e => { if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false; }}
+        onKeyDown={e => { if (e.key === "Escape") { e.currentTarget.open = false; e.currentTarget.querySelector("summary")?.focus(); } }}>
+        <summary data-testid="create-more" aria-label={t("更多")}
+          className="flex h-9 cursor-pointer list-none items-center gap-1 rounded-lg px-2 hover:bg-white/[0.05] [&::-webkit-details-marker]:hidden">
+          <Ellipsis size={17} /><span className="hidden sm:inline">{t("更多")}</span>
+        </summary>
+        <div className="absolute right-0 z-20 mt-1 w-max rounded-xl border border-white/10 bg-bg-3 p-1 shadow-lg">
+          <button data-testid="create-skillpack" onClick={() => go("skillpack")}
+            className="flex h-9 w-full items-center gap-2 rounded-lg px-3 hover:bg-white/[0.06]">
+            <Terminal size={14} />{t("CLI 与技能")}
+          </button>
+          <button onClick={() => {
+            if (more.current) more.current.open = false;
+            void openUrl("https://tu.u-claw.org.cn/").catch(() => onToast(t("无法打开在线创作站")));
+          }} title={t("在线创作站：https://tu.u-claw.org.cn/（作图 / 视频 / 音乐，用浏览器打开）")}
+            className="flex h-9 w-full items-center gap-2 rounded-lg px-3 hover:bg-white/[0.06]">
+            <ExternalLink size={14} />{t("在线创作")}
+          </button>
+        </div>
+      </details>
+    </div>
+  );
+}
 
 function Fallback() {
   return (
@@ -60,7 +100,6 @@ export function Create({
   initialSub?: SubTab;
   onSelect: (id: SubTab) => void;
 }) {
-  const { t } = useI18n();
   const sub = initialSub;
   // 访问过的子页常驻渲染（display 切换保活）—— 与 App.tsx 的 TUI 保活同一手法
   const [mounted, setMounted] = useState<Set<SubTab>>(new Set([initialSub]));
@@ -83,43 +122,7 @@ export function Create({
     // 这里必须把高度与 min-w-0 一起往下传，否则子页出现超长改写提示词时会把整栏横向撑爆、
     // 把居中显示的图片和右侧按钮全部顶出视口（客户实拍「只剩大片空白、看不到图」的根因）。
     <div className="flex flex-col flex-1 min-h-0 min-w-0 w-full gap-4">
-      {/* 创作功能栏只在这个唯一的创作入口出现；不在全局侧栏再放第二组入口。 */}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 md:flex-row">
-      <nav aria-label={t("AI 创作")} className="flex shrink-0 gap-1.5 overflow-x-auto md:w-36 md:flex-col md:overflow-y-auto md:overflow-x-hidden">
-        {SUBS.map((s) => {
-          const Icon = s.icon;
-          const on = sub === s.id;
-          return (
-            <button
-              key={s.id}
-              data-testid={`create-${s.id}`}
-              aria-pressed={on}
-              onClick={() => go(s.id)}
-              className={cn(
-                "inline-flex shrink-0 items-center gap-1.5 px-3.5 h-9 rounded-lg border text-[13px] font-medium transition-colors md:w-full",
-                on
-                  ? "border-accent/40 bg-accent/[0.10] text-accent"
-                  : "border-white/[0.08] text-ink-2 hover:bg-white/[0.04]",
-              )}
-            >
-              <Icon size={14} />
-              {t(s.label)}
-            </button>
-          );
-        })}
-        {/* 在线创作（2026-10-21 用户要求；2026-11-03 改名）：站外的创作站入口。
-            站上不只是作图 —— 还有视频/画布等创作能力，所以不许再叫「在线作图」。 */}
-        <button
-          onClick={() => {
-            void openUrl("https://tu.u-claw.org.cn/").catch(() => {});
-          }}
-          title={t("在线创作站：https://tu.u-claw.org.cn/（作图 / 视频 / 音乐，用浏览器打开）")}
-          className="inline-flex shrink-0 items-center gap-1.5 px-3.5 h-9 rounded-lg border border-white/[0.08] text-ink-2 hover:bg-white/[0.04] md:w-full"
-        >
-          <ExternalLink size={14} />
-          {t("在线创作")}
-        </button>
-      </nav>
+      <CreationTabs sub={sub} select={go} onToast={onToast} />
 
       {/* 子页内容：可用页面访问过即挂载，display 切换保活。min-w-0 防止超长文本把 md:flex-row 撑出视口。 */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -161,7 +164,6 @@ export function Create({
           </Suspense>
         </div>
       )}
-      </div>
       </div>
     </div>
   );

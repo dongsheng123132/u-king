@@ -1,11 +1,13 @@
 // Run with a full local FFmpeg on PATH. Only the three offline fixtures below can be invoked.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+
+import { camera, captions, comicAss, weather, measureSpeech } from "../src-tauri/skills/aigc/scripts/reel-finish.mjs";
 
 const src = fileURLToPath(new URL("../src-tauri/skills/aigc/scripts/", import.meta.url));
 
@@ -21,7 +23,7 @@ function local(t) {
     assert.equal(result.status, 0, result.stderr);
     return result.stdout;
   };
-  for (const name of ["gen-reel", "gen-stitch", "reel-assets", "xiapan-files", "xiapan-api", "xiapan-http"]) {
+  for (const name of ["gen-reel", "gen-stitch", "reel-finish", "reel-assets", "xiapan-files", "xiapan-api", "xiapan-http"]) {
     copyFileSync(join(src, name + ".mjs"), join(dir, name + ".mjs"));
   }
   for (const kind of ["tts", "image", "video"]) {
@@ -62,7 +64,10 @@ test("preview rejects malformed shots, undeclared cast and flag-shaped text with
     { image: "x", lines: [{ text: "  --key" }] }, { image: "-h" }]) {
     run({ ...story, shots: [...story.shots, shot] }, ["--dry-run"], false);
   }
+  run({ ...story, speech_model: "unlisted" }, ["--dry-run"], false);
+  run({ ...story, ambience: "on" }, ["--dry-run"], false);
   const plan = run(story, ["--dry-run"]);
+  assert.equal(plan.speech_model, "minimax-speech-2.8-turbo");
   assert.deepEqual([plan.ratio, plan.image_count, plan.video_count, plan.subtitles], ["9:16", 3, 0, 3]);
   assert.equal(run({ ...story, mode: "video" }, ["--dry-run"]).video_count, 3);
   run(story, ["--bgm", "missing.mp3"], false);
@@ -79,6 +84,8 @@ test("three shots, complete portrait movie, captions and audio, no video orders;
   assert.deepEqual([v.width, v.height, v.codec_name, a.codec_name], [480, 854, "h264", "aac"]);
   assert.ok(Math.abs(Number(v.duration) - 15) < 0.25);
   assert.deepEqual(calls().map(c => c[0]), ["tts", "tts", "tts", "image", "image", "image"]);
+  assert.equal(calls()[0].includes("--model"), false);
+  story.speech_model = "minimax-speech-2.8-turbo";
   story.shots[0].image = "new";
   const second = run(story);
   assert.notEqual(first.file, second.file);
@@ -114,4 +121,72 @@ test("dynamic shot sends the frame and ratio, resumes a paid task by ID; failed 
   copyFileSync(join(src, "gen-stitch.mjs"), join(dir, "gen-stitch.mjs"));
   assert.equal(run(story).clips, 2);
   assert.equal(calls().length, 5);
+});
+
+test("camera direction, pause alignment, speech headroom and dry scenes", () => {
+  assert.match(camera(480,854,150,0), /1\+0\.105.*cos/);
+  assert.match(camera(480,854,150,1), /0\.20\+0\.56/);
+  assert.match(camera(480,854,150,0,"拉远"), /1\.12-0\.115/);
+  assert.deepEqual(weather({ image: "小猫在雨夜跑过桥" }), { rain:true, steps:true });
+  for (const image of ["无雨的晴天", "流星雨中奔跑", "雨后见彩虹", "running on a dry day"])
+    assert.deepEqual(weather({ image }), { rain:false, steps:false });
+  const { gain, pauses } = measureSpeech("silence_start: 1.74\nsilence_end: 2.1\nI: -28.0 LUFS\nPeak: -5.5 dBFS");
+  assert.equal(gain, "3.00");
+  const cues = captions({ text:"桥那头，小狗撑着伞，等它一起回家。", start:10, dur:4, pauses });
+  assert.deepEqual(cues.map(c => c.text), ["桥那头，小狗撑着伞","等它一起回家"]);
+  assert.equal(cues[0].end, 11.92);
+  assert.equal(cues[1].start, cues[0].end);
+  assert.equal(cues[1].end, 14);
+  assert.match(comicAss(cues, true), /2\.2,1,2,30,30,152/);
+});
+
+test("HD reaches TTS, subtitles follow the actual pause, rain and fade are rendered locally", t => {
+  const { story, run, calls, ff, dir, env } = local(t);
+  ff("testsrc2=size=384x640", "-frames:v", "1", "demo.png");
+  ff("sine=frequency=440:duration=3:sample_rate=32000", "-af",
+    "volume='if(between(t,1.1,1.5),0,0.45)':eval=frame", "-b:a", "96k", "demo.mp3");
+  story.shots = [{ image:"雨夜的石桥，猫跑过桥", lines:[{speaker:"A", text:"小猫在雨里捡到一封信，上面只有一个爪印。"}] }];
+  const hd = "minimax-speech-2.8-hd";
+  const wet = run(story, ["--speech-model", hd, "--keep"]);
+  assert.deepEqual([wet.speech_model, wet.subtitles, wet.caption_count, wet.rain_shots], [hd, 1, 2, 1]);
+  assert.equal(calls()[0][calls()[0].indexOf("--model") + 1], hd);
+  const render = readdirSync(join(dir,"session")).find(s => s.startsWith(".render-"));
+  const ass = readFileSync(join(dir,"session",render,"lines.ass"), "utf8");
+  assert.match(ass, /Dialogue: 0,0:00:00\.00,0:00:01\.3\d/);
+  function sample(file, at, args) {
+    const result = spawnSync("ffmpeg", ["-v","error","-ss",String(at),"-i",file,...args,"-"],
+      {cwd:dir, env, timeout:10000});
+    assert.equal(result.status, 0, result.stderr.toString());
+    assert.ok(result.stdout.length > 0);
+    return result.stdout;
+  }
+  const tail = file => sample(file,3.6,["-t","0.5","-ar","8000","-ac","1","-f","s16le"]);
+  assert.ok(tail(wet.file).some(x => x !== 0));
+  const pixel = at => sample(wet.file,at,["-an","-frames:v","1","-vf","scale=1:1","-pix_fmt","gray","-f","rawvideo"])[0];
+  assert.ok(pixel(4.93) < pixel(4.5) * 0.4);
+  const dry = run({ ...story, speech_model: hd, ambience:"off" });
+  assert.equal(dry.rain_shots, 0);
+  assert.ok(tail(dry.file).every(x => x === 0));
+  assert.deepEqual(calls().map(c => c[0]), ["tts", "image"]);
+});
+
+test("short narration sentences stay distinct with stereo ambience and an intact video", t => {
+  const { story, run, ff, probe } = local(t);
+  ff("testsrc2=size=320x240", "-frames:v", "1", "demo.png");
+  ff("sine=frequency=440:duration=2:sample_rate=32000", "-b:a", "96k", "demo.mp3");
+  const result = run({ ...story, shots: [{ image:"雨夜" }], narration:"快！回家。" });
+  assert.deepEqual([result.subtitles, result.caption_count, result.rain_shots], [2, 2, 1]);
+  const [video, audio] = probe(result.file);
+  assert.ok(Math.abs(Number(video.duration) - 5) < 0.15);
+  assert.ok(Math.abs(Number(audio.duration) - 5) < 0.15);
+  assert.equal(audio.channels, 2);
+});
+
+test("overlong narration blocks image orders and delivery", t => {
+  const { story, run, ff, calls, dir } = local(t);
+  ff("sine=frequency=440:duration=6:sample_rate=32000", "-b:a", "96k", "demo.mp3");
+  const result = run({ ...story, shots:[{ image:"晴天" }], narration:"太长了。" }, [], false);
+  assert.match(result.error, /旁白过长/);
+  assert.deepEqual(calls().map(c => c[0]), ["tts"]);
+  assert.equal(existsSync(join(dir,"film.mp4")), false);
 });

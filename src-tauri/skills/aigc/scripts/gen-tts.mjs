@@ -9,7 +9,7 @@
 //   node scripts/gen-tts.mjs --list-voices --json
 //   echo "很长的旁白…" | node scripts/gen-tts.mjs --out narration.mp3
 import { BASE, curlResult, resolveKey } from "./xiapan-http.mjs";
-import { apiError, billableChars } from "./xiapan-api.mjs";
+import { apiError, billableChars, DEFAULT_SPEECH as DEFAULT_MODEL, SPEECH_RATES } from "./xiapan-api.mjs";
 import { saveMedia } from "./xiapan-files.mjs";
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, statSync, mkdtempSync, rmSync, mkdirSync } from "node:fs";
@@ -17,7 +17,6 @@ import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 
 const SPEECH_URL = BASE + "/v1/audio/speech";
-const DEFAULT_MODEL = "minimax-speech-2.8-turbo";
 const DEFAULT_VOICE = "female-tianmei";
 const MAX_BILLABLE_CHARS = 5000;
 const GEN_TIMEOUT_MS = 180000;
@@ -127,9 +126,11 @@ function main() {
   JSONMODE = process.argv.includes("--json");
   const args = parseArgs(process.argv.slice(2));
   QUIET = !!args.quiet; JSONMODE = !!args.json;
-  if (args.help || process.argv.includes("-h")) { console.log("node gen-tts.mjs --text <文字> [--voice <音色>] [--dry-run] [--json]"); return; }
+  if (args.help || process.argv.includes("-h")) { console.log("node gen-tts.mjs --text <文字> [--voice <音色>] [--model minimax-speech-2.8-turbo|minimax-speech-2.8-hd] [--dry-run] [--json]"); return; }
+  const model = args.model ?? DEFAULT_MODEL;
+  if (typeof model !== "string" || !model.trim()) fail("请指定配音模型。", 2);
   if (args["list-voices"]) {
-    done({ ok: true, model: DEFAULT_MODEL, voices: VERIFIED_VOICES,
+    done({ ok: true, model, voices: VERIFIED_VOICES,
       aliases: VOICE_ALIASES, unverified_official_voices: UNVERIFIED_OFFICIAL_VOICES });
   }
 
@@ -144,10 +145,9 @@ function main() {
     fail(`文本计费字符超限（${charged} > ${MAX_BILLABLE_CHARS}；汉字按 2、其他按 1 计）`, 2);
 
   if (args["dry-run"]) { console.log(JSON.stringify({ ok: true, dry_run: true, kind: "tts", billable_chars: charged,
-    model: DEFAULT_MODEL })); return; }
+    model, estimate_cny: Object.hasOwn(SPEECH_RATES, model) ? charged * SPEECH_RATES[model] / 100000 : null })); return; }
   const key = resolveKey(args);
   if (!hasCurl()) fail("语音合成需要系统 curl（Win10+ 自带）。装好 curl 后重试。", 1);
-  const model = (typeof args.model === "string" && args.model) || DEFAULT_MODEL;
   const requestedVoice = (typeof args.voice === "string" && args.voice) || DEFAULT_VOICE;
   const voice = VOICE_ALIASES[requestedVoice] || (VERIFIED_VOICES.includes(requestedVoice) ? requestedVoice : DEFAULT_VOICE);
   if (voice !== requestedVoice) logE(`音色 ${requestedVoice} 未验证或为旧名，已映射/回退为 ${voice}`);

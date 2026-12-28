@@ -1,4 +1,5 @@
-import { ArrowUpRight, Clapperboard, Code2, Mic, PanelsTopLeft, Headphones, MessagesSquare, Music2, Terminal, Wallet } from "lucide-react";
+import { ArrowUpRight, Code2, Headphones, MessagesSquare, Terminal, Wallet } from "lucide-react";
+import { creationGroups, type SubTab } from "../lib/creationGroups";
 import { useI18n } from "../i18n";
 import { ASTRA, NEON, DEEPSEEK_FLASH } from "../lib/featuredModels";
 import type { DeviceKey } from "../lib/types";
@@ -12,7 +13,7 @@ export function CloudStart({ home, wallet, lesson, onEnter, onCodex, onCreate, o
   wallet: DeviceKey | null;
   onEnter: () => void;
   onCodex: () => void;
-  onCreate: (page: "reel" | "tts" | "music" | "video" | "skillpack") => void;
+  onCreate: (page: SubTab) => void;
   onSupport: () => void;
   onWallet: () => void;
   onRecharge: () => void;
@@ -71,10 +72,11 @@ export function CloudStart({ home, wallet, lesson, onEnter, onCodex, onCreate, o
         <details>
           <summary className="cursor-pointer px-2 text-xs text-ink-2 hover:text-accent" data-testid="cloud-creative">{t("创作与技能")}</summary>
           <div className="flex flex-wrap">
-            <button className={link} data-testid="cloud-reel" onClick={() => onCreate("reel")}><PanelsTopLeft size={14} />{t("做漫剧")}</button>
-            <button className={link} data-testid="cloud-tts" onClick={() => onCreate("tts")}><Mic size={14} />{t("做配音")}</button>
-            <button className={link} data-testid="cloud-music" onClick={() => onCreate("music")}><Music2 size={14} />{t("做歌曲")}</button>
-            <button className={link} data-testid="cloud-video" onClick={() => onCreate("video")}><Clapperboard size={14} />{t("做视频")}</button>
+            {creationGroups.map(({ id, label, icon: Icon, tabs }) => (
+              <button className={link} key={id} data-testid={`cloud-${tabs[0][0]}`} onClick={() => onCreate(tabs[0][0])}>
+                <Icon size={14} />{t(label)}
+              </button>
+            ))}
             <button className={link} data-testid="cloud-cli" onClick={() => onCreate("skillpack")}><Code2 size={14} />{t("CLI 与技能")}</button>
           </div>
         </details>

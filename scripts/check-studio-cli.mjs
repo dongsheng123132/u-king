@@ -51,6 +51,7 @@ if (url.hostname !== 'api.u-claw.org.cn') process.exit(1);
 fs.appendFileSync(home+'/calls',url.pathname+'\\n');
 const body = JSON.parse(fs.readFileSync(args[args.indexOf('--data')+1].slice(1),'utf8'));
 if (url.pathname === '/v1/audio/speech') {
+  fs.appendFileSync(home+'/models',body.model+'\\n');
   if (body.input === 'timeout') process.exit(28);
   if (body.voice !== 'male-qn-qingse') process.exit(1);
   fs.copyFileSync(home+'/line.mp3',args[args.indexOf('-o')+1]);
@@ -63,7 +64,17 @@ if (url.pathname === '/v1/audio/speech') {
 `, { mode:0o700 });
   const voice = { kind:"tts", text:"你好", voice:"Marcus" };
   const comic = { kind:"reel", text, voice:"Marcus" };
+  const hd = "minimax-speech-2.8-hd";
+  const voiceHD = { ...voice, speech_model:hd };
+  const comicHD = { ...comic, speech_model:hd };
+  assert.deepEqual(run("plan",voice).estimate_cny,[0.0008,0.0008]);
+  assert.deepEqual(run("plan",voiceHD).estimate_cny,[0.0014,0.0014]);
   assert.equal(run("plan",voice).billable_chars,4);
+  assert.equal(run("plan",comicHD).speech_model,hd);
+  assert.equal(run("plan",comicHD).rain_shots,1);
+  assert.equal(run("plan",{...comicHD,ambience:"off"}).rain_shots,0);
+  for (const bad of [{...voice,speech_model:"premium"}, {...comic,ambience:"unknown"}, {...voice,ambience:"off"}])
+    run("plan",bad,false,"invalid_input");
   assert.equal(run("plan",comic).video_count,0);
   assert.equal(run("plan",{...comic,mode:"video"}).video_count,2);
   run("reel.submit",voice,true,"invalid_input");
@@ -92,4 +103,13 @@ if (url.pathname === '/v1/audio/speech') {
   assert.equal(calls().length,7);
   assert.equal(calls().filter(x => x === "/v1/images/generations").length,2);
   assert.ok(!calls().some(x => x.includes("video")));
+  const second = run("tts.submit",voiceHD,true);
+  assert.notEqual(audio.file,second.file);
+  assert.equal(run("tts.submit",voiceHD,true).reused,true);
+  const upgraded = run("reel.submit",comicHD,true);
+  assert.notEqual(upgraded.file,film.file);
+  assert.equal(upgraded.caption_count,2);
+  assert.equal(run("reel.submit",comicHD,true).reused,true);
+  assert.deepEqual(calls().slice(7), Array(3).fill("/v1/audio/speech"));
+  assert.deepEqual(readFileSync(join(home,"models"),"utf8").trim().split("\n").slice(-3),[hd,hd,hd]);
 });
