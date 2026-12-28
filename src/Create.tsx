@@ -1,5 +1,5 @@
 /**
- * AI 创作 —— AI 作图 / 视频片段 / AI 歌曲 / CLI 与技能 / 海报二维码。
+ * AI 创作 —— AI 作图 / 视频片段 / 漫剧 / 配音 / AI 歌曲 / CLI 与技能 / 海报二维码。
  *
  * 信息架构梳理：作图、视频片段和海报二维码是可直接使用的创作能力，统一放在核心入口「AI 创作」，
  * 不再散落在侧栏其它位置。（创作画布 2026-10-04 删除，见收敛方案证据表。）
@@ -9,7 +9,7 @@
  * 原路由不动（AI 专家页等深链仍可直达）。删除本页只需动 App.tsx + Sidebar（铁律④）。
  */
 import { lazy, type ReactNode, Suspense, useEffect, useState } from "react";
-import { Clapperboard, ExternalLink, Image as ImageIcon, Music2, QrCode, Terminal } from "lucide-react";
+import { Clapperboard, PanelsTopLeft, Mic, ExternalLink, Image as ImageIcon, Music2, QrCode, Terminal } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { cn } from "./lib/cn";
 import { useI18n } from "./i18n";
@@ -17,19 +17,22 @@ import type { DeviceKey } from "./lib/types";
 
 const Draw = lazy(() => import("./Draw").then((m) => ({ default: m.Draw })));
 const Video = lazy(() => import("./Video").then((m) => ({ default: m.Video })));
+const Studio = lazy(() => import("./components/Studio"));
 const Music = lazy(() => import("./components/Music").then((m) => ({ default: m.Music })));
 const QrMerge = lazy(() => import("./QrMerge").then((m) => ({ default: m.QrMerge })));
 
 /** 与 App.tsx 的 DeviceKey 同构（透传，不加工）。 */
-type SubTab = "draw" | "video" | "music" | "qrmerge" | "skillpack";
+type SubTab = "draw" | "video" | "reel" | "tts" | "music" | "qrmerge" | "skillpack";
 
 const SUBS: { id: SubTab; label: string; icon: typeof ImageIcon }[] = [
   { id: "draw", label: "AI 作图", icon: ImageIcon },
   // 视频是可被 CLI 编排复用的原子片段；这里直接提供视频片段入口。
   { id: "video", label: "视频片段", icon: Clapperboard },
+  { id: "reel", label: "AI 漫剧", icon: PanelsTopLeft },
+  { id: "tts", label: "AI 配音", icon: Mic },
   { id: "music", label: "AI 歌曲", icon: Music2 },
-  { id: "skillpack", label: "CLI 与技能", icon: Terminal },
   { id: "qrmerge", label: "AI 海报二维码", icon: QrCode },
+  { id: "skillpack", label: "CLI 与技能", icon: Terminal },
 ];
 
 function Fallback() {
@@ -75,7 +78,7 @@ export function Create({
     <div className="flex flex-col flex-1 min-h-0 min-w-0 w-full gap-4">
       {/* 创作功能栏只在这个唯一的创作入口出现；不在全局侧栏再放第二组入口。 */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 md:flex-row">
-      <nav aria-label={t("AI 创作")} className="flex shrink-0 gap-1.5 overflow-x-auto md:w-36 md:flex-col md:overflow-visible">
+      <nav aria-label={t("AI 创作")} className="flex shrink-0 gap-1.5 overflow-x-auto md:w-36 md:flex-col md:overflow-y-auto md:overflow-x-hidden">
         {SUBS.map((s) => {
           const Icon = s.icon;
           const on = sub === s.id;
@@ -126,6 +129,11 @@ export function Create({
             <Video deviceKey={deviceKey} onToast={onToast} onRecharge={onRecharge} onGoSkillPack={() => go("skillpack")} />
           </Suspense>
         </div>
+      )}
+      {(sub === "reel" || sub === "tts") && (
+        <Suspense fallback={<Fallback />}>
+          <Studio kind={sub} onRecharge={onRecharge} onToast={onToast} />
+        </Suspense>
       )}
       {mounted.has("music") && (
         <div className="flex-1 min-h-0 min-w-0" style={{ display: sub === "music" ? undefined : "none" }}>

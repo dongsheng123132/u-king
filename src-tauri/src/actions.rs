@@ -406,6 +406,10 @@ pub const CREATOR_IMAGE_RETRY_DOWNLOAD: &str = "runtime.creator.image.retry_down
 pub const CREATOR_VIDEO_SUBMIT: &str = "runtime.creator.video.submit";
 /// 同一钱包和请求复用歌曲任务单。结果不明时禁止再次下单。
 pub const CREATOR_MUSIC_SUBMIT: &str = "runtime.creator.music.submit";
+pub const CREATOR_PLAN: &str = "runtime.creator.plan";
+pub const CREATOR_SCRIPT: &str = "runtime.creator.reel.script";
+pub const CREATOR_REEL: &str = "runtime.creator.reel.submit";
+pub const CREATOR_TTS: &str = "runtime.creator.tts.submit";
 
 /// `manifest().state.queries` 用：全部只读查询动作。加动作时别忘了这里 ——
 /// 影核清单里少一个，远端影子就看不见它。

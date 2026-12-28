@@ -33,3 +33,19 @@ export function mediaURL(value) {
   }
   return url;
 }
+
+const BASE_PRICE_CNY = { "doubao-seedance-2-0-mini-260615": 2.9, "doubao-seedance-2-0-fast-260128": 4.9, "doubao-seedance-2-0-260128": 6.9 };
+export function estimateCost(model, durationSec, resolution) {
+  const base = BASE_PRICE_CNY[model];
+  if (!base) return null;
+  const durMult = Math.max(1, durationSec / 5);
+  // 480p 基准，720p 按 1.5 倍估算。
+  const resMult = resolution === "720p" ? 1.5 : 1;
+  return Math.round(base * durMult * resMult * 100) / 100;
+}
+
+export function billableChars(text) {
+  let count = 0;
+  for (const ch of text) count += /\p{Script=Han}/u.test(ch) ? 2 : 1;
+  return count;
+}

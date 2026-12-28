@@ -8,8 +8,9 @@
 //   # 漫剧：每段自带对白音轨，保留它们（而不是盖一条全局音轨）+ 烧中文字幕
 //   node scripts/gen-stitch.mjs --in s1.mp4 --in s2.mp4 --keep-audio --subtitle lines.srt --out final.mp4
 import { spawnSync } from "node:child_process";
-import { existsSync, statSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, statSync, mkdtempSync, rmSync } from "node:fs";
 import { resolve, join } from "node:path";
+import { publish } from "./xiapan-files.mjs";
 import { tmpdir } from "node:os";
 
 // ── 参数解析（--in 可重复；布尔见 BOOL；位置参数也当输入文件）──
@@ -41,18 +42,18 @@ function done(obj, code = 0) {
 function fail(msg, code = 1) { done({ ok: false, error: String((msg && msg.message) || msg) }, code); }
 
 function hasFfmpeg() {
-  try { return spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0; }
+  try { return spawnSync("ffmpeg", ["-version"], { stdio: "ignore", timeout: 5000, windowsHide: true }).status === 0; }
   catch { return false; }
 }
 // libass 是可选编译项。没有它 `subtitles` 滤镜根本不存在，硬跑只会得一句
 // "No such filter" —— 提前探，给人话。
 function hasSubtitleFilter() {
-  const r = spawnSync("ffmpeg", ["-hide_banner", "-filters"], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+  const r = spawnSync("ffmpeg", ["-hide_banner", "-filters"], { encoding: "utf8", windowsHide: true, timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
   return r.status === 0 && /^\s*\S+\s+subtitles\s/m.test(String(r.stdout || ""));
 }
 function hasAudioStream(f) {
   const r = spawnSync("ffprobe", ["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", f],
-    { encoding: "utf8" });
+    { encoding: "utf8", windowsHide: true, timeout: 10000 });
   return r.status === 0 && String(r.stdout).trim().length > 0;
 }
 
@@ -64,13 +65,6 @@ function resolveSize(r) {
   return { w, h };
 }
 
-// 🔴 `subtitles=` 滤镜里的路径要过两层解析（filtergraph + libass）。Windows 的
-// `C:\a\b.srt` 直接塞进去必炸：反斜杠被当转义、盘符冒号被当参数分隔符。
-// 规矩：反斜杠→正斜杠，冒号转义成 `\:`，单引号也转义。
-function escapeForFilter(p) {
-  return String(p).replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
-}
-
 // 给没有音轨的片段补一条静音，让 concat 的 a=1 不至于因为「有的段没音轨」整条失败。
 // AI 生成的片子经常无音轨；漫剧里也可能某镜没对白。
 function ensureAudio(files, dir) {
@@ -79,10 +73,9 @@ function ensureAudio(files, dir) {
     const out = join(dir, `withaudio${i}.mp4`);
     const r = spawnSync("ffmpeg", ["-y", "-i", f, "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
       "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest", out],
-      { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+      { encoding: "utf8", windowsHide: true, timeout: 120000, maxBuffer: 16 * 1024 * 1024 });
     if (r.status !== 0 || !existsSync(out)) {
-      logE(`  ⚠ 段 ${i + 1} 补静音失败，按原样使用`);
-      return f;
+      throw new Error(`第 ${i + 1} 段补静音失败。`);
     }
     return out;
   });
@@ -110,9 +103,10 @@ function main() {
   const srt = typeof args.subtitle === "string" ? args.subtitle : "";
   if (srt && !existsSync(srt)) fail(`找不到字幕文件：${srt}`, 2);
   if (srt && !hasSubtitleFilter())
-    fail("这份 ffmpeg 没编 libass，烧不了字幕（`ffmpeg -filters` 里查不到 subtitles）。换官方完整版：Windows `winget install Gyan.FFmpeg`；Mac `brew install ffmpeg`。或先去掉 --subtitle 出无字幕成片。", 1);
-  const font = (typeof args.font === "string" && args.font) || "Microsoft YaHei";
-  const fontSize = Math.max(8, Math.min(96, parseInt(args["font-size"], 10) || Math.round(h / 22)));
+    fail("这份 ffmpeg 没编 libass，烧不了字幕（`ffmpeg -filters` 里查不到 subtitles）。换官方完整版：Windows `winget install Gyan.FFmpeg`；Mac `brew install ffmpeg-full` 并将其 bin 加入 PATH。或先去掉 --subtitle 出无字幕成片。", 1);
+  const font = (typeof args.font === "string" && args.font) || (process.platform === "darwin" ? "PingFang SC" : "Microsoft YaHei");
+  if (/[^\p{L}\p{N} ._-]/u.test(font)) fail("字体名称无效。", 2);
+  const fontSize = Math.max(8, Math.min(96, parseInt(args["font-size"], 10) || (h > w ? 9 : 15)));
 
   const work = mkdtempSync(join(tmpdir(), "uking-stitch-"));
   let result = null, errored = null;
@@ -136,28 +130,31 @@ function main() {
     // 字幕接在 concat 之后（整片一条时间轴），不是逐段烧。
     let vLabel = "[vcat]";
     if (srt) {
-      chain.push(`[vcat]subtitles='${escapeForFilter(resolve(srt))}':force_style='FontName=${font},FontSize=${fontSize},PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,BorderStyle=3,Outline=1,Shadow=0,MarginV=${Math.round(h / 18)}'[vsub]`);
+      // 字幕滤镜只接受固定相对路径，避免盘符、单引号或目录名变成滤镜语法。
+      copyFileSync(srt, join(work, "lines.srt"));
+      chain.push(`[vcat]subtitles=lines.srt:force_style='FontName=${font},FontSize=${fontSize},PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,BorderStyle=3,Outline=1,Shadow=0,MarginV=20'[vsub]`);
       vLabel = "[vsub]";
     }
 
-    const cmd = ["-y"];
-    for (const f of inputs) cmd.push("-i", f);
-    if (audio) cmd.push("-i", audio);
+    const staged = join(work, "joined.mp4");
+    const cmd = ["-nostdin", "-y"];
+    for (const f of inputs) cmd.push("-i", resolve(f));
+    if (audio) cmd.push("-i", resolve(audio));
     cmd.push("-filter_complex", chain.join(";"), "-map", vLabel);
     if (keepAudio) cmd.push("-map", "[acat]", "-c:a", "aac", "-b:a", "192k");
-    else if (audio) cmd.push("-map", `${inputs.length}:a`, "-shortest", "-c:a", "aac", "-b:a", "192k");
-    cmd.push("-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "20", out);
+    else if (audio) cmd.push("-map", `${inputs.length}:a`, "-af", "apad", "-shortest", "-c:a", "aac", "-b:a", "192k");
+    cmd.push("-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "20", staged);
 
     logE(`拼接 ${inputs.length} 段 → ${w}x${h}@${fps}fps${keepAudio ? "，保留各段音轨" : audio ? "，配音 " + audio : ""}${srt ? "，烧字幕" : ""}…`);
     const t0 = Date.now();
-    const r = spawnSync("ffmpeg", cmd, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+    const r = spawnSync("ffmpeg", cmd, { cwd: work, encoding: "utf8", windowsHide: true, timeout: 1200000, maxBuffer: 32 * 1024 * 1024 });
     if (r.error) throw new Error("ffmpeg 启动失败：" + r.error.message);
-    let sz = 0; try { sz = statSync(out).size; } catch {}
+    let sz = 0; try { sz = statSync(staged).size; } catch {}
     if (r.status !== 0 || sz < 1024)
       throw new Error("拼接失败：" + String(r.stderr || "").split(/\r?\n/).filter(Boolean).slice(-4).join(" | ").slice(0, 500));
 
     result = {
-      ok: true, file: resolve(out), inputs: inputs.length, resolution: `${w}x${h}`,
+      ok: true, file: publish(staged, resolve(out)), inputs: inputs.length, resolution: `${w}x${h}`,
       keep_audio: keepAudio, subtitle: srt ? resolve(srt) : null,
       elapsed: ((Date.now() - t0) / 1000).toFixed(1) + "s",
     };

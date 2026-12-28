@@ -1385,6 +1385,12 @@ fn exec_tool(name: &str, args_json: &str, task_id: &str, workspace: Option<&str>
     }
 }
 
+// “全授权”不能自动替用户确认媒体消费。只在聊天里开放本地制作预览。
+fn paid_creation(id: &str) -> bool {
+    use crate::actions::*;
+    matches!(id, CREATOR_VIDEO_SUBMIT | CREATOR_MUSIC_SUBMIT | CREATOR_SCRIPT | CREATOR_REEL | CREATOR_TTS)
+}
+
 /// 对话大脑调影核动作。写动作的确认**交给核心判**：第一次不带 confirm 调 → 核心按
 /// `confirmation=required` 挡回（confirmation_required）→ 弹审批 → 过审才补 confirm=true 重调。
 /// 判据在核心，不在这里抄一份「哪些动作要确认」。全授权（full）下直接放行，同 run_command 的 full；
@@ -1396,8 +1402,8 @@ fn exec_uking_action(task_id: &str, args: &Value, mode: &str, headless: bool, em
         .unwrap_or("")
         .trim()
         .to_string();
-    if matches!(action_id.as_str(), crate::actions::CREATOR_VIDEO_SUBMIT | crate::actions::CREATOR_MUSIC_SUBMIT) {
-        return "图片、歌曲和视频生成请由用户进入独立的 AI 创作页面操作。".into();
+    if paid_creation(&action_id) {
+        return "虾盘云支持生图、配音和漫剧。可先用 runtime.creator.plan 免费预览，付费生成请用户进入「AI 创作」选择对应功能。".into();
     }
     // 空 / list / help → 返回活的动作清单（读动作表，不硬编码，动作表会自己长大）。
     if action_id.is_empty() || action_id == "list" || action_id == "help" {
@@ -1498,7 +1504,7 @@ fn uking_action_manifest() -> String {
     let specs = crate::actions::list();
     let mut out = format!("U-King 可调动作（{} 个）：\n", specs.len());
     for a in &specs {
-        if matches!(a.id.as_str(), crate::actions::CREATOR_VIDEO_SUBMIT | crate::actions::CREATOR_MUSIC_SUBMIT) { continue; }
+        if paid_creation(&a.id) { continue; }
         let flag = if a.confirmation == "required" { "【写·需确认】" } else { "【读】" };
         out.push_str(&format!("{flag} {} —— {}\n", a.id, a.description));
         if let Some(fields) = a.input_schema.as_ref().and_then(|s| s["properties"].as_object()) {
@@ -2099,6 +2105,12 @@ mod tests {
         assert!(!tools.contains("generate_image"));
         assert!(!tools.contains("generate_video"));
         assert!(tools.contains("uking_action"));
+        assert!(uking_action_manifest().contains(crate::actions::CREATOR_PLAN));
+        for id in [crate::actions::CREATOR_SCRIPT, crate::actions::CREATOR_TTS, crate::actions::CREATOR_REEL] {
+            assert!(!uking_action_manifest().contains(id));
+            let req = json!({"action_id": id, "input":{"confirm":true}});
+            assert!(exec_uking_action("demo", &req, "full", false, &|_| {}).contains("AI 创作"));
+        }
         assert!(!uking_action_manifest().contains(crate::actions::CREATOR_VIDEO_SUBMIT));
         assert!(!uking_action_manifest().contains(crate::actions::CREATOR_MUSIC_SUBMIT));
         let music = json!({"action_id": crate::actions::CREATOR_MUSIC_SUBMIT, "input": {"confirm": true}});

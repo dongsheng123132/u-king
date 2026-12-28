@@ -87,6 +87,14 @@ export const ACTION = {
   RUNTIME_CREATOR_IMAGE_RETRY_DOWNLOAD: "runtime.creator.image.retry_download",
   /** With explicit approval, give a prompt to spend device wallet credit or a task_id alone to retrieve a song without a new order. Identical prompts reuse the wallet's local receipt. If delivery fails, keep the task ID and retry retrieval only. Requires Node.js 20 or later. */
   RUNTIME_CREATOR_MUSIC_SUBMIT: "runtime.creator.music.submit",
+  /** 虾盘云支持漫剧、配音和 AI 分镜。只在本机预览，kind 用 reel、tts 或 script。每行一镜，可写 画面 | 旁白。实际生成请进入 AI 创作。 */
+  RUNTIME_CREATOR_PLAN: "runtime.creator.plan",
+  /** Spend wallet credit on text only. Returns editable scene | narration lines. No images or videos. */
+  RUNTIME_CREATOR_REEL_SCRIPT: "runtime.creator.reel.script",
+  /** Spend wallet credit on illustration and speech, plus video only in video mode. Returns a complete subtitled MP4. Preview with runtime.creator.plan first. */
+  RUNTIME_CREATOR_REEL_SUBMIT: "runtime.creator.reel.submit",
+  /** Spend wallet credit on Xiapan speech. Returns a local MP3. */
+  RUNTIME_CREATOR_TTS_SUBMIT: "runtime.creator.tts.submit",
   /** Submit a text-to-video or image-to-video job, poll the original task until it finishes, and download its MP4 into U-King history. The ActionParity execution_id is used as the upstream idempotency key, so retrying the same request never creates a second paid task. */
   RUNTIME_CREATOR_VIDEO_SUBMIT: "runtime.creator.video.submit",
   /** Create a desktop shortcut pointing at the currently running executable. */
@@ -237,6 +245,10 @@ export type ActionInputMap = {
   "runtime.crash.inspect": Record<string, never>;
   "runtime.creator.image.retry_download": { expected_state_version?: string; id: number; retry_token: string; };
   "runtime.creator.music.submit": { expected_state_version?: string; prompt?: string; task_id?: string; };
+  "runtime.creator.plan": { kind: "reel" | "tts" | "script"; mode?: "still" | "video"; ratio?: "9:16" | "16:9"; text: string; voice?: "Cherry" | "Marcus"; };
+  "runtime.creator.reel.script": { expected_state_version?: string; kind?: "script"; text: string; };
+  "runtime.creator.reel.submit": { expected_state_version?: string; kind?: "reel"; mode?: "still" | "video"; ratio?: "9:16" | "16:9"; text: string; voice?: "Cherry" | "Marcus"; };
+  "runtime.creator.tts.submit": { expected_state_version?: string; kind?: "tts"; text: string; voice?: "Cherry" | "Marcus"; };
   "runtime.creator.video.submit": { expected_state_version?: string; image?: string; model?: string; prompt: string; };
   "runtime.desktop.pin": { expected_state_version?: string; };
   "runtime.device.key_adopt": { expected_state_version?: string; key: string; };
@@ -333,6 +345,10 @@ export type ActionOutputMap = {
   "runtime.crash.inspect": Record<string, unknown>;
   "runtime.creator.image.retry_download": Record<string, unknown>;
   "runtime.creator.music.submit": Record<string, unknown>;
+  "runtime.creator.plan": Record<string, unknown>;
+  "runtime.creator.reel.script": Record<string, unknown>;
+  "runtime.creator.reel.submit": Record<string, unknown>;
+  "runtime.creator.tts.submit": Record<string, unknown>;
   "runtime.creator.video.submit": Record<string, unknown>;
   "runtime.desktop.pin": Record<string, unknown>;
   "runtime.device.key_adopt": Record<string, unknown>;

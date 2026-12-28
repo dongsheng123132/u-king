@@ -105,6 +105,15 @@ test("video retries a lost submit with its original idempotency key and refuses 
   assert.equal(posts().length, 2);
 });
 
+test("video validates ratio and resolution before charging and scopes receipts by ratio", t => {
+  const { run, posts } = fixture(t);
+  run("ok", ["--resolution", "1080p"], false);
+  run("ok", ["--ratio", "invalid"], false);
+  assert.equal(posts().length, 0);
+  for (const ratio of ["9:16", "9:16", "16:9"]) run("ok", ["--ratio", ratio]);
+  assert.equal(posts().length, 2);
+});
+
 test("video can fetch by ID only, no new flags or paid request", t => {
   const { run, posts, calls } = fixture(t);
   run("ok", ["--task-id", "../other"], false);

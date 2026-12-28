@@ -2,7 +2,8 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use crate::creator_runtime::{Scripts, node_path};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use tauri::Emitter;
@@ -73,40 +74,6 @@ fn request<'a>(
         return Err("请填写 1 到 2000 字的歌曲描述。".into());
     }
     Ok(Request::Create(prompt))
-}
-
-// 仅释放歌曲所需的原版脚本，不依赖已安装的技能，也不改动用户编辑过的副本。
-struct Scripts(PathBuf);
-
-impl Scripts {
-    fn prepare(dir: &Path) -> io::Result<Self> {
-        macro_rules! scripts {
-            ($($name:literal),+) => {
-                [$(($name, include_str!(concat!("../skills/aigc/scripts/", $name)))),+]
-            };
-        }
-        let nonce = getrandom::u64().map_err(|_| io::ErrorKind::Other)?;
-        let root = dir.join(format!(".run-{nonce:016x}"));
-        std::fs::create_dir(&root)?;
-        let scripts = Self(root);
-        for (name, source) in scripts!(
-            "gen-music.mjs",
-            "music-cli.mjs",
-            "music-job.mjs",
-            "xiapan-api.mjs",
-            "xiapan-files.mjs",
-            "xiapan-http.mjs"
-        ) {
-            std::fs::write(scripts.0.join(name), source)?;
-        }
-        Ok(scripts)
-    }
-}
-
-impl Drop for Scripts {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 fn command(node: &str, home: &Path, scripts: &Path, dir: &Path, req: &Request<'_>) -> Command {
@@ -240,24 +207,6 @@ fn result(
         files,
         message,
     })
-}
-
-fn node_path() -> Option<PathBuf> {
-    let path = crate::installer::find_node().filter(|p| p.is_absolute() && p.is_file())?;
-    let version = crate::installer::base_command(path.to_str()?)
-        .env_remove("NODE_OPTIONS")
-        .arg("--version")
-        .output()
-        .ok()?;
-    let major = std::str::from_utf8(&version.stdout)
-        .ok()?
-        .trim()
-        .trim_start_matches('v')
-        .split('.')
-        .next()?
-        .parse::<u32>()
-        .ok()?;
-    (version.status.success() && major >= 20).then_some(path)
 }
 
 /// 首次创作的运行环境检查。安装单独确认，与付费提交互不触发。

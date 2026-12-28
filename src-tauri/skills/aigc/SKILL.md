@@ -1,11 +1,28 @@
 ---
 name: uking-aigc
-description: 用虾盘云生成歌曲、歌词、纯配乐、图片、视频和配音，识别音频、剪辑成片，以及按原任务号找回未下载的歌或视频。使用 U-King 本机设备钱包。
+description: 用虾盘云制作漫剧、短剧、配音、歌曲、歌词、纯配乐、图片和视频，识别音频、剪辑成片，以及按原任务号找回未下载的歌或视频。使用 U-King 本机设备钱包。
 ---
 
 # U-King 创作技能
 
 先判断用户要做新作品、写草稿，还是找回已付费的作品。仅写歌词草稿、提示词或分镜时直接在对话中完成。用户说“没下完”“再下载”“换个目录”时，先走取回流程。
+
+## 漫剧与配音
+
+用户说“做漫剧”“给这段文字配音”时，先在当前对话拟稿。可直接用虾盘云生图和配音，无需另装 U-Drama。只想要剧本就停在草稿。
+
+把请求保存为 UTF-8 的 request.json，每行一镜，可用竖线分开画面与旁白。默认竖屏、本地推拉、自动配音和字幕。每镜旁白最多 48 字，最多 40 镜。
+
+```json
+{"kind":"reel","text":"雨夜的车站 | 末班车已经开走。\n一只橘猫叼着车票 | 可它还在等。"}
+```
+
+- 只做 MP3 用 `{"kind":"tts","text":"欢迎回家","voice":"Marcus"}`。Cherry 为女声，Marcus 为男声。
+- 漫剧可选 `ratio` 为 `16:9` 或默认 `9:16`。默认 `mode` 为 `still`。只有明确要逐镜生成视频时才设为 `video`，费用更高。
+- 需要另请云端写分镜才用 `kind: "script"`，只传 text，单独确认文字费用。结果是可编辑的分镜稿，不能当作成片。
+- `node scripts/creator.mjs --file request.json --dry-run --json` 本地预览。检查 ready、blockers 和 estimate_cny 估算区间，说明实际按钱包账单结算。漫剧需要 FFmpeg、ffprobe 和字幕滤镜。
+- 明确授权后，保持同一份文件，将 `--dry-run` 换成 `--yes`。收到 ok 和真实 file 再交付。相同钱包重跑原漫剧可复用已完成素材，修改一行会重新生成有变化的部分。若报告扣费不明，先核对订单。配音和成片保存在本机 `~/.uking/creator/`。不要把密钥写进文件或命令。
+- 多角色、参考图、配乐或专业审片见 [进阶示例](EXAMPLES.md) 与 udrama 技能。
 
 ## 取回原作品
 
@@ -39,5 +56,5 @@ node scripts/gen-asr.mjs --in recording.mp3 --out transcript.txt --dry-run --jso
 ```
 
 - 歌曲可用 `--lyrics-file` 传 UTF-8 歌词，用 `--tags` 指定风格。`--out` 为文件名前缀。`--cover` 同时取封面，`--instrumental` 做器乐曲。只用云端写歌词传 `--gen-lyrics --prompt "主题"`，也会计费。视频背景音乐优先用 `gen-bgm.mjs`。
-- 修改图片用 `--ref`，图生视频用 `--image`。批量任务用 `scripts/gen-batch.mjs`。按分镜做整片用 `scripts/gen-reel.mjs`，其 `--preview-with-audio` 可能产生音频费用。只拼接本地素材用 `scripts/gen-stitch.mjs`。具体示例按需读 [EXAMPLES.md](EXAMPLES.md)。
+- 修改图片用 `--ref`，图生视频用 `--image`。批量任务用 `scripts/gen-batch.mjs`。多角色分镜用 `scripts/gen-reel.mjs`，其 `--preview-with-audio` 可能产生音频费用。只拼接本地素材用 `scripts/gen-stitch.mjs`。具体示例按需读 [EXAMPLES.md](EXAMPLES.md)。
 - `node scripts/gen-tts.mjs --list-voices --json` 查看音色。`node scripts/list-models.mjs --json` 查询账户模型。模型默认值与限制见 [MODELS.md](MODELS.md)。
