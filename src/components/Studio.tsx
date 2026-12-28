@@ -7,9 +7,13 @@ import { askConfirm } from "../lib/confirm";
 
 const call = createTauriActionClient(invoke, { surface: "desktop" });
 type Kind = "tts" | "reel";
-type Plan = { ready: boolean; blockers?: string[]; estimate_cny: number[]; billable_chars: number; shots?: number; video_count?: number };
+type Plan = { cast?: { name: string; voice: Draft["voice"] }[]; ready: boolean; blockers?: string[]; estimate_cny: number[]; billable_chars: number; shots?: number; video_count?: number };
 type Draft = {
-  owner?: string; text: string; voice: NonNullable<ActionInputMap["runtime.creator.plan"]["voice"]>; mode: "still" | "video"; ratio: "9:16" | "16:9";
+  owner?: string;
+  text: string;
+  voice: NonNullable<ActionInputMap["runtime.creator.plan"]["voice"]>;
+  mode: "still" | "video";
+  ratio: "9:16" | "16:9";
   speech_model: "minimax-speech-2.8-turbo" | "minimax-speech-2.8-hd"; ambience: "auto" | "off";
   phase: string; error: string; plan?: Plan; file?: string; reused?: boolean;
 };
@@ -70,7 +74,7 @@ export default function Studio({ kind, onToast, text, sessionId }: {
   const comic = kind === "reel";
   const busy = !!current.phase;
   const edit = (patch: Partial<Draft>) => {
-    if (text && !drafts[kind].phase) update(kind, { ...empty, ...d, owner: sessionId, text, ...patch, file: undefined, error: "", plan: undefined });
+    if (text && !drafts[kind].phase) update(kind, { ...d, owner: sessionId, text, ...patch, file: undefined, error: "", plan: undefined });
   };
   const estimate = plan ? "¥" + [...new Set(plan.estimate_cny)].join(" – ¥") : "";
   const summary = !plan ? "" : !comic
@@ -81,13 +85,16 @@ export default function Studio({ kind, onToast, text, sessionId }: {
   const voices: Record<Draft["voice"], string> = {
     Cherry: t("甜美女声"), Marcus: t("清朗男声"), Gentleman: t("温润男声"), LittleGirl: t("灵动童声"),
   };
+  const cast = comic && plan?.cast?.some(role => role.name !== "旁白")
+    ? plan.cast.map(role => (role.name === "旁白" ? t("旁白") : role.name) + " · " + voices[role.voice]).join("　")
+    : "";
   const hd = speech_model === "minimax-speech-2.8-hd";
   const quality = hd ? t("高清音质 HD") : t("标准音质");
   const price = t("预计 {price}，按虾盘云实际账单结算。", { price: estimate });
 
   async function run(task: "plan" | "submit" | "install") {
     if (drafts[kind].phase || !text || drafts[kind] !== current) return;
-    update(kind, { ...d, owner: sessionId, text, plan, file, phase: "准备中…", error: "" });
+    update(kind, { ...d, owner: sessionId, text, plan, file, reused: d.reused, phase: "准备中…", error: "" });
     try {
       if (!await invoke<boolean>("prepare_music_runtime", { confirmed: false })) {
         if (!await askConfirm(t("需要 Node.js 20 或更高版本。现在安装便携版？不会提交作品。"))) return;
@@ -105,7 +112,7 @@ export default function Studio({ kind, onToast, text, sessionId }: {
         if (!res.ok) throw new Error(res.error.message);
         update(kind, { plan: res.result as Plan });
       } else {
-        if (!plan?.ready || !await askConfirm([text, summary, voices[voice] + " · " + quality, price, t("将提交所填内容，已完成的相同素材会优先复用。")].join("\n"), t("确认付费生成？"))) return;
+        if (!plan?.ready || !await askConfirm([text, summary, cast || voices[voice], quality, price, t("将提交所填内容，已完成的相同素材会优先复用。")].join("\n"), t("确认付费生成？"))) return;
         update(kind, { phase: comic ? "正在制作漫剧，可切换页面，请勿退出应用。" : "正在合成配音…" });
         const res = await call(comic ? ACTION.RUNTIME_CREATOR_REEL_SUBMIT : ACTION.RUNTIME_CREATOR_TTS_SUBMIT, input, { confirmed: true });
         if (!res.ok) throw new Error(res.error.message);
@@ -136,7 +143,7 @@ export default function Studio({ kind, onToast, text, sessionId }: {
               <option value="9:16">{t("竖屏 9:16")}</option><option value="16:9">{t("横屏 16:9")}</option>
             </select>
           </>}
-          <select className={field} aria-label={t("音色")} disabled={busy} value={voice} onChange={e => edit({ voice: e.target.value as Draft["voice"] })}>
+          <select className={field} aria-label={t("音色")} title={comic ? t("旁白音色") : t("音色")} disabled={busy} value={voice} onChange={e => edit({ voice: e.target.value as Draft["voice"] })}>
             {Object.entries(voices).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
           {voice === "LittleGirl" && <span className="self-center text-xs text-ink-2">{t("童声语速较慢，适合短台词。")}</span>}
@@ -154,7 +161,8 @@ export default function Studio({ kind, onToast, text, sessionId }: {
         </details>
         <div className="flex flex-wrap items-center gap-3">
           <div className="mr-auto flex-1 min-w-[170px] text-[13px] leading-6 text-ink-2">
-            {plan ? <><p>{summary} · {quality}</p><strong className="text-ink-0">{price}</strong></> :
+            {plan ? <><p>{summary} · {quality}</p>
+              {cast && <p data-testid="studio-cast" className="break-words">{cast}</p>}<strong className="text-ink-0">{price}</strong></> :
               !comic ? t("先免费核对用量，确认后才会扣费。") : mode === "still"
                 ? t("默认只生成插画和配音，运镜与剪辑在本机完成。")
                 : t("每张插画会作为首帧生成一段视频，按实际时长计费。")}

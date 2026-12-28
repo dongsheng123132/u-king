@@ -60,8 +60,9 @@ export function Video({ text, sessionId, onToast }: {
       if (!await askConfirm([price, fee, text].join("\n\n"), t("确认付费生成视频？"))) return;
       await refresh();
       if (!state.ready || state.items.some(matches)) return;
-      await invoke<number>("generate_video", { prompt: text, model: model.id, image: null });
-      onToast(t("视频生成完成"));
+      const id = await invoke<number>("generate_video", { prompt: text, model: model.id, image: null });
+      await refresh();
+      if (state.items.some(item => item.id === id && item.have_video)) onToast(t("视频生成完成"));
     } catch {
       update({ unknown: text, error: t("请先核对视频记录和账单，勿重复提交。") });
     } finally {

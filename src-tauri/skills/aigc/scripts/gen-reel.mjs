@@ -37,6 +37,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, statSync, mkdirSync, mkdtempSync, rmSync, appendFileSync, existsSync } from "node:fs";
 import { billableChars, DEFAULT_SPEECH, SPEECH_RATES, speechVoice } from "./xiapan-api.mjs";
+import { castVoices, NARRATOR } from "./reel-cast.mjs";
 import { camera, captions, comicAss, measureSpeech, weather, writeRain } from "./reel-finish.mjs";
 import { assetStore } from "./reel-assets.mjs";
 import { publish, validMedia } from "./xiapan-files.mjs";
@@ -261,6 +262,7 @@ async function main() {
   const characters = cfg.characters ?? {};
   const audioPreview = !!args["preview-with-audio"];
   let dialogue = 0;
+  const speakers = new Map();
   // 检查所有镜头后才开始收费步骤。尤其不要过滤掉空镜后悄悄交付短片。
   function checkArgument(value, label) {
     if (typeof value !== "string" || !value.trim() || /^(--|-h$)|\0/.test(value.trim())) fail(label + "无效。", 2);
@@ -288,6 +290,9 @@ async function main() {
     for (const ln of s.lines || []) {
       checkSpeech(ln?.text, label + "台词");
       if (ln.speaker) names.add(ln.speaker);
+      const speaker = ln.speaker || NARRATOR;
+      const assigned = characters[speaker]?.voice ?? (speaker === NARRATOR ? voice : undefined);
+      speakers.set(speaker, { voice: assigned });
       dialogue++;
     }
     for (const name of names) {
@@ -301,6 +306,9 @@ async function main() {
     const sec = Number(s.duration ?? baseDuration);
     if (!Number.isFinite(sec) || sec <= 0 || sec > MAX_SHOT) fail(label + "时长应在 0 到 15 秒之间。", 2);
   }
+  const cast = castVoices(speakers);
+  const legacyLabel = name => mode && !cfg.speaker_labels && ["A", "B"].includes(name);
+  const assignedVoices = new Map(cast.map(({name,voice}) => [name, voice]));
   if (dialogue && narration) fail("分角色对白和全片旁白请任选一种。", 2);
   const i2v = !!(mode || args.i2v || globalRef || shots.some(s => s.cast?.length));
   const wantSub = !args["no-subtitle"] && (args.subtitle || cfg.subtitle !== false) && Boolean(dialogue || narration);
@@ -330,6 +338,7 @@ async function main() {
   }
   if (bgm && (!existsSync(bgm) || !durationOf(bgm))) blockers.push("背景音频缺失或无法读取。");
   const plan = {
+    cast: cast.map(({name, voice}) => ({ name: legacyLabel(name) && cast.length === 1 ? NARRATOR : name, voice })),
     speech_model: speechModel, ambience, rain_shots: scenes.filter(scene => scene.rain).length,
     mode: mode || "legacy", ratio, resolution, shots: shots.length, dialogue_lines: dialogue,
     billable_chars: billableChars(narration) + shots.flatMap(s => s.lines || []).reduce((sum, l) => sum + billableChars(l.text), 0),
@@ -366,7 +375,7 @@ async function main() {
       const parts = [];
       let cursor = 0;
       for (const ln of s.lines || []) {
-        const v = characters[ln.speaker]?.voice || voice;
+        const v = assignedVoices.get(ln.speaker || NARRATOR);
         const r = await runTtsWithRetry(generate, ln.text, v, speechModel);
         if (!r.ok) {
           if (args["allow-silent-lines"]) { warnings.push("silent_line_" + (i + 1)); continue; }
@@ -375,8 +384,8 @@ async function main() {
         const dur = durationOf(r.file);
         if (!dur) throw new Error("配音无法读取，请检查原订单。");
         if (parts.length) cursor += LINE_GAP;
-        const speaker = mode && ["A", "B"].includes(ln.speaker) ? "" : ln.speaker;
-        parts.push({ file: r.file, start: cursor, dur, ...(mode ? analyze(r.file) : {}), text: (speaker ? speaker + "：" : "") + ln.text });
+        const speaker = ln.speaker === NARRATOR || legacyLabel(ln.speaker) ? "" : ln.speaker;
+        parts.push({ file: r.file, start: cursor, dur, ...(mode ? analyze(r.file) : {}), speaker, text: ln.text });
         cursor += dur;
       }
       const requested = Number(s.duration ?? baseDuration);
@@ -466,8 +475,10 @@ async function main() {
           const adjust = mode ? "aformat=channel_layouts=stereo,volume=" + line.gain + "dB," : "";
           filters.push("[" + (k + 1) + ":a]" + adjust + "adelay=" + Math.round(1000 * line.start) + ":all=1[a" + k + "]");
           const start = timeline + line.start;
-          if (mode) subtitles.push(...captions({ ...line, start }));
-          else subtitles.push({ start, end: start + line.dur, text: line.text });
+          // A role label is silent and must never move a spoken phrase boundary.
+          const cues = mode ? captions({ ...line, start }) : [{ start, end:start + line.dur, text:line.text }];
+          if (line.speaker && cues.length) cues[0].text = line.speaker + "：" + cues[0].text;
+          subtitles.push(...cues);
           subtitleLines++;
         }
         filters.push(parts.map((_, k) => "[a" + k + "]").join("") + "amix=inputs=" + parts.length + ":normalize=0,apad[aout]");

@@ -20,10 +20,10 @@ fn kind_for(id: &str) -> Option<&'static str> {
 }
 
 fn fields(id: &str) -> Value {
-    let mut obj = json!({"text":{"type":"string","description":"Script idea, narration, or one comic shot per line. Use scene | speech to separate them."}});
+    let mut obj = json!({"text":{"type":"string","description":"Script idea, narration, or one comic shot per line. Use scene | narration or scene | speaker: line | speaker: reply. Named roles receive consistent voices."}});
     if id != CREATOR_SCRIPT {
         obj["speech_model"] = json!({"type":"string","enum":["minimax-speech-2.8-turbo","minimax-speech-2.8-hd"],"description":"Standard (default) or higher-priced HD narration."});
-        obj["voice"] = json!({"type":"string","enum":["Cherry","Marcus","Gentleman","LittleGirl"],"description":"Sweet female (default), clear male, warm male narrator or expressive child voice for short lines."});
+        obj["voice"] = json!({"type":"string","enum":["Cherry","Marcus","Gentleman","LittleGirl"],"description":"Voice for narration or standalone speech. Dialogue roles are cast separately."});
     }
     if id == CREATOR_PLAN || id == CREATOR_REEL {
         obj["mode"] = json!({"type":"string","enum":["still","video"],"description":"Local motion (default) or paid video per shot."});
@@ -116,7 +116,7 @@ fn recent(home: &Path, kind: &str) -> Result<Value, String> {
 
 pub fn plan_action() -> Action {
     readonly_req(CREATOR_PLAN,"Preview a comic or voice-over",
-        "虾盘云支持漫剧、配音和 AI 分镜。只在本机预览，kind 用 reel、tts 或 script。每行一镜，可写 画面 | 旁白。实际生成请进入 AI 创作。", 45000,
+        "虾盘云支持漫剧、配音和 AI 分镜。只在本机预览，kind 用 reel、tts 或 script。每行一镜，可写 画面 | 旁白 或 画面 | 角色：台词 | 角色：回应。预览自动分配的音色和费用。实际生成请进入 AI 创作。", 45000,
         fields(CREATOR_PLAN), &["kind","text"], &["kind","ready"], run)
 }
 

@@ -15,14 +15,15 @@
  *      未发送草稿（轻助手与 Claude/Codex 面板各自独立）保存在内存 Map 里，切回重挂时原样恢复。
  */
 import { invoke } from "@tauri-apps/api/core";
-import { chatEngineKey } from "./session";
+import { chatEngineKey, rememberChatEngine } from "./session";
 import type { Engine } from "./types";
-
 import { type CreationSkill, skillIds } from "../lib/creationGroups";
 
 const skillKey = (id: string) => "uking.chat.creation." + id;
 
 export function rememberCreationSkill(id: string, skill: CreationSkill) {
+  // The new session is explicitly opened with the U-Chat skill, even before its first message.
+  rememberChatEngine(id, "uking");
   patchSessionUiState(id, { creator: skill, creatorEmpty: true, engine: "uking" });
   try { localStorage.setItem(skillKey(id), skill); } catch { /* In-memory only. */ }
 }

@@ -53,13 +53,15 @@ const body = JSON.parse(fs.readFileSync(args[args.indexOf('--data')+1].slice(1),
 if (url.pathname === '/v1/audio/speech') {
   fs.appendFileSync(home+'/models',body.model+'\\n');
   if (body.input === 'timeout') process.exit(28);
-  if (body.voice !== 'male-qn-qingse') process.exit(1);
+  const lines = new Map([['雨停了。','Chinese (Mandarin)_Gentleman'],['是你写的？','lovely_girl'],['嗯，想和你一起回家。','male-qn-qingse']]);
+  if (body.voice !== (lines.get(body.input) || 'male-qn-qingse')) process.exit(1);
   fs.copyFileSync(home+'/line.mp3',args[args.indexOf('-o')+1]);
   process.stdout.write('200\\naudio/mpeg');
 } else if (url.pathname === '/v1/images/generations') {
   process.stdout.write(JSON.stringify({data:[{b64_json:fs.readFileSync(home+'/frame.png').toString('base64')}]})+'\\n200');
 } else if (url.pathname === '/v1/chat/completions') {
-  process.stdout.write(JSON.stringify({choices:[{message:{content:'街灯 | 晚上好。'}}]})+'\\n200');
+  if (!body.messages[0].content.includes("灵动童声")) process.exit(1);
+  process.stdout.write(JSON.stringify({choices:[{message:{content:'街灯 | 雨停了。 | 阿禾（灵动童声）：是你写的？ | 小狗：嗯，想和你一起回家。'}}]})+'\\n200');
 } else process.exit(1);
 `, { mode:0o700 });
   const voice = { kind:"tts", text:"你好", voice:"Marcus" };
@@ -93,7 +95,8 @@ if (url.pathname === '/v1/audio/speech') {
   };
   fixture("anullsrc=r=44100:cl=mono","-t","1","line.mp3");
   fixture("testsrc=s=450x800","-frames:v","1","frame.png");
-  assert.match(run("reel.script",{text:"demo"},true).text,/街灯/);
+  const scene = run("reel.script",{text:"demo"},true).text;
+  assert.match(scene,/街灯/);
   const audio = run("tts.submit",voice,true);
   assert.equal(run("tts.submit",voice,true).file,audio.file);
   assert.deepEqual(run("recent",{kind:"tts"}).items.map(item=>item.file),[audio.file]);
@@ -117,4 +120,18 @@ if (url.pathname === '/v1/audio/speech') {
   assert.equal(run("reel.submit",comicHD,true).reused,true);
   assert.deepEqual(calls().slice(7), Array(3).fill("/v1/audio/speech"));
   assert.deepEqual(readFileSync(join(home,"models"),"utf8").trim().split("\n").slice(-3),[hd,hd,hd]);
+  const dialogue = {kind:"reel",text:scene,voice:"Gentleman"};
+  const preview = run("plan",dialogue);
+  assert.deepEqual(preview.cast,[{name:"旁白",voice:"Gentleman"},{name:"阿禾",voice:"LittleGirl"},{name:"小狗",voice:"Marcus"}]);
+  assert.equal(preview.billable_chars,34);
+  assert.equal(preview.image_count,1);
+  assert.deepEqual(preview.estimate_cny,[0.0368,0.0368]);
+  run("reel.submit",{...dialogue,text:"伞 | 阿禾（未知）：你好"},true,"invalid_input");
+  assert.equal(calls().length,10);
+  const acted = run("reel.submit",dialogue,true);
+  assert.equal(acted.shots,1);
+  assert.equal(acted.subtitles,3);
+  assert.deepEqual(acted.cast,preview.cast);
+  assert.equal(run("reel.submit",dialogue,true).reused,true);
+  assert.equal(calls().length,14);
 });

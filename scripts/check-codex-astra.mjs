@@ -33,7 +33,11 @@ async function check(mode) {
           case "get_env": return { platform: "windows", home_dir: "D:/demo", installed: true };
           case "get_setup_state": return { next_step: "done" };
           case "get_device_key": return { key: "sk-demo", charged: true, balance: { text: "¥ 10.00" }, recharge_url: "https://fixture.invalid/recharge?key=demo" };
-          case "upsert_task": return args.task;
+          case "upsert_task":
+            if (mode === "restore-skill") sessionStorage.setItem("demo-task", JSON.stringify(args.task));
+            return args.task;
+          case "list_tasks":
+            return mode === "restore-skill" && sessionStorage.getItem("demo-task") ? [JSON.parse(sessionStorage.getItem("demo-task"))] : [];
           case "chat_archive_load": return [];
           case "chat_send":
             calls.push(["chat", args.model, args.apiKey, args.baseUrl, args.workspace]);
@@ -80,7 +84,8 @@ async function check(mode) {
             if (action_id === "runtime.creator.plan") {
               window.planned = input;
               calls.push(["plan", input.kind]);
-              return { ok: true, result: { ready:true, shots:3, video_count:0, billable_chars:64, estimate_cny:[0.1028,0.1028] } };
+              return { ok: true, result: { ready:true, shots:3, video_count:0, billable_chars:56, estimate_cny:[0.1012,0.1012],
+                cast: input.kind==="reel" ? [{name:"旁白",voice:input.voice},{name:"小猫",voice:"LittleGirl"},{name:"小狗",voice:"Marcus"}] : [] } };
             }
             if (action_id === "runtime.creator.recent") {
               calls.push(["recent", input.kind]);
@@ -113,9 +118,8 @@ async function check(mode) {
   const expected = [];
   await page.goto("https://fixture.invalid/");
   const click = async id => {
-    const tab = id;
-    const target = page.getByTestId("cloud-" + tab);
-    if (["draw", "cli", "reel", "tts", "video", "music"].includes(tab) && !await target.isVisible()) {
+    const target = page.getByTestId("cloud-" + id);
+    if (["draw", "cli", "reel", "tts", "video", "music"].includes(id) && !await target.isVisible()) {
       await page.getByTestId("cloud-creative").click();
     }
     await target.click();
@@ -130,6 +134,18 @@ async function check(mode) {
   const snap = async name => {
     if (process.env.UKING_PREVIEW) await page.screenshot({path:path.join(process.env.UKING_PREVIEW, name + ".png"), animations:"disabled"});
   };
+  if (mode === "restore-skill") {
+    await click("reel");
+    await page.getByTestId("creation-intro").filter({hasText:"做短剧"}).waitFor();
+    await page.reload();
+    await button("工作台").click();
+    await page.getByTestId("creation-intro").filter({hasText:"做短剧"}).waitFor();
+    await button("我的 AI").click();
+    await click("deepseek-flash");
+    await page.getByPlaceholder(/告诉 U-King/).waitFor();
+    assert.equal(await page.getByTestId("creation-intro").isVisible(), false);
+    return finish();
+  }
   if (mode === "canvas") {
     await page.setViewportSize({width:1180,height:800});
     await page.evaluate(()=>localStorage.setItem("uking.studio.last","reel"));
@@ -178,7 +194,7 @@ async function check(mode) {
     assert.ok(prompt.length>5);
     assert.deepEqual(await calls(),[]);
     const reply={
-      reel:"石桥下，小猫捡起一封信 | 雨停了，信却还热着。\n它把信贴在耳边 | 信封里传来敲门声。\n桥头亮起一盏灯 | 有人在里面等我。",
+      reel:"石桥下，小猫捡起一封信 | 雨停了，信却还热着。\n它把信贴在耳边 | 信封里传来敲门声。\n小狗在桥头撑着红伞 | 小猫：是你写的？ | 小狗：嗯，我在等你。",
       tts:"欢迎来到周六市集。一起逛逛，找些新鲜的好东西。",
       music:"轻快的中文民谣，木吉他，温暖女声。\n清晨摊开一条小街，杏子滚到阳光里面。",
       video:"镜头从屋檐的一滴雨水缓缓拉远，晨光照亮铺着青石板的小街。"
@@ -217,6 +233,10 @@ async function check(mode) {
       assert.equal(await page.evaluate(()=>window.planned.text),reply);
       assert.equal(await page.evaluate(()=>window.planned.voice),id==="reel"?"Gentleman":"Cherry");
       assert.equal(await page.evaluate(()=>window.planned.speech_model),"minimax-speech-2.8-turbo");
+      if (id==="reel") {
+        assert.match(await page.getByTestId("studio-cast").innerText(), /旁白 · 温润男声.*小猫 · 灵动童声.*小狗 · 清朗男声/);
+        assert.match(sent[0].content,/角色：台词/);
+      }
       await snap(id+"-reply");
       await submit.click();
       await waitCall("confirm");
@@ -377,7 +397,7 @@ async function check(mode) {
 
 try {
   const modes = process.argv.slice(2);
-  for (const mode of modes.length ? modes : ["deepseek-flash", model, "gemini-4-neon", "recharge", "blocked", "support", "support-en", "no-node", "canvas", "reel", "tts", "discussion", "music", "video", "cli", "clean", "existing", "byok", "blank", "cancel"]) await check(mode);
+  for (const mode of modes.length ? modes : ["deepseek-flash", model, "gemini-4-neon", "recharge", "blocked", "support", "support-en", "no-node", "restore-skill", "canvas", "reel", "tts", "discussion", "music", "video", "cli", "clean", "existing", "byok", "blank", "cancel"]) await check(mode);
 } finally {
   await browser.close();
 }
