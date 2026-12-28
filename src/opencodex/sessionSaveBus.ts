@@ -18,14 +18,27 @@ import { invoke } from "@tauri-apps/api/core";
 import { chatEngineKey } from "./session";
 import type { Engine } from "./types";
 
-export type DraftTarget = {
-  kind: "music" | "reel";
-  read: () => string | null;
-  replace: (text: string) => void;
-};
+import { type CreationSkill, skillIds } from "../lib/creationGroups";
+
+const skillKey = (id: string) => "uking.chat.creation." + id;
+
+export function rememberCreationSkill(id: string, skill: CreationSkill) {
+  patchSessionUiState(id, { creator: skill, creatorEmpty: true, engine: "uking" });
+  try { localStorage.setItem(skillKey(id), skill); } catch { /* In-memory only. */ }
+}
+
+export function creationSkillFor(id: string): CreationSkill | undefined {
+  const active = getSessionUiState(id).creator;
+  if (active) return active;
+  try {
+    const stored = localStorage.getItem(skillKey(id));
+    return skillIds.find(key => stored === key);
+  } catch { return undefined; }
+}
 
 type SessionUiState = {
-  creator?: DraftTarget;
+  creator?: CreationSkill;
+  creatorEmpty?: boolean;
   engine?: Engine;
   cloudModel?: string;
   draft?: string;
@@ -212,7 +225,7 @@ export function clearSessionUiState(sid: string): void {
 /** 彻底删除（purge）后释放该会话的全部内存槽位。 */
 export function clearSessionMemory(sid: string): void {
   setFollowDriver(sid, false);
-  try { localStorage.removeItem(chatEngineKey(sid)); } catch { /* 隐私模式 */ }
+  try { localStorage.removeItem(skillKey(sid)); localStorage.removeItem(chatEngineKey(sid)); } catch { /* 隐私模式 */ }
   const slot = saveSlots.get(sid);
   if (slot) {
     slot.flusher = null;

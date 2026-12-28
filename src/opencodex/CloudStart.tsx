@@ -1,10 +1,11 @@
-import { ArrowUpRight, Code2, Headphones, MessagesSquare, Terminal, Wallet } from "lucide-react";
-import { creationTools, type SubTab } from "../lib/creationGroups";
+import { ArrowUpRight, Code2, Image as ImageIcon, Headphones, MessagesSquare, Terminal, Wallet } from "lucide-react";
+import { creationSkills, skillIds, type SubTab } from "../lib/creationGroups";
 import { useI18n } from "../i18n";
 import { ASTRA, NEON, DEEPSEEK_FLASH } from "../lib/featuredModels";
 import type { DeviceKey } from "../lib/types";
 import { useXiapanModels } from "../lib/useXiapanModels";
 import { patchSessionUiState } from "./sessionSaveBus";
+import { useCreatorLauncher } from "./CreatorSkill";
 import { useWorkbench } from "./store";
 
 export function CloudStart({ home, wallet, lesson, onEnter, onCodex, onCreate, onSupport, onWallet, onRecharge, onRefresh }: {
@@ -20,6 +21,7 @@ export function CloudStart({ home, wallet, lesson, onEnter, onCodex, onCreate, o
   onRefresh: () => void;
 }) {
   const { t } = useI18n();
+  const { ready, launch } = useCreatorLauncher();
   const { state, addSession } = useWorkbench();
   const { groups } = useXiapanModels();
   const available = (id: string) => groups.some(group => group.items.some(item => item.id === id));
@@ -72,11 +74,13 @@ export function CloudStart({ home, wallet, lesson, onEnter, onCodex, onCreate, o
         <details>
           <summary className="cursor-pointer px-2 text-xs text-ink-2 hover:text-accent" data-testid="cloud-creative">{t("创作与技能")}</summary>
           <div className="flex flex-wrap">
-            {creationTools.map(tool => "home" in tool && (
-              <button className={link} key={tool.id} data-testid={`cloud-${tool.id}`} onClick={() => onCreate(tool.id)}>
-                <tool.icon size={14} />{t(tool.home)}
-              </button>
-            ))}
+            <button className={link} data-testid="cloud-draw" onClick={() => onCreate("draw")}><ImageIcon size={14}/>{t("AI 作图")}</button>
+            {skillIds.map(id => {
+              const { icon: Icon, title } = creationSkills[id];
+              return <button className={link} key={id} disabled={!ready} data-testid={"cloud-" + id} onClick={() => launch(id)}>
+                <Icon size={14} />{t(title)}
+              </button>;
+            })}
             <button className={link} data-testid="cloud-cli" onClick={() => onCreate("skillpack")}><Code2 size={14} />{t("CLI 与技能")}</button>
           </div>
         </details>

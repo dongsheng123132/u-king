@@ -37,6 +37,7 @@ async function check(mode) {
           case "chat_archive_load": return [];
           case "chat_send":
             calls.push(["chat", args.model, args.apiKey, args.baseUrl, args.workspace]);
+            window.sent = args.messages;
             if (window.draftReply) args.onEvent.onmessage({kind:"delta", text:window.draftReply});
             args.onEvent.onmessage({ kind: "done", status: "ok" });
             return null;
@@ -77,12 +78,17 @@ async function check(mode) {
           case "action_parity_call": {
             const { action_id, input, confirmed } = args.request;
             if (action_id === "runtime.creator.plan") {
+              window.planned = input;
               calls.push(["plan", input.kind]);
               return { ok: true, result: { ready:true, shots:3, video_count:0, billable_chars:64, estimate_cny:[0.1028,0.1028] } };
             }
             if (action_id === "runtime.creator.recent") {
               calls.push(["recent", input.kind]);
               return { ok: true, result: { items: [{file: "D:/demo/voice-0123456789abcdef.mp3", modified: 1789000000}] } };
+            }
+            if (["runtime.creator.reel.submit","runtime.creator.tts.submit"].includes(action_id)) {
+              calls.push([action_id,input.text,confirmed]);
+              return {ok:true,result:{ file:input.text.includes("桥") ? "D:/demo/comic.mp4" : "D:/demo/voice.mp3" }};
             }
             if (action_id.startsWith("runtime.creator.")) { calls.push(["unexpected", action_id]); return {ok:true,result:{}}; }
             if (action_id === "runtime.driver.apply") {
@@ -107,13 +113,12 @@ async function check(mode) {
   const expected = [];
   await page.goto("https://fixture.invalid/");
   const click = async id => {
-    const tab = { music: "tts", video: "reel" }[id] ?? id;
+    const tab = id;
     const target = page.getByTestId("cloud-" + tab);
-    if (["draw", "cli", "reel", "tts"].includes(tab) && !await target.isVisible()) {
+    if (["draw", "cli", "reel", "tts", "video", "music"].includes(tab) && !await target.isVisible()) {
       await page.getByTestId("cloud-creative").click();
     }
     await target.click();
-    if (tab !== id) await page.getByTestId("create-" + id).click();
   };
   const waitCall = cmd => page.waitForFunction(c => window.calls.some(([key]) => key === c), cmd);
   const finish = async () => {
@@ -126,141 +131,141 @@ async function check(mode) {
     if (process.env.UKING_PREVIEW) await page.screenshot({path:path.join(process.env.UKING_PREVIEW, name + ".png"), animations:"disabled"});
   };
   if (mode === "canvas") {
-    await click("reel");
+    await page.setViewportSize({width:1180,height:800});
+    await page.evaluate(()=>localStorage.setItem("uking.studio.last","reel"));
+    await button("AI 创作").click();
     const canvas = page.getByTestId("create-canvas");
-    const active = page.getByTestId("create-reel");
-    const content = page.locator("#reel");
+    const content = page.getByPlaceholder(/描述要画的画面/);
+    await content.waitFor();
+    await snap("draw");
     await content.fill("本地草稿不带到网页");
-    assert.ok((await canvas.boundingBox()).y < (await active.boundingBox()).y);
-    assert.match(await canvas.innerText(), /在线画布/);
     await canvas.click();
     const opened = ["plugin:opener|open_url", "https://tu.u-claw.org.cn/"];
     assert.deepEqual(await calls(), [opened]);
     assert.equal(await content.inputValue(), "本地草稿不带到网页");
-    await page.setViewportSize({width:860,height:680});
-    await page.getByTestId("create-select").selectOption("music");
-    await page.locator("#music-prompt").waitFor();
-    await page.getByTestId("create-select").selectOption("reel");
+    await page.getByTestId("create-qrmerge").click();
+    await page.getByTestId("create-draw").click();
     assert.equal(await content.inputValue(), "本地草稿不带到网页");
+    await page.setViewportSize({width:860,height:680});
     assert.ok(await canvas.isVisible());
-    assert.equal(await active.isVisible(), false);
+    assert.ok(await page.getByTestId("create-skillpack").isVisible());
     assert.ok(await page.getByTestId("create-tools").evaluate(n => n.scrollWidth <= n.clientWidth));
     await snap("compact");
     await page.evaluate(()=>{window.canvasBlocked=true});
     await canvas.click();
     await page.getByText(/无法打开在线画布/).first().waitFor();
+    await page.getByTestId("create-select").selectOption("music");
+    await page.getByTestId("creation-intro").filter({hasText:"做歌曲"}).waitFor();
     expected.push(opened,opened);
     return finish();
   }
-  if (mode === "draft-reel" || mode === "draft-song") {
-    const comic = mode === "draft-reel";
-    const source = comic ? "雨天，小猫捡到一封没有署名的信。" : "给周六的市集写一首轻快的民谣。";
-    const response = comic ? "桥下的石阶 | 雨停了，小猫捡到一封信。\n灯下的信封 | 信封里传来敲门声。" : "轻快民谣，木吉他和女声。清晨的市集，摊开六月的风。";
+  if (["music","video","no-node","reel","tts","discussion"].includes(mode)) {
+    const id = mode==="no-node" || mode==="discussion" ? "music" : mode;
     await page.setViewportSize({width:1120,height:760});
-    await click(comic?"reel":"music");
-    const field = page.locator(comic?"#reel":"#music-prompt");
-    await field.fill(source);
-    if (comic) {
-      await button("免费预览费用").click();
-      await button("生成漫剧").waitFor();
-      expected.push(["plan","reel"]);
-    } else {
-      assert.equal(await page.locator("#music-task").isVisible(),false);
-      await snap("song");
-      await page.getByTestId("music-retrieve").click();
-      await page.locator("#music-task").waitFor();
+    if (mode==="no-node" || mode==="discussion") await click(id);
+    else {
+      await button("AI 创作").click();
+      await page.getByTestId("create-"+id).click();
     }
-    await page.getByTestId("creator-discuss").click();
-    const editor = page.getByPlaceholder(/告诉 U-King/);
+    const editor = page.getByPlaceholder("说说你的想法，或粘贴已有内容");
     await editor.waitFor();
-    assert.ok((await editor.inputValue()).startsWith(source));
-    assert.deepEqual(await calls(),expected);
-    assert.ok(!await page.evaluate(s=>JSON.stringify(localStorage).includes(s),source));
-    await button("AI 创作").click();
-    if (!comic) await page.getByTestId("create-music").click();
-    await page.getByTestId("creator-discuss").click();
-    await editor.waitFor();
-    assert.equal(await page.locator("textarea[placeholder*='告诉 U-King']").count(),1);
-    assert.deepEqual(await calls(),expected);
-    await page.evaluate(s=>{window.draftReply=s},response);
-    await editor.press("Control+Enter");
-    const use = page.getByTestId("creator-use-draft");
-    await use.waitFor();
-    const chat = (await calls()).at(-1);
-    assert.equal(chat[0],"chat");
-    assert.equal(chat[4],null);
-    expected.push(chat);
-    await snap(comic?"comic-chat":"song-chat");
-    await use.click();
-    await waitCall("confirm");
-    assert.ok(await editor.isVisible());
-    const confirm = ["confirm","使用这版草稿？"];
-    expected.push(confirm);
-    await page.evaluate(()=>{window.approved=true});
-    await use.click();
-    await field.waitFor();
-    expected.push(confirm);
-    assert.equal(await field.inputValue(),response);
-    if (comic) await snap("comic-back");
-    if (comic) assert.equal(await button("生成漫剧").isVisible(), false);
-    await button("恢复原稿").click();
-    assert.equal(await field.inputValue(),source);
-    return finish();
-  }
-  if (mode === "studio") {
-    await page.setViewportSize({width:1120,height:760});
-    await page.getByTestId("cloud-creative").click();
-    assert.deepEqual(await page.getByTestId("cloud-start").locator("details:has([data-testid=cloud-creative]) button").allTextContents(), ["做图片", "做视频", "做声音", "CLI 与技能"]);
-    await snap("create-home");
-    await click("reel");
-    await button("填入示例").waitFor();
-    await snap("first");
-    await button("填入示例").click();
-    const story = await page.locator("#reel").inputValue();
-    assert.equal(story.split("\n").length,3);
-    await button("免费预览费用").click();
-    await button("生成漫剧").waitFor();
-    assert.deepEqual(await calls(), [["plan","reel"]]);
-    await snap("reel");
-    await button("生成漫剧").click();
-    await waitCall("confirm");
-    assert.deepEqual((await calls()).map(row=>row[0]), ["plan","confirm"]);
-    await page.getByTestId("studio-advanced").click();
-    await page.getByLabel("配音音质").selectOption("minimax-speech-2.8-hd");
-    assert.equal(await button("生成漫剧").isVisible(), false);
-    assert.equal(await button("免费预览费用").isEnabled(), true);
-    await button("AI 写分镜").click();
-    await page.waitForFunction(()=>window.calls.length===3);
-    assert.equal(await page.locator("#reel").inputValue(),story);
-    await button("我的 AI").click();
-    await click("tts");
-    await page.locator("#tts").fill("unsaved local draft");
-    await page.getByTestId("create-reel").click();
-    assert.equal(await page.locator("#reel").inputValue(),story);
-    await page.getByTestId("create-tts").click();
-    assert.equal(await page.locator("#tts").inputValue(),"unsaved local draft");
-    await page.waitForFunction(()=>localStorage.getItem("uking.studio.last")==="tts");
-    assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)), /unsaved local draft|小猫在雨里/);
-    assert.deepEqual((await calls()).map(row=>row[0]),["plan","confirm","confirm"]);
-    await page.reload();
-    await page.getByTestId("cloud-start").waitFor();
-    await button("AI 创作").click();
-    await page.locator("#tts").waitFor();
-    assert.equal(await page.locator("#tts").inputValue(),"");
+    assert.equal(await editor.inputValue(),"");
+    assert.equal(await page.locator("#music-prompt, #reel, #tts").count(),0);
+    await page.getByTestId("creation-intro").waitFor();
+    if (mode===id) await snap(id+"-start");
+    await page.getByTestId("creator-example").click();
+    const prompt=await editor.inputValue();
+    assert.ok(prompt.length>5);
     assert.deepEqual(await calls(),[]);
-    await page.getByTestId("studio-recent").click();
-    await page.getByText("voice-0123456789abcdef.mp3").waitFor();
-    await snap("voice-return");
-    await page.getByTestId("create-reel").click();
-    await page.locator("#reel").waitFor();
-    assert.equal(await page.getByText("voice-0123456789abcdef.mp3").count(),0);
-    await button("我的 AI").click();
-    await click("draw");
-    assert.equal(await page.getByTestId("create-draw").getAttribute("aria-pressed"),"true");
-    await page.waitForFunction(()=>localStorage.getItem("uking.studio.last")===null);
-    await page.getByPlaceholder(/描述要画的画面/).waitFor();
-    await snap("draw");
-    expected.push(["recent","tts"]);
+    const reply={
+      reel:"石桥下，小猫捡起一封信 | 雨停了，信却还热着。\n它把信贴在耳边 | 信封里传来敲门声。\n桥头亮起一盏灯 | 有人在里面等我。",
+      tts:"欢迎来到周六市集。一起逛逛，找些新鲜的好东西。",
+      music:"轻快的中文民谣，木吉他，温暖女声。\n清晨摊开一条小街，杏子滚到阳光里面。",
+      video:"镜头从屋檐的一滴雨水缓缓拉远，晨光照亮铺着青石板的小街。"
+    }[id];
+    await page.evaluate(s=>{window.draftReply=s},mode==="discussion"?"想要什么曲风？":"<draft>"+reply+"</draft>");
+    await editor.press("Control+Enter");
+    await waitCall("chat");
+    const sent=await page.evaluate(()=>window.sent);
+    assert.equal(sent[0].role,"system");
+    assert.match(sent[0].content,/uking-aigc/);
+    assert.match(sent[0].content, {reel:/漫画短剧/,music:/歌曲创作/,video:/短视频/,tts:/语音配音/}[id]);
+    assert.doesNotMatch(sent[0].content,/--yes|XIAPAN_API_KEY|gen-music\.mjs/);
+    assert.equal(sent.at(-1).content,prompt);
+    expected.push(["chat","deepseek-flash","sk-demo",null,null]);
+    assert.deepEqual(await calls(),expected);
+    if (mode==="discussion") {
+      await page.getByText("想要什么曲风？",{exact:true}).waitFor();
+      assert.equal(await page.locator('[data-action-id="runtime.creator.music.submit"]').count(),0);
+      return finish();
+    }
+    if (id==="reel" || id==="tts") {
+      const plan=button("免费预览费用");
+      await plan.waitFor();
+      if (id==="reel") {
+        assert.equal(await page.getByLabel("配音音质").isVisible(),false);
+        await page.getByTestId("studio-advanced").click();
+        const voice=page.getByLabel("音色",{exact:true});
+        assert.deepEqual(await voice.locator("option").allTextContents(),["甜美女声","清朗男声","温润男声","灵动童声"]);
+        await voice.selectOption("Gentleman");
+        await page.getByTestId("studio-advanced").click();
+      }
+      await plan.click();
+      expected.push(["plan",id]);
+      const submit=button(id==="reel"?"生成短剧":"生成配音");
+      await submit.waitFor();
+      assert.equal(await page.evaluate(()=>window.planned.text),reply);
+      assert.equal(await page.evaluate(()=>window.planned.voice),id==="reel"?"Gentleman":"Cherry");
+      assert.equal(await page.evaluate(()=>window.planned.speech_model),"minimax-speech-2.8-turbo");
+      await snap(id+"-reply");
+      await submit.click();
+      await waitCall("confirm");
+      expected.push(["confirm","确认付费生成？"]);
+      assert.deepEqual(await calls(),expected);
+      if (id==="reel") {
+        await page.getByTestId("studio-advanced").click();
+        await page.getByLabel("配音音质").selectOption("minimax-speech-2.8-hd");
+        assert.equal(await submit.isVisible(),false);
+        await plan.click();
+        await submit.waitFor();
+        assert.equal(await page.evaluate(()=>window.planned.speech_model),"minimax-speech-2.8-hd");
+        expected.push(["plan",id]);
+      }
+      await page.evaluate(()=>{window.approved=true});
+      await submit.click();
+      await button(/^播放$/).waitFor();
+      expected.push(["confirm","确认付费生成？"],["runtime.creator."+id+".submit",reply,true]);
+      await page.getByTestId("creator-history").click();
+      await waitCall("recent");
+      expected.push(["recent",id]);
+      await page.keyboard.press("Escape");
+      return finish();
+    }
+    const song=id==="music";
+    const submit=button(song?/^生成歌曲$/:/^生成视频$/);
+    await submit.waitFor();
+    if (mode===id) await snap(id+"-reply");
+    await submit.click();
+    await waitCall("confirm");
+    if(mode==="no-node"){
+      expected.push(["confirm","U-King"]);
+      return finish();
+    }
+    const confirmation=["confirm",song?"确认付费生成歌曲？":"确认付费生成视频？"];
+    expected.push(confirmation);
+    assert.deepEqual(await calls(),expected);
+    await page.evaluate(()=>{window.approved=true});
+    await submit.click();
+    await button(/^继续查询$/).click();
+    expected.push(confirmation);
+    if (song) {
+      await button(/^播放$/).waitFor();
+      expected.push(["run_music",reply,null,true],["run_music","","demo-1",false]);
+    } else {
+      await waitCall("resume_video");
+      expected.push(["generate_video",reply],["resume_video",1]);
+      assert.equal(await submit.isVisible(),false);
+    }
     return finish();
   }
   if (["deepseek-flash", model, "gemini-4-neon"].includes(mode)) {
@@ -335,38 +340,7 @@ async function check(mode) {
     for (const type of ["music", "video"]) assert.ok(text.includes(`action run runtime.creator.${type}.submit --input-file request.json`));
     for (const type of ["music", "bgm", "video"]) assert.match(text, new RegExp(`gen-${type}\\.mjs .*--dry-run --json`));
     assert.ok(!text.includes("sk-demo"));
-    return finish();
-  }
-  if (mode === "no-node") {
-    await click("music");
-    await page.locator("#music-prompt").fill("demo");
-    await button(/^生成歌曲$/).click();
-    await waitCall("confirm");
-    expected.push(["confirm", "U-King"]);
-    return finish();
-  }
-  if (mode === "music" || mode === "video") {
-    await click(mode);
-    const song = mode === "music";
-    const input = song ? page.locator("#music-prompt") : page.getByPlaceholder(/描述要生成的视频画面/);
-    const submit = button(song ? /^生成歌曲$/ : /^生成视频$/);
-    await input.fill("demo");
-    await submit.click();
-    await waitCall("confirm");
-    const confirmation = ["confirm", song ? "确认付费生成歌曲？" : "确认付费生成视频？"];
-    assert.deepEqual(await calls(), [confirmation]);
-    await page.evaluate(() => { window.approved = true; });
-    await submit.click();
-    await button(/继续查询/).click();
-    await waitCall(song ? "run_music" : "resume_video");
-    expected.push(confirmation, confirmation);
-    if (song) {
-      await button(/^播放$/).waitFor();
-      expected.push(["run_music", "demo", null, true], ["run_music", "", "demo-1", false]);
-    } else {
-      expected.push(["generate_video", "demo"], ["resume_video", 1]);
-      assert.equal(await input.inputValue(), "");
-    }
+    await snap("cli");
     return finish();
   }
   await page.getByTestId("cloud-codex").click();
@@ -403,7 +377,7 @@ async function check(mode) {
 
 try {
   const modes = process.argv.slice(2);
-  for (const mode of modes.length ? modes : ["deepseek-flash", model, "gemini-4-neon", "recharge", "blocked", "support", "support-en", "no-node", "studio", "canvas", "draft-reel", "draft-song", "music", "video", "cli", "clean", "existing", "byok", "blank", "cancel"]) await check(mode);
+  for (const mode of modes.length ? modes : ["deepseek-flash", model, "gemini-4-neon", "recharge", "blocked", "support", "support-en", "no-node", "canvas", "reel", "tts", "discussion", "music", "video", "cli", "clean", "existing", "byok", "blank", "cancel"]) await check(mode);
 } finally {
   await browser.close();
 }

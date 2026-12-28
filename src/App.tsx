@@ -38,7 +38,7 @@ import type { SubTab } from "./lib/creationGroups";
 import { Wizard, TOOL_NAMES } from "./Wizard";
 // 工作台：U-Chat（Claude Code / 内置轻助手自动兜底）+ 终端 + 会话列表。
 // 维护助手（MaintenanceAssistant）已合并进工作台（装机/故障交接统一新开内置轻助手会话），不再保留双套聊天框。
-import { CreatorRoute } from "./opencodex/CreatorDraft";
+import { CreatorLink, CreatorRoute } from "./opencodex/CreatorSkill";
 import { UWorkspace } from "./opencodex/UWorkspace";
 import { WorkbenchProvider } from "./opencodex/store";
 import { ResumeSession, SessionJump, StartClaudeChat } from "./opencodex/SessionJump";
@@ -197,15 +197,9 @@ export function App() {
   const [tab, setTab] = useState<TabId>("toolhub");
   const [detectingTools, setDetectingTools] = useState(true);
   // 「AI 创作」深链定位到对应工具。
-  const [createInitialSub, setCreateInitialSub] = useState<SubTab>(() => {
-    try {
-      const last = localStorage.getItem("uking.studio.last");
-      if (last === "reel" || last === "tts") return last;
-    } catch { /* Storage unavailable. */ }
-    return "draw";
-  });
+  const [createInitialSub, setCreateInitialSub] = useState<SubTab>("draw");
   // 旧 tab id 安全回退：外部 route_tab、书签、残留深链喂旧 id 时统一落到仍存在的页。
-  // 旧 chat/termwb/maintenance 统一落工作台；localllm 落 AI 设置；draw/video/qrmerge 是 AI 创作的子页。
+  // 旧 chat/termwb/maintenance 统一落工作台；localllm 落 AI 设置；旧视频、歌曲链接由 CreatorLink 打开对应技能。
   useEffect(() => {
     const LEGACY_TAB_FALLBACK: Partial<Record<string, TabId>> = {
       chat: "workbench",
@@ -219,7 +213,7 @@ export function App() {
     };
     const next = LEGACY_TAB_FALLBACK[tab];
     if (next) setTab(next);
-    if (tab === "draw" || tab === "video" || tab === "music" || tab === "qrmerge" || tab === "skillpack") {
+    if (tab === "draw" || tab === "qrmerge" || tab === "skillpack") {
       setCreateInitialSub(tab);
       setTab("create");
     }
@@ -1042,12 +1036,11 @@ export function App() {
 
       <WorkbenchProvider onSaveError={onSessionSaveError}>
       <CreatorRoute.Provider value={{
-        inChat: tab === "workbench",
         home: env?.home_dir,
         chat: () => setTab("workbench"),
-        edit: kind => { setCreateInitialSub(kind); setTab("create"); },
         toast: flash,
       }}>
+      {(tab === "music" || tab === "video") && <CreatorLink key={tab} id={tab} />}
       <div className="flex-1 flex min-h-0">
         {/* 🔴 侧栏必须单独包边界：它在每一页都常驻，而且渲染的是**动态数据**
             （已装小程序、dock、升级状态）—— 一个坏掉的小程序清单就能把整个界面白掉。
@@ -1055,7 +1048,7 @@ export function App() {
         <PanelBoundary name="sidebar" variant="chrome">
         <Sidebar
           active={tab}
-          onSelect={(next) => setTab(next)}
+          onSelect={(next) => { if (next === "create") setCreateInitialSub("draw"); setTab(next); }}
           // 「设置」入口：切到 AI 设置并滚到页底的外观/检查更新/技术支持那一段（否则用户以为没反应）。
           onOpenSettings={() => {
             setTab("manage");

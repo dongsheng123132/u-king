@@ -1237,10 +1237,6 @@
     {
       "bindings": [
         {
-          "surface": "desktop",
-          "target": "tauri:command/action_run"
-        },
-        {
           "surface": "cli",
           "target": "cli:action run runtime.creator.reel.script --json --no-input"
         },

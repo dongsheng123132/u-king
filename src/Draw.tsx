@@ -18,7 +18,7 @@ import {
   Image as ImageIcon,
   ImagePlus,
   Loader2,
-  Package,
+  QrCode,
   Sparkles,
   Trash2,
   Wallet,
@@ -354,13 +354,12 @@ export function Draw({
   deviceKey,
   onToast,
   onRecharge,
-  onGoSkillPack,
+  onQr,
 }: {
   deviceKey: DeviceKey | null;
   onToast: (s: string) => void;
   onRecharge: () => void;
-  /** 跳到「AI 技能包」页 —— 把作图能力打包成可复制/导出的技能，给别的 AI 工具调用。 */
-  onGoSkillPack: () => void;
+  onQr: () => void;
 }) {
   const { t } = useI18n();
   const [, force] = useState(0);
@@ -563,13 +562,10 @@ export function Draw({
           <div className="text-[12px] text-ink-3">{t("输入文字即画 · 拖入参考图可改图 · 用内置 Key 计费")}</div>
         </div>
         <div className="ml-auto flex items-center gap-2">
-          {/* 把作图能力打包给别的 AI 工具调用 —— 入口在这里（实际复制/导出在「AI 技能包」页） */}
-          <button
-            onClick={onGoSkillPack}
-            title={t("把作图 / 视频能力打包成技能，复制说明或导出文件夹，给 OpenClaw / ClawX / Claude Code 等任意 AI 调用")}
+          <button data-testid="create-qrmerge" onClick={onQr}
             className="inline-flex items-center gap-1.5 px-3 h-8 rounded-lg border border-accent/30 bg-accent/[0.06] text-accent text-[12px] font-medium hover:bg-accent/[0.12]"
           >
-            <Package size={13} /> {t("打包给 AI 用")}
+            <QrCode size={13} /> {t("AI 海报二维码")}
           </button>
           {deviceKey?.key && <CopyKey apiKey={deviceKey.key} onToast={onToast} />}
           {items.length > 0 && (

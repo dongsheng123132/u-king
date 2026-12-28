@@ -24,7 +24,8 @@ import { useViewport } from "../lib/useViewport";
 import { priceyModelHint } from "../lib/models";
 import { isFeatured } from "../lib/featuredModels";
 import { useXiapanModels } from "../lib/useXiapanModels";
-import { UseDraft } from "./CreatorDraft";
+import { SkillIntro, SkillOutput, draftText, skillInstructions } from "./CreatorSkill";
+import { creationSkills } from "../lib/creationGroups";
 import { copyToClipboard } from "../lib/clipboard";
 import { useDropZone, pathsToText } from "../lib/fileDrop";
 import { describeImages, fileLabel, ImageDescribeError, isImageFile, visionErrorText } from "../lib/vision";
@@ -47,7 +48,7 @@ import type { ProviderPreset } from "../Wizard";
 import type { DeviceKey } from "../lib/types";
 import { useI18n } from "../i18n";
 import { initOtel, wrapGenAICall } from "../lib/otel/tracer";
-import { enqueueSessionSave, followsDriver, setFollowDriver, getSessionUiState, isSessionClosing, patchSessionUiState, registerSessionFlusher, setSessionBusy } from "./sessionSaveBus";
+import { creationSkillFor, enqueueSessionSave, followsDriver, setFollowDriver, getSessionUiState, isSessionClosing, patchSessionUiState, registerSessionFlusher, setSessionBusy } from "./sessionSaveBus";
 
 // 对话大脑：uking=自家虾盘云直连(轻快·作图·小白)；claude=驱动真身 Claude Code(结构化卡片,agent/claude.rs)；
 // codex/hermes=在中间开真身 CLI 的 TUI 终端(组合调用最强工具;需先在装 AI/虾盘云一键配好该工具)
@@ -636,7 +637,8 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     if (!queue.length && !describing && !busy) setQueuePaused(false);
   }, [queuePaused, queue.length, describing, busy]);
   const [workspace, setWorkspace] = useState(initialWorkspace);
-  const systemText = useMemo(() => buildSystemPrompt(!!workspace), [workspace]);
+  const creation = useMemo(() => creationSkillFor(sessionId), [sessionId]);
+  const systemText = useMemo(() => creation ? skillInstructions(creation) : buildSystemPrompt(!!workspace), [creation, workspace]);
   // 右侧面板：rightOpen 显隐；opened 记录挂载过的（保活）；ratio=对话列占比
   const [rightKind, setRightKind] = useState<RightKind>("terminal");
   const [rightOpen, setRightOpen] = useState(false);
@@ -997,6 +999,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     const gen = ++turnGenRef.current;
     const turnId = gap.turnId;
     activeTurnIdRef.current = turnId;
+    if (creation) patchSessionUiState(sessionId, { creatorEmpty: false });
     rememberChatEngine(sessionId, "uking");
     latestItemsRef.current = history;
     setItems(history);
@@ -1102,7 +1105,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         setStopping(false);
       }
     });
-  }, [model, workspace, mode, sessionId, systemText, t, onStatus, effectiveKey, effectiveBase, activeProvider, commitSave]);
+  }, [model, workspace, mode, sessionId, creation, systemText, t, onStatus, effectiveKey, effectiveBase, activeProvider, commitSave]);
 
   // 统一同步发送槽：send（含识图异步回来后）、护照交接、自动出队全走这里。
   // - 历史未读完（LRU 重挂水合中）先入队等待水合完成，确保首轮一定带上完整历史且不被迟到快照覆盖；
@@ -1441,6 +1444,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         </div>
       );
     }
+    const draft = creation && !it.isError && !it.needRecharge && !it.detail ? draftText(it.content) : undefined;
     return (
       <div key={i} className="group relative flex items-start gap-3 pr-10">
         <span className="shrink-0 mt-0.5 grid place-items-center w-6 h-6 rounded-lg bg-accent/[0.12] text-accent">
@@ -1448,10 +1452,10 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         </span>
         <div className="min-w-0 flex-1 select-text leading-[1.7] break-words text-ink-1">
           {it.content
-            ? <MiniMd text={it.content} onRunInTerminal={pasteToTerminal} />
+            ? <MiniMd text={creation ? it.content.replace(/<\/?draft>/g, "") : it.content} onRunInTerminal={pasteToTerminal} />
             : (busy && i === items.length - 1 ? <Loader2 size={14} className="animate-spin text-accent mt-1" /> : "")}
-          {!busy && !it.isError && !it.needRecharge && !it.detail && it.content.trim() && i === items.length - 1 &&
-            getSessionUiState(sessionId).creator && <UseDraft sessionId={sessionId} content={it.content} />}
+          {creation && draft && !busy && i === items.length - 1 &&
+            <SkillOutput id={creation} sessionId={sessionId} text={draft} />}
           {it.needRecharge && onRecharge && (
             <div className="mt-2.5">
               <button
@@ -1471,11 +1475,11 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
           )}
         </div>
         {it.content && (
-          <button onClick={() => copyText(it.detail ? `${it.content}\n\n${it.detail}` : it.content)} title={t("复制这段")} className="absolute bottom-0 right-0 opacity-0 group-hover:opacity-100 inline-flex items-center justify-center w-6 h-6 rounded-md bg-bg-2/90 border border-white/[0.08] text-ink-4 hover:text-ink-1 transition-opacity"><Copy size={12} /></button>
+          <button onClick={() => copyText(it.detail ? `${it.content}\n\n${it.detail}` : draft ?? it.content)} title={t("复制这段")} className="absolute bottom-0 right-0 opacity-0 group-hover:opacity-100 inline-flex items-center justify-center w-6 h-6 rounded-md bg-bg-2/90 border border-white/[0.08] text-ink-4 hover:text-ink-1 transition-opacity"><Copy size={12} /></button>
         )}
       </div>
     );
-  })}</>, [engine, items, busy, t, approve, workspace, openProducedFile, copyText, pasteToTerminal, onRecharge, sessionId]);
+  })}</>, [engine, items, busy, t, approve, workspace, openProducedFile, copyText, pasteToTerminal, onRecharge, sessionId, creation]);
 
   return (
     <section ref={rowRef} className="flex gap-0 h-full min-h-0">
@@ -1522,7 +1526,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                   )}
                   {engine === "uking" && !tightHeader && (
                     <span className="shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-accent/[0.08] border border-accent/20 text-[11px] font-medium text-accent">
-                      {t("内置轻助手")}
+                      {creation ? t(creationSkills[creation].title) : t("内置轻助手")}
                     </span>
                   )}
                 </div>
@@ -1771,7 +1775,10 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                 🔴 **只放一句，不放副标题**：那块地方的作用是让人知道「这是什么、能干什么」，
                 多一行就变成又一处要读的字，而这一屏的问题从头到尾都是字太多。
                 聊起来了就撤 —— 它是开场白不是常驻标题。 */}
-            {items.length === 0 && !busy && (
+            {creation && items.length === 0 && !busy && !input && (
+              <SkillIntro id={creation} fill={example => { setInput(example); inputRef.current?.focus(); }} />
+            )}
+            {!creation && items.length === 0 && !busy && (
               <div className={cn("flex flex-col items-center text-center", short ? "mb-3" : "mb-6")}>
                 <div className="inline-flex items-center justify-center w-11 h-11 rounded-2xl bg-accent/[0.12] border border-accent/20 text-accent shadow-sm mb-3">
                   <Sparkles size={20} />
@@ -1788,7 +1795,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                 </div>
               </div>
             )}
-            {!workspace && !busy && (
+            {!creation && !workspace && !busy && (
               <button type="button" onClick={pickWorkspace} disabled={wsLocked}
                 className="mb-2 inline-flex items-center gap-2 rounded-lg px-2 py-1 text-[12px] text-accent-400 hover:bg-accent/[0.08]">
                 <FolderOpen size={14} /> {t("选择工作文件夹，保存 Word 和 Excel")}
@@ -1820,7 +1827,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                  真正需要这些提示的时刻（写到一半想引用文件），它已经不在了。
                  `@` / `/` 照常能用（打出来就弹菜单），拖文件进来也照常；
                  教学交给 `+` 菜单，那个是**随时点得开**的。 */
-              placeholder={workspace ? t("告诉 U-King，你想完成什么…") : t("告诉 U-King 你想完成什么，或先选个工作文件夹")}
+              placeholder={creation ? t("说说你的想法，或粘贴已有内容") : workspace ? t("告诉 U-King，你想完成什么…") : t("告诉 U-King 你想完成什么，或先选个工作文件夹")}
               left={
                 <>
                   <AttachButton
@@ -1863,7 +1870,11 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                 🔴 放上面时它挤在 slogan 和输入框中间，把「这是什么」和「在这儿打字」隔开了；
                 放下面则是「先看到能打字，再看到可以打什么」—— 顺序对得上人的动作。
                 只在对话为空时出现：它是教学，不是常驻工具条。 */}
-            {items.length === 0 && (
+            {creation && <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-xs text-ink-3">
+              <span>{t("对话按模型计费，制作前另行确认。")}</span>
+              <SkillOutput id={creation} sessionId={sessionId} />
+            </div>}
+            {!creation && items.length === 0 && (
               <QuickPrompts lite onPick={applyQuick} className="mt-2" />
             )}
           </div>
