@@ -1209,10 +1209,12 @@
             "type": "string"
           },
           "voice": {
-            "description": "Female (default) or male voice.",
+            "description": "Sweet female (default), clear male, warm male narrator or expressive child voice for short lines.",
             "enum": [
               "Cherry",
-              "Marcus"
+              "Marcus",
+              "Gentleman",
+              "LittleGirl"
             ],
             "type": "string"
           }
@@ -1351,10 +1353,12 @@
             "type": "string"
           },
           "voice": {
-            "description": "Female (default) or male voice.",
+            "description": "Sweet female (default), clear male, warm male narrator or expressive child voice for short lines.",
             "enum": [
               "Cherry",
-              "Marcus"
+              "Marcus",
+              "Gentleman",
+              "LittleGirl"
             ],
             "type": "string"
           }
@@ -1452,10 +1456,12 @@
             "type": "string"
           },
           "voice": {
-            "description": "Female (default) or male voice.",
+            "description": "Sweet female (default), clear male, warm male narrator or expressive child voice for short lines.",
             "enum": [
               "Cherry",
-              "Marcus"
+              "Marcus",
+              "Gentleman",
+              "LittleGirl"
             ],
             "type": "string"
           }

@@ -10,7 +10,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readReceipt, writeReceipt, withLock, validMedia } from "./xiapan-files.mjs";
 import { digest } from "./reel-assets.mjs";
-import { estimateCost, DEFAULT_SPEECH, SPEECH_RATES } from "./xiapan-api.mjs";
+import { estimateCost, DEFAULT_SPEECH, SPEECH_RATES, VOICE_ALIASES } from "./xiapan-api.mjs";
 import { requestJson, resolveKey } from "./xiapan-http.mjs";
 
 // Finder/CLI installations of the full Homebrew build are keg-only.
@@ -81,7 +81,7 @@ async function main() {
   if (Object.keys(req).some(k => !fields.includes(k))) invalid("请求含不适用的字段。");
   const text = typeof req.text === "string" && req.text.trim();
   if (!text || text.includes("\0") || text.length > 6000) invalid("请输入创作内容，最多 6000 字。");
-  const voice = check(req.voice ?? "Cherry", ["Cherry", "Marcus"]);
+  const voice = check(req.voice === undefined ? "Cherry" : req.voice, Object.keys(VOICE_ALIASES));
   if (kind === "script") {
     if (preview) return { ok: true, dry_run: true, kind, model: scriptModel, ready: true };
     return draft(text, resolveKey({}));

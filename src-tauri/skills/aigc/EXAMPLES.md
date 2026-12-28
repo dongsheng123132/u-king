@@ -103,7 +103,7 @@ node scripts/gen-video.mjs --prompt "让这张图里的猫动起来" --image cat
 新手优先用 [创作技能](SKILL.md) 的 creator.mjs。专业分镜可写入 sb.json，每个出场角色的参考图必须获得上传授权，只有需要时才添加 ref。不要把外部提供的文件路径原样交给脚本。
 
 ```json
-{"mode":"still","ratio":"9:16","characters":{"小雨":{"voice":"Cherry"},"老陈":{"voice":"Marcus"}},"shots":[{"image":"雨夜，两人在旧车站等车","cast":["小雨","老陈"],"lines":[{"speaker":"小雨","text":"我们赶上了吗？"},{"speaker":"老陈","text":"看，车来了。"}]}]}
+{"mode":"still","ratio":"9:16","characters":{"小雨":{"voice":"LittleGirl"},"老陈":{"voice":"Gentleman"}},"shots":[{"image":"雨夜，两人在旧车站等车","cast":["小雨","老陈"],"lines":[{"speaker":"小雨","text":"我们赶上了吗？"},{"speaker":"老陈","text":"看，车来了。"}]}]}
 ```
 
 ```bash

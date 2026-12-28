@@ -64,6 +64,10 @@ test("preview rejects malformed shots, undeclared cast and flag-shaped text with
     { image: "x", lines: [{ text: "  --key" }] }, { image: "-h" }]) {
     run({ ...story, shots: [...story.shots, shot] }, ["--dry-run"], false);
   }
+  run({ ...story, voice:"unknown" }, [], false);
+  run(story, ["--voice=unknown"], false);
+  run({ ...story, characters:{A:{voice:"bad"}} }, [], false);
+  run({ ...story, characters:{A:{voice:"LittleGirl"}} }, ["--dry-run"]);
   run({ ...story, speech_model: "unlisted" }, ["--dry-run"], false);
   run({ ...story, ambience: "on" }, ["--dry-run"], false);
   const plan = run(story, ["--dry-run"]);

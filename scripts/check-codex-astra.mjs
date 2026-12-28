@@ -142,6 +142,7 @@ async function check(mode) {
     await button("生成漫剧").click();
     await waitCall("confirm");
     assert.deepEqual((await calls()).map(row=>row[0]), ["plan","confirm"]);
+    await page.getByTestId("studio-advanced").click();
     await page.getByLabel("配音音质").selectOption("minimax-speech-2.8-hd");
     assert.equal(await button("生成漫剧").isVisible(), false);
     assert.equal(await button("免费预览费用").isEnabled(), true);

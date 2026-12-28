@@ -31,7 +31,7 @@ child.spawnSync = (cmd, args, opts = {}) => {
   const input = String(opts.input || "");
   const secret = process.env.XIAPAN_API_KEY;
   const body = arg("--data").startsWith("@") ? JSON.parse(fs.readFileSync(arg("--data").slice(1))) : {};
-  fs.appendFileSync("calls", JSON.stringify({ host: url.hostname, path, post, id: body.idempotency_key, model: body.model,
+  fs.appendFileSync("calls", JSON.stringify({ host: url.hostname, path, post, id: body.idempotency_key, model: body.model, voice: body.voice,
     secretArg: args.some(s => s.includes(secret)), auth: input.includes("Bearer " + secret) }) + "\n");
   const reply = (obj, status = 200) => {
     const raw = JSON.stringify(obj);
