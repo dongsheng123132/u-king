@@ -588,6 +588,8 @@ async fn codex_status() -> serde_json::Value {
 /// （功能模块之间不互相 import，组合根在这儿接）。`tool` 为空 = 纯开终端，不算谁的使用。
 #[tauri::command]
 async fn term_open(
+    window: tauri::Window,
+    launch_ticket: Option<String>,
     cols: u16,
     rows: u16,
     on_data: tauri::ipc::Channel<Vec<u8>>,
@@ -596,7 +598,9 @@ async fn term_open(
     tool: Option<String>,
 ) -> Result<String, String> {
     let tag = tool.clone();
-    let r = term::term_open_pty(cols, rows, on_data, initial_cmd, cwd, tool).await;
+    let opening = term::windows::begin(window.label(), launch_ticket.as_deref())?;
+    let owner = opening.as_ref().map(|o| o.owner);
+    let r = term::open_owned_pty(cols, rows, on_data, initial_cmd, cwd, tool, owner).await;
     // 「点了没反应」在终端这条链路上尤其容易发生（懒启动、异步建 PTY），且以前失败路径
     // 完全没有日志——客户报「工具没起来」时我们连它到底是没建成 PTY 还是别的都不知道。
     match &r {
@@ -5733,7 +5737,7 @@ async fn check_update() -> installer::UpdateInfo {
 /// 应用内一键自升级：下新版 → 启动替换脚本 → 退出本进程让脚本覆盖并重启。
 /// 成功后本函数返回 Ok(())，前端收到后短暂提示，进程随即退出。
 #[tauri::command]
-async fn self_update(app: AppHandle, ack_terminal_count: Option<usize>) -> Result<(), String> {
+async fn self_update(app: AppHandle, ack_terminal_ids: Option<Vec<String>>) -> Result<(), String> {
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         installer::self_update(&move |phase: &str, percent: u8| {
@@ -5741,7 +5745,7 @@ async fn self_update(app: AppHandle, ack_terminal_count: Option<usize>) -> Resul
                 "uking:update_progress",
                 serde_json::json!({ "phase": phase, "percent": percent }),
             );
-        }, ack_terminal_count)
+        }, ack_terminal_ids)
     })
     .await
     .map_err(|e| format!("升级任务异常: {e}"))??;
@@ -5769,7 +5773,7 @@ async fn self_update(app: AppHandle, ack_terminal_count: Option<usize>) -> Resul
 ///
 /// 返回安装包路径给前端显示；随后 1.2s 本进程退出（安装程序要替换正在运行的 exe）。
 #[tauri::command]
-async fn reinstall_latest(app: AppHandle, ack_terminal_count: Option<usize>) -> Result<String, String> {
+async fn reinstall_latest(app: AppHandle, ack_terminal_ids: Option<Vec<String>>) -> Result<String, String> {
     #[cfg(windows)]
     {
         let app2 = app.clone();
@@ -5785,14 +5789,7 @@ async fn reinstall_latest(app: AppHandle, ack_terminal_count: Option<usize>) -> 
             })?;
             // 下载完成到拉起安装器之间再验一次：覆盖安装同样会令当前 PTY 随进程退出。
             // 不论调用方是否来自新版确认弹窗，都必须能读会话表；锁中毒时保护性中止。
-            let current = term::term_active_count_checked()?;
-            if let Some(ack) = ack_terminal_count.filter(|ack| current > *ack) {
-                // 本次尚未写快照，不能拿中止路径删掉上次升级遗留的恢复卡。
-                return Err(format!(
-                    "升级期间新开了 {} 个终端，已中止以保护它们；请重新点击升级",
-                    current - ack
-                ));
-            }
+            installer::reject_new_terminal_sessions(ack_terminal_ids)?;
             let snapshot_written = term::snapshot_sessions(&installer::uking_home().join("term-snapshot.json"));
             if let Err(e) = installer::launch_installer(&p) {
                 if snapshot_written {
@@ -7077,18 +7074,8 @@ async fn open_terminal_window(app: AppHandle, cwd: Option<String>, cmd: Option<S
         let _ = w.set_focus();
         return Ok("focused");
     }
-    let enc = |s: &str| {
-        s.bytes()
-            .map(|b| match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-                _ => format!("%{b:02X}"),
-            })
-            .collect::<String>()
-    };
-    let mut url = format!("index.html?pane=terminal&cwd={}", enc(&dir));
-    if let Some(c) = cmd.as_deref().filter(|c| !c.trim().is_empty()) {
-        url.push_str(&format!("&cmd={}", enc(c)));
-    }
+    term::windows::register(&label, dir.clone(), cmd)?;
+    let url = "index.html?pane=terminal".to_string();
     let title = if dir.is_empty() {
         "U-CLI".to_string()
     } else {
@@ -7097,9 +7084,10 @@ async fn open_terminal_window(app: AppHandle, cwd: Option<String>, cmd: Option<S
     let builder = child_webview(&app, &label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(960.0, 640.0);
-    builder
-        .build()
-        .map_err(|e| format!("拉出终端窗口失败: {e}"))?;
+    if let Err(e) = builder.build() {
+        term::windows::forget(&label);
+        return Err(format!("拉出终端窗口失败: {e}"));
+    }
     Ok("opened")
 }
 
@@ -8691,6 +8679,9 @@ pub fn run() {
         // 关闭主窗口 = 缩回托盘，而不是退出（360 习惯）；
         // 子窗口（充值 / 浏览器面板）照常关闭，否则会被一并拦住。
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) && window.label().starts_with("uking-term-") {
+                term::windows::forget(window.label());
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if !cfg!(feature = "demo-uninstaller") && window.label() == "main"
                     && window.app_handle().tray_by_id("uking-tray").is_some()
@@ -8811,8 +8802,10 @@ pub fn run() {
             upgrade_cli_tool,
             open_recharge,
             term_open,
+            term::windows::term_window_plan,
+            term::windows::term_attach,
             term::term_open_external,
-            term::term_active_count,
+            term::term_active_ids,
             term::term_snapshot_pending,
             term::term_snapshot_consume,
             term::term_write,

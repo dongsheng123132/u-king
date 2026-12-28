@@ -9,14 +9,14 @@
  *
  * 会话是 display 保活的：切会话不杀 PTY、不丢对话；切走再回来接着看。
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useWorkbench } from "./store";
-import { dirBasename, type Task, type Engine } from "./types";
+import { dirBasename, type Task } from "./types";
 import { StartClaudeChat } from "./SessionJump";
 import { SessionList } from "./SessionList";
 import { Chat } from "./Chat";
-import { queueHandoff } from "./handoff";
+import { stageRepairDraft } from "./sessionSaveBus";
 import { useI18n } from "../i18n";
 
 /**
@@ -34,8 +34,8 @@ export function UWorkspace({ visible = true, onToast, pendingChatPrompt, onConsu
   /** 工作台 tab 当前是否可见（display 保活时切回要通知子面板刷新就绪状态） */
   visible?: boolean;
   onToast?: (m: string) => void;
-  /** 一条待投递的对话（别的页面「让 AI 帮我…」）—— 来了就开会话、把它发给 AI。 */
-  pendingChatPrompt?: { prompt: string; engine?: Engine; passportId?: string } | null;
+  /** 一条待投递的对话（别的页面「让 AI 帮我…」）—— 只填草稿，用户核对后手动发送。 */
+  pendingChatPrompt?: { prompt: string } | null;
   onConsumedChat?: () => void;
   onInstallClaude?: () => void;
   onRecharge?: () => void;
@@ -43,7 +43,7 @@ export function UWorkspace({ visible = true, onToast, pendingChatPrompt, onConsu
   paneMode?: "chat" | "cli";
 }) {
   const { t: tr } = useI18n();
-  const { state, addTask, setTaskStatus, activate, renameTask, retryLoad } = useWorkbench();
+  const { state, addSession, setTaskStatus, renameTask, retryLoad } = useWorkbench();
   // LRU 已访问会话 id 列表（队头最新）；只挂载「最近访问的 KEEP_ALIVE_MAX 个 ∪ 正在跑任务的 ∪ 锁定保活（开过终端或有待落盘消息）的」。
   const [recentIds, setRecentIds] = useState<string[]>([]);
   const [pinnedIds, setPinnedIds] = useState<Set<string>>(() => new Set());
@@ -76,22 +76,17 @@ export function UWorkspace({ visible = true, onToast, pendingChatPrompt, onConsu
     return state.tasks.filter((t) => keep.has(t.id));
   }, [visible, state.tasks, state.activeId, recentIds, pinnedIds]);
 
+  const accepted = useRef<typeof pendingChatPrompt>(null);
   useEffect(() => {
-    if (!state.loaded || !pendingChatPrompt) return;
-    void (async () => {
-      const env = await invoke<{ home_dir?: string }>("get_env").catch(() => null);
-      const dir = env?.home_dir || ".";
-      const id = await addTask(dir, "manual", false);
-      queueHandoff(id, {
-        passportId: pendingChatPrompt.passportId ?? "dsh-hire",
-        engine: pendingChatPrompt.engine ?? "claude",
-        prompt: pendingChatPrompt.prompt,
-      });
-      activate(id);
-    })();
+    if (!state.loaded || state.loadFailed || !pendingChatPrompt || accepted.current === pendingChatPrompt) return;
+    accepted.current = pendingChatPrompt;
     onConsumedChat?.();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.loaded, pendingChatPrompt, onConsumedChat]);
+    void invoke<{ home_dir?: string }>("get_env").catch(() => null).then(env => {
+      // Directory groups the card only. A repair draft never grants workspace access.
+      const id = addSession(env?.home_dir || ".", "uking", tr("维护助手"), "");
+      stageRepairDraft(id, pendingChatPrompt.prompt);
+    });
+  }, [state.loaded, state.loadFailed, pendingChatPrompt, addSession, onConsumedChat, tr]);
 
   if (state.loadFailed) {
     return (

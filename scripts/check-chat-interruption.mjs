@@ -21,6 +21,7 @@ async function open(engine, options = {}, page) {
   await page.exposeFunction("readPanel", taskId => files.get(taskId) ?? null);
   await page.exposeFunction("writePanel", ({taskId, raw, expectedRevision}) => {
     if ((files.get(taskId)?.revision ?? null) !== expectedRevision) throw Error("stale revision");
+    if (files.get(taskId)?.raw === raw) return expectedRevision;
     const revision = (++version).toString(16).padStart(64, "0");
     files.set(taskId, { raw, revision });
     return revision;
@@ -33,13 +34,14 @@ async function open(engine, options = {}, page) {
     if (url.hostname !== "fixture.invalid" || !file.startsWith(dist + path.sep)) return route.abort();
     return route.fulfill({ path: file });
   });
-  await page.addInitScript(({ engine, missing, broken, archive, hasUpdate, blockMigration, quota }) => {
+  await page.addInitScript(({ engine, missing, broken, archive, repair, group, hasUpdate, blockMigration, quota }) => {
     const task = { id: "demo", name: "demo", dir: "D:/demo", tool: engine, order: 1,
       status: "idle", kind: "tool", last_opened_at: Date.now(), created_at: Date.now() };
     localStorage.setItem("uking.lang", "zh");
     if (!localStorage.getItem("fixture.started")) {
       localStorage.setItem("fixture.started", "1");
       localStorage.setItem("uking.lastChatEngine.demo", engine);
+      if (repair) sessionStorage.setItem("uking.repair-draft.demo", repair);
       if (broken) localStorage.setItem("uking.chatpanel.demo-" + engine, broken);
       if (archive) localStorage.setItem("fixture.archive", archive);
       if (quota) {
@@ -68,7 +70,18 @@ async function open(engine, options = {}, page) {
       convertFileSrc: () => window.badImage ? "data:,broken"
         : "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", transformCallback: () => 1, plugins: {},
       invoke: async (cmd, args) => {
+        if (window.ptyEvent && ["term_window_plan", "term_attach", "term_open"].includes(cmd)) {
+          const result = await window.ptyEvent(cmd, cmd === "term_open" ? [args.launchTicket,args.initialCmd] : args?.sessionId);
+          if (cmd !== "term_window_plan") window.connected = true;
+          return result;
+        }
         switch (cmd) {
+          case "term_open":
+            window.safety = [["term_open",args.initialCmd ?? null]];
+            return new Promise(resolve => { window.releaseOpen = () => resolve("mock"); });
+          case "chat_session_archive": case "remove_task": case "term_close":
+            window.safety?.push([cmd,args.sessionId ?? args.id]);
+            return;
           case "panel_history_load": {
             const file = await window.readPanel(args.taskId);
             window.savedPanels[args.taskId] = file?.raw;
@@ -102,7 +115,7 @@ async function open(engine, options = {}, page) {
           case "chat_send": case "claude_send": case "codex_send":
             await window.recordSend?.(args.messages);
             return new Promise((resolve) => window.turns.push({
-              cmd, task: args.taskId, id: args.turnId, text: args.prompt ?? args.messages.at(-1).content,
+              cmd, mode: args.approvalMode, workspace: args.workspace, task: args.taskId, id: args.turnId, text: args.prompt ?? args.messages.at(-1).content,
               push: (event) => args.onEvent.onmessage(event), release: resolve,
             }));
           case "chat_interrupt": case "claude_interrupt": case "codex_interrupt":
@@ -131,7 +144,7 @@ async function open(engine, options = {}, page) {
             window.lastQueued = args.items.find((row) => row.queued)?.queued;
             return;
           }
-          case "list_tasks": return [task];
+          case "list_tasks": return group ? [task, {...task,id:"other",name:"other"}] : [task];
           case "get_env": return { platform: "windows", home_dir: "D:/demo", installed: true };
           case "list_tools": return [{ id: "claude", name: "Claude Code", installed: !missing, action: "cli" }];
           case "get_driver_status": return { active: { codex: "official" }, codex_provider: "official" };
@@ -625,9 +638,9 @@ async function checkUpdateHandoff() {
     const previous = api.invoke;
     window.checks = window.updates = 0;
     api.invoke = async (cmd, args) => {
-      if (cmd === "term_active_count") {
+      if (cmd === "term_active_ids") {
         window.checks++;
-        return new Promise(resolve => { window.allow = () => resolve(0); });
+        return new Promise(resolve => { window.allow = () => resolve([]); });
       }
       if (cmd === "plugin:event|listen" && args.event === "uking:update_progress" && window.checks === 1) {
         throw new Error("demo listener unavailable");
@@ -656,7 +669,67 @@ async function checkUpdateHandoff() {
   console.log("passed update double click, listener failure, retry and restart handoff");
 }
 
+async function checkRepairDraft() {
+  const app = await readFile("src/App.tsx","utf8");
+  assert.equal((app.match(/on(?:AskAI|AskAiToFix|HandoffToAssistant)=\{openRepairDraft\}/g) || []).length,4);
+  const p = await open("uking", { repair:"demo repair" });
+  assert.equal(await editor(p).inputValue(),"demo repair");
+  await editor(p).fill("demo edited");
+  await p.waitForFunction(() => sessionStorage.getItem("uking.repair-draft.demo") === "demo edited");
+  assert.equal(await p.evaluate(() => window.turns.length),0);
+  await p.reload();
+  await p.getByTestId("resume-session").click();
+  await editor(p).waitFor();
+  assert.equal(await editor(p).inputValue(),"demo edited");
+  assert.equal(await p.evaluate(() => window.turns.length),0);
+  await send(p,"demo edited");
+  assert.deepEqual(await p.evaluate(() => window.turns.map(t => [t.mode,t.workspace])),[["ask",null]]);
+  await p.close();
+  console.log("passed four repair bindings, editable draft, reload, no inherited workspace and single manual send");
+}
+
+async function checkWorkspaceSafety() {
+  for (const group of [false, true]) {
+    const p = await open("claude", { group, broken: JSON.stringify([{kind:"text", role:"user", text:"demo terminal"}]) });
+    await p.getByText("demo terminal", {exact:true}).waitFor();
+    await p.getByTitle("U-CLI（终端）").click();
+    await p.waitForFunction(() => window.releaseOpen);
+    await p.getByTitle("U-Chat（对话）").click();
+    const archive = group ? p.getByTitle(/^归档整个项目/).first() : p.getByTitle(/^归档这个会话/).first();
+    await archive.evaluate(b => b.click());
+    await p.getByText(group ? /已保留 1 个会话/ : /请先处理未发草稿/).first().waitFor();
+    await p.evaluate(() => window.releaseOpen());
+    await p.getByTitle("U-CLI（终端）").click();
+    await p.getByTitle("U-Chat（对话）").click();
+    await p.getByTitle(/^归档这个会话/).first().evaluate(b => b.click());
+    assert.deepEqual(await p.evaluate(() => window.safety.filter(a => a[1] !== "other")), [["term_open",null]]);
+    await p.getByTitle("U-CLI（终端）").click();
+    await p.getByTitle("关闭此终端").first().evaluate(b => b.click());
+    await p.waitForFunction(() => window.safety.some(a => a[0] === "term_close"));
+    assert.deepEqual(await p.evaluate(() => window.safety.filter(a => a[1] !== "other")), [["term_open",null],["term_close","mock"]]);
+    await p.close();
+  }
+  const p = await open("claude");
+  const calls = [];
+  await p.exposeFunction("ptyEvent", (cmd, arg) => {
+    if (cmd === "term_window_plan") return calls.length
+      ? {cwd:"D:/demo", live:["mock"]} : {cwd:"D:/demo", ticket:"single", cmd:"claude", live:[]};
+    calls.push([cmd,arg]);
+    return "mock";
+  });
+  await p.goto("https://fixture.invalid/index.html?pane=terminal&cmd=ignore");
+  for (let n=0; n<4; n++) {
+    if (n) await p.reload();
+    await p.waitForFunction(() => window.connected);
+  }
+  assert.deepEqual(calls, [["term_open",["single","claude"]],...Array(3).fill(["term_attach","mock"])]);
+  await p.close();
+  console.log("passed pending/hidden terminal archive guards, explicit close and three detached reloads");
+}
+
 try {
+  await checkRepairDraft();
+  await checkWorkspaceSafety();
   await checkUpdateHandoff();
   await checkDraftPerformance("claude", 242);
   await checkDraftPerformance("claude", 1000);

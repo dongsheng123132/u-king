@@ -110,6 +110,10 @@ fn runs() -> &'static Mutex<RunRegistry> {
     RUNS.get_or_init(|| Mutex::new(RunRegistry::default()))
 }
 
+pub(super) fn has_active_runs() -> bool {
+    runs().lock().map_or(true, |reg| !reg.active.is_empty())
+}
+
 enum BeginRun {
     Started(ChatRun),
     PreCancelled,
@@ -123,6 +127,7 @@ struct ChatRun {
 impl ChatRun {
     fn begin(task_id: &str, turn_id: Option<String>) -> Result<BeginRun, String> {
         let mut reg = runs().lock().unwrap_or_else(|e| e.into_inner());
+        crate::installer::allow_turn()?;
         if let Some(ref tid) = turn_id {
             if let Some(pos) = reg.pre_cancelled.iter().position(|(t, k)| t == task_id && k == tid) {
                 reg.pre_cancelled.remove(pos);

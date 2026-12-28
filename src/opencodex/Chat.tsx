@@ -39,14 +39,14 @@ import { QuickPrompts } from "./QuickPrompts";
 import { useComposerMenu } from "./ComposerMenu";
 import { AttachButton, Composer } from "./Composer";
 import { buildSystemPrompt } from "./experts";
-import { deliver, takeHandoff, type Handoff } from "./handoff";
 import { TurnRecovery, ackSavedTurns, finishTurn, invokeTurn, lastUser, latestGap, pendingTurn, recordEvent, turnGap, validStoredGap, type Stage, type TurnEnd, type TurnGap } from "./TurnRecovery";
 import { releaseYield, reportTermWidth } from "../lib/yieldChain";
 import type { ProviderPreset } from "../Wizard";
 import type { DeviceKey } from "../lib/types";
 import { useI18n } from "../i18n";
 import { initOtel, wrapGenAICall } from "../lib/otel/tracer";
-import { enqueueSessionSave, followsDriver, setFollowDriver, getSessionUiState, isSessionClosing, patchSessionUiState, registerSessionFlusher, setSessionBusy } from "./sessionSaveBus";
+import { useSyncExternalStore } from "react";
+import { watchTerminals, hasTerminal, enqueueSessionSave, followsDriver, setFollowDriver, getSessionUiState, isSessionClosing, patchSessionUiState, registerSessionFlusher, setSessionBusy } from "./sessionSaveBus";
 
 // 对话大脑：uking=自家虾盘云直连(轻快·作图·小白)；claude=驱动真身 Claude Code(结构化卡片,agent/claude.rs)；
 // codex/hermes=在中间开真身 CLI 的 TUI 终端(组合调用最强工具;需先在装 AI/虾盘云一键配好该工具)
@@ -623,7 +623,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         },
       }
     : undefined;
-  const [mode, setMode] = useState<string>(preferredLiteMode);
+  const [mode, setMode] = useState<string>(() => getSessionUiState(sessionId).repair ? "ask" : preferredLiteMode());
   const chooseMode = (next: string) => {
     setMode(next);
     if (next === "smart" || next === "ask") {
@@ -643,13 +643,14 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   // 只要会话开过终端（含原味 TUI）、正在跑对话/停止收尾、或存在待落盘消息，通知宿主免于 LRU 淘汰。
   const keepAliveRef = useRef(onKeepAliveChange);
   keepAliveRef.current = onKeepAliveChange;
-  const shouldPin = opened.has("terminal") || engine === "claude-cli" || engine === "hermes" || preparing || busy || stopping || describing || panelBusy || queue.length > 0 || savePending;
+  const liveTerminal = useSyncExternalStore(watchTerminals, () => hasTerminal(sessionId));
+  const shouldPin = liveTerminal || preparing || busy || stopping || describing || panelBusy || queue.length > 0 || savePending;
   useEffect(() => {
     keepAliveRef.current?.(shouldPin);
   }, [shouldPin]);
   useEffect(() => {
-    setSessionBusy(sessionId, preparing || busy || stopping || describing || panelBusy || queue.length > 0);
-  }, [sessionId, preparing, busy, stopping, describing, panelBusy, queue.length]);
+    setSessionBusy(sessionId, preparing || busy || stopping || describing || panelBusy || savePending || queue.length > 0);
+  }, [sessionId, preparing, busy, stopping, describing, panelBusy, savePending, queue.length]);
   useEffect(() => () => {
     keepAliveRef.current?.(false);
     setSessionBusy(sessionId, false);
@@ -966,7 +967,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
   }, []);
 
   // 实际发一轮（text 已就绪；仅在历史水合完成后由同步发送槽 submitTurn / 队列出队调用）
-  const runChat = useCallback(async (text: string, dequeue = false, sent?: () => void) => {
+  const runChat = useCallback(async (text: string, dequeue = false) => {
     inFlightRef.current = true;
     setSessionBusy(sessionId, true);
     // 先在同一份存档里把队首转为 pending，并保留队尾。自动出队、手动取回后发送
@@ -1079,7 +1080,6 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
         if (ev.status === "error" || ev.status === "incomplete") appendErrorBubble(ev.message || t("对话失败"));
       }
     });
-    sent?.();
     await turn;
     }).catch((error) => {
       if (turnGenRef.current !== gen) return;
@@ -1192,34 +1192,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     return () => { active = false; };
   }, [hydrated, preparing, busy, stopping, describing, queue, queuePaused, recovery, runChat, sessionId]);
 
-  /**
-   * 护照交接的收件：**这个会话是被一张任务护照点名建出来的**，进来先把状态读进去。
-   *
-   * 为什么不是「把提示词填进输入框让用户自己按回车」：那正是旧实现（写剪贴板）的病
-   * ——它把「交接」降级成「用户自己再操作一次」，中间任何一步断了都没人知道。
-   * 交接是用户已经点过的那一下，这里要做的是**兑现**它，不是再问一遍。
-   *
-   * 🔴 **发的路要跟着大脑走**：只有 `uking` 走本组件的 `submitTurn`(chat_send)；
-   * claude / codex 的对话真身在 `ChatPanel`（`${agent}_send`）。一开始我把两条路
-   * 当成一条，交接给 Claude 会静默发进一个当时根本没在用的通道 —— 界面上还会画成
-   * 「已送达」。**送达回执必须由真正发出去的那条路签字**，所以 claude/codex 的回执
-   * 走 `ChatPanel.onSeedSent`，不在这里提前签。
-   */
-  const [seed, setSeed] = useState<Handoff | null>(null);
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
-  const handoffDone = useRef(false);
-  useEffect(() => {
-    if (handoffDone.current) return;
-    const h = takeHandoff(sessionId);
-    if (!h) return;
-    handoffDone.current = true;
-    setEngine(h.engine);
-    // 维护交接仅沿用低权限选择，不把本会话的全授权给新任务。
-    if (h.engine === "uking" && /(repair|doctor|handoff)/i.test(h.passportId ?? "")) {
-      setMode(preferredLiteMode());
-    }
-    setSeed(h);
-  }, [sessionId]);
 
   // 键盘字号缩放快捷键（Cmd/Ctrl + +/-/0），释放顶栏视觉空间
   useEffect(() => {
@@ -1241,35 +1214,6 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [isActive, cliMode, bumpFont]);
-
-  // uking 大脑：本组件自己发。Key 是异步取的，没到手就发会撞「还没拿到 Key」——
-  // 等它到位再发，而不是丢一句 toast 让用户自己重来（那又回到「交接得靠人补一刀」）。
-  //
-  // 🔴 但**必须有上限**：自定义供应商没填 Key 时，那把 Key 是永远不会到的，
-  // 原来这个无限重试是靠「设备 Key 迟早会到」这个前提成立的，供应商可选之后这个前提没了。
-  // 等到超时就说人话，别让人对着一个永远转不完的圈猜。
-  useEffect(() => {
-    if (!seed || seed.engine !== "uking" || !hydrated) return;
-    let alive = true;
-    let tries = 0;
-    const fire = () => {
-      if (!alive) return;
-      if (!effectiveKey) {
-        if (++tries > 20) { // ≈6 秒：够等一次网络往返，不够等一个不存在的东西
-          onToast?.(t("还没拿到可用的 API Key，先去「AI 设置」确认这家供应商配好了"));
-          setSeed(null);
-          return;
-        }
-        window.setTimeout(fire, 300);
-        return;
-      }
-      setSeed(null);
-      if (isSessionClosing(sessionId) || inFlightRef.current || latestItemsRef.current.length || latestQueueRef.current.length) return;
-      void runChat(seed.prompt, false, () => deliver(sessionId, seed.passportId));
-    };
-    fire();
-    return () => { alive = false; };
-  }, [seed, runChat, hydrated, sessionId, effectiveKey, onToast, t]);
 
   const stop = useCallback(() => {
     if (!inFlightRef.current || stoppingRef.current) return;
@@ -1671,8 +1615,6 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                 modelPicker={modelPicker}
                 onBusyChange={(b) => { setPanelBusy(b); if (b) setSessionBusy(sessionId, true); }}
                 isClosing={() => isSessionClosing(sessionId)}
-                seedPrompt={seed && seed.engine === engine ? seed.prompt : null}
-                onSeedSent={() => { if (seed) { deliver(sessionId, seed.passportId); setSeed(null); } }}
                 onSwitchToLight={() => setEngine("uking")}
                 onGoManage={() => (engine === "claude" && onInstallClaude ? onInstallClaude() : onToast?.(t("请先在「① 装 AI」装好该工具并在「② 虾盘云」一键配好驱动")))} />
             ) : (
@@ -1699,7 +1641,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                   </button>
                 </div>
                 <div className="flex-1 min-h-0 rounded-lg overflow-hidden border border-white/[0.06]">
-                  <TermPanel key={engine} cwd={workspace} active={true} initialCmd={tuiCmd} prompts={[{ label: tuiCmd, cmd: tuiCmd }]} onOpenFile={openProducedFile} onToast={onToast} />
+                  <TermPanel ownerSession={sessionId} key={engine} cwd={workspace} active={true} initialCmd={tuiCmd} prompts={[{ label: tuiCmd, cmd: tuiCmd }]} onOpenFile={openProducedFile} onToast={onToast} />
                 </div>
               </div>
             )
@@ -1928,7 +1870,7 @@ export function Chat({ onToast, sessionId = "native-chat", initialWorkspace = ""
                  FilesPanel**，只是树窄一点。终端始终在场：点开文件不会把它顶掉。 */
               <div ref={termAreaRef} className="absolute inset-0 flex" style={{ display: rightKind === "terminal" ? "flex" : "none" }}>
                 <div ref={termColRef} className="flex-1 min-w-0">
-                  <TermPanel cwd={workspace} active={rightOpen && rightKind === "terminal"} onReady={handleTermReady}
+                  <TermPanel ownerSession={sessionId} cwd={workspace} active={rightOpen && rightKind === "terminal"} onReady={handleTermReady}
                     onOpenFile={openFromTerminal} onToast={onToast} />
                 </div>
               </div>

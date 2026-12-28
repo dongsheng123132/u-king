@@ -17,6 +17,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { registerDropZone, pathsToText } from "../../lib/fileDrop";
+import { holdTerminal, isSessionClosing } from "../sessionSaveBus";
 import { claimSession, releaseSession } from "./registry";
 import { registerFileLinks } from "./fileLinks";
 import { anchorImeToCursor } from "./imeAnchor";
@@ -149,6 +150,9 @@ function subscribeTermTheme(fn: () => void): () => void {
 }
 
 type TermSession = {
+  release?: () => void;
+  attachId?: string;
+  launchTicket?: string;
   key: number;
   title: string;
   term: XTerm;
@@ -194,7 +198,7 @@ export type RunOutcome =
   | { ok: false; reason: "no_host" | "pty_failed"; detail?: string };
 
 /** 升级快照的一条可重开记录；它描述的是新 PTY 的启动条件，不是旧会话的复活。 */
-export type TermRestore = { cwd: string | null; cmd: string | null; tool: string | null; restoreKey?: number };
+export type TermRestore = { cwd: string | null; cmd: string | null; tool: string | null; restoreKey?: number; attachId?: string; launchTicket?: string };
 
 /** 在终端里右键某个文件路径时弹的菜单（坐标是视口坐标，调用方 fixed 定位）。 */
 export type TermFileMenu = {
@@ -288,21 +292,18 @@ function disposeTerm(s: TermSession) {
 
 function closeBackend(s: TermSession) {
   s.input.close();
-  if (s.sessionId) {
-    releaseSession(s.sessionId); // 心跳不再上报它 —— 万一 term_close 没送到，后端也会自己收尸
-    invoke("term_close", { sessionId: s.sessionId }).catch(() => {});
-    s.sessionId = null;
-    return;
-  }
-  const pending = s.pending;
-  if (pending) {
-    void pending.then((sid) => {
-      if (sid) {
-        releaseSession(sid);
-        invoke("term_close", { sessionId: sid }).catch(() => {});
-      }
-    });
-  }
+  const release = s.release;
+  const close = async (sid: string | null) => {
+    if (sid) {
+      releaseSession(sid);
+      await invoke("term_close", { sessionId: sid }).catch(() => {});
+    }
+    release?.();
+  };
+  if (s.sessionId) void close(s.sessionId);
+  else if (s.pending) void s.pending.then(close, () => release?.());
+  else release?.();
+  s.sessionId = null;
 }
 
 /**
@@ -659,6 +660,7 @@ export function preserveCodexScrollback(cmd: string): string {
  * @param pendingCmd 待运行命令（点工具「打开终端」塞进来）；运行后调 onConsumedCmd 清空。
  */
 export function useTermGroup(opts: {
+  ownerSession?: string;
   open: boolean;
   cwd?: string;
   /** 给本 group 的 PTY 打工具 tag（claude/openclaw…），终端快照（term_snapshot）据此识别 */
@@ -677,6 +679,7 @@ export function useTermGroup(opts: {
   onOpenFile?: (path: string) => void;
 }): TermGroup {
   const { open, cwd, tool, initialCmd, pendingCmd, onConsumedCmd, pendingRestores, onRestoreFailed, onConsumedRestores, onOpenFile } = opts;
+  const owner = opts.ownerSession;
   const hostRef = useRef<HTMLDivElement>(null);
   const sessionsRef = useRef<TermSession[]>([]);
   const seqRef = useRef(0); // 实例内序号，不共用模块全局
@@ -740,8 +743,15 @@ export function useTermGroup(opts: {
   // 关不掉，成了泄漏的僵尸进程。触发路径现成的：open effect 建终端的同时 pendingCmd effect
   // 也在跑，或者用户连点两下工具按钮。改成共用同一个在飞的 promise。
   const ensurePty = useCallback(async (s: TermSession): Promise<string | null> => {
+    if (s.closed || s.dead) return null;
     if (s.sessionId) return s.sessionId;
     if (s.pending) return s.pending;
+    if (owner && !s.release) {
+      const release = holdTerminal(owner);
+      if (!release) return null;
+      s.release = release;
+    }
+    const lease = s.release;
     s.pending = (async () => {
       let firstOutput = true;
       const toolName = s.initialCmd?.split(/\s+/)[0];
@@ -753,7 +763,7 @@ export function useTermGroup(opts: {
         const onData = new Channel<number[]>();
         onData.onmessage = (bytes) => {
           // 标签已关 → xterm 已 dispose，后端的收尾帧再往里写会抛（Channel 回调里抛 = 无人接）
-          if (s.closed) return;
+          if (s.closed || s.dead || lease !== s.release) return;
           if (firstOutput && bytes.length > 0) {
             firstOutput = false;
             clearTimeout(slowStart);
@@ -766,6 +776,8 @@ export function useTermGroup(opts: {
             clearTimeout(slowStart);
             firstOutput = false;
             s.dead = true;
+            lease?.();
+            s.release = undefined;
             s.input.disconnect();
             if (s.sessionId) releaseSession(s.sessionId); // 对面进程已退，别再给它报平安
             s.sessionId = null;
@@ -779,7 +791,10 @@ export function useTermGroup(opts: {
         // 每个标签都带自己的初始命令；普通 group 仍只会给首个标签拿到默认 initialCmd。
         const initCmd = s.initialCmd ?? null;
         if (initCmd) setActiveTui(tuiOf(initCmd));
-        const sid = await invoke<string>("term_open", {
+        const sid = s.attachId
+          ? await invoke<string>("term_attach", { sessionId: s.attachId, onData })
+          : await invoke<string>("term_open", {
+          launchTicket: s.launchTicket,
           cols: s.term.cols || 80,
           rows: s.term.rows || 24,
           onData,
@@ -788,13 +803,21 @@ export function useTermGroup(opts: {
           tool: s.tool ?? toolRef.current ?? null,
         });
         // 仅在 PTY 确认建成后才消费重放命令。失败/超时后的复用标签仍要能带原命令重试。
+        if (s.attachId && !s.closed && firstOutput) s.term.writeln(translate("已接回原终端，等待新输出。"));
+        s.attachId = undefined;
+        s.launchTicket = undefined;
         s.initialCmd = null;
+        if (s.closed) return sid; // closeBackend is already waiting for this result
+        if (s.dead) return null; // EOF arrived before the invoke response
         s.sessionId = sid;
         s.input.connect(sid);
         claimSession(sid); // 登记归属：心跳靠它告诉后端「这个会话还有人用」
         return sid;
       } catch (e) {
         clearTimeout(slowStart);
+        lease?.();
+        s.release = undefined;
+        if (s.closed) return null;
         s.input.clear();
         s.lastError = String(e);
         s.term.writeln(`\x1b[31m打开终端失败: ${String(e)}\x1b[0m`);
@@ -805,10 +828,11 @@ export function useTermGroup(opts: {
       }
     })();
     return s.pending;
-  }, []);
+  }, [owner]);
 
   // 新建一个终端标签
   const newTerm = useCallback((restore?: TermRestore): TermSession | undefined => {
+    if (owner && isSessionClosing(owner)) return;
     const host = hostRef.current;
     if (!host) return;
     const key = ++seqRef.current;
@@ -899,6 +923,8 @@ export function useTermGroup(opts: {
       tool: restore?.tool ?? toolRef.current ?? null,
       initialCmd: launchCmd,
       restartCmd: launchCmd,
+      attachId: restore?.attachId,
+      launchTicket: restore?.launchTicket,
       restoreKey: restore?.restoreKey,
     };
     if (!shouldUseWebglRenderer()) {
@@ -944,16 +970,22 @@ export function useTermGroup(opts: {
       s.paintRepair?.afterWrite();
     });
 
+    if (owner) {
+      const release = holdTerminal(owner);
+      if (!release) { disposeTerm(s); el.remove(); return; }
+      s.release = release;
+    }
     sessionsRef.current.push(s);
     setTabs((t) => [...t, { key, title: s.title, dead: false }]);
     setActiveKey(key);
     setTimeout(() => {
+      if (s.closed || s.dead) return;
       try {
         fit.fit();
       } catch {
         /* ignore */
       }
-      ensurePty(s).then(() => pushSize(s));
+      if (!restore) void ensurePty(s).then(() => { if (!s.closed) pushSize(s); });
       term.focus();
     }, 50);
     return s;
@@ -1014,7 +1046,7 @@ export function useTermGroup(opts: {
   const restartTerm = useCallback(
     (key: number) => {
       const s = sessionsRef.current.find((x) => x.key === key);
-      if (!s || !s.dead || s.closed) return;
+      if (!s || !s.dead || s.closed || s.pending || (owner && isSessionClosing(owner))) return;
       s.dead = false;
       setTabs((t) => t.map((x) => (x.key === key ? { ...x, dead: false } : x)));
       s.term.reset();

@@ -207,6 +207,7 @@ export type TermPanelApi = {
 };
 
 export function TermPanel({
+  ownerSession,
   cwd,
   active,
   tool,
@@ -216,6 +217,7 @@ export function TermPanel({
   onOpenFile,
   onToast,
 }: {
+  ownerSession?: string;
   cwd: string;
   active: boolean;
   tool?: string;
@@ -234,6 +236,7 @@ export function TermPanel({
   // 拖文件进终端 = 贴路径到当前输入行（逻辑集中在 useTermGroup，dropOver 用于高亮）
   const { hostRef, tabs, activeKey, setActiveKey, newTerm, closeTerm, restartTerm, moveTab, runInActive, runInNew, writeToActive, scrollActive, dropOver, fileMenu, closeFileMenu, activeTui } = useTermGroup({
     open: active,
+    ownerSession,
     cwd,
     tool,
     initialCmd,

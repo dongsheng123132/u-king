@@ -1,41 +1,52 @@
-/**
- * 拉出去的独立终端窗口 —— 一个只装终端的 webview 窗口。
- *
- * 客户 2026-08-18：「终端里边的一个终端页面能拉出我们的 U-King 界面不，就是放到外面来，
- * 做对比之类的」。用途很实：一边看 AI 在工作台里干活，一边在外面盯终端输出/自己敲命令，
- * 不用来回切标签。
- *
- * 🔴 **只渲染终端，不渲染整个 App**（入口在 `main.tsx` 按 `?pane=terminal` 分流）。
- * 走 App 那条路的话，这个小窗里会跟着起一整套侧栏/路由/心跳/事件监听 ——
- * 两份 App 同时活着，会话列表、定时任务、升级横幅都会各跑一遍，
- * 那正是「多开 U-King = 定时任务 N 倍烧 token」那条踩过的坑（只不过这次在同一个进程里）。
- *
- * PTY 归属：`useTermGroup` 建的会话由**这个 webview** 认领并心跳（`ownedSessions`），
- * 关掉窗口 = 心跳停 = Rust 侧按老化收尸。所以关窗不会留下孤儿 PTY。
- */
 import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { TerminalPage } from "./TerminalPage";
+import type { TermRestore } from "./opencodex/term/useTermGroup";
 import { startFileDrop } from "./lib/fileDrop";
+import { useI18n } from "./i18n";
 
+type Plan = { cwd: string; ticket: string | null; cmd: string | null; opening: boolean; live: string[] };
+
+// Window URLs never authorise execution. The native window owns the single-use
+// launch and decides which running tabs belong to this window after a reload.
 export function TerminalWindow() {
-  const [launch] = useState(() => {
-    const q = new URLSearchParams(location.search);
-    return { cwd: q.get("cwd") || undefined, cmd: q.get("cmd") || undefined };
-  });
-
+  const { t } = useI18n();
+  const [tabs, setTabs] = useState<TermRestore[]>();
+  const [retry, setRetry] = useState(0);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
-    // 这个独立窗口不走 App.tsx，没人替它装全局拖放监听，这里补装一份（幂等、自带短路）。
     startFileDrop();
-    // 起手命令由开窗方经 URL 带进来（如「在这个目录开个终端并跑 claude」）。
-    // 只取一次：跑完就清，避免刷新窗口又跑一遍。
-    const q = new URLSearchParams(location.search);
-    const title = q.get("cwd");
-    if (title) document.title = `${title} · U-CLI`;
-  }, []);
+    let alive = true;
+    let timer: number;
+    const end = Date.now() + 15000;
+    const timeout = window.setTimeout(() => { alive = false; setFailed(true); }, 15000);
+    const load = async () => {
+      try {
+        const plan = await invoke<Plan>("term_window_plan");
+        if (!alive) return;
+        if (plan.opening && Date.now() < end) {
+          timer = window.setTimeout(load, 150);
+          return;
+        }
+        if (plan.cwd) document.title = plan.cwd + " · U-CLI";
+        const base = { cwd: plan.cwd || null, tool: null, cmd: null };
+        setTabs(plan.ticket ? [{ ...base, cmd: plan.cmd, launchTicket: plan.ticket }]
+          : plan.live.length ? plan.live.map(attachId => ({ ...base, attachId })) : [base]);
+      } catch {
+        if (alive) setFailed(true);
+      }
+      window.clearTimeout(timeout);
+    };
+    void load();
+    return () => { alive = false; window.clearTimeout(timer); window.clearTimeout(timeout); };
+  }, [retry]);
 
   return (
     <div className="h-screen w-screen bg-bg-0 overflow-hidden">
-      <TerminalPage active cwd={launch.cwd} initialCmd={launch.cmd} pendingCmd={null} onConsumedCmd={() => {}} />
+      {failed ? <button type="button" onClick={() => { setFailed(false); setRetry(n => n + 1); }}>
+        {t("暂时无法连接终端，点击重新检查")}
+      </button> : tabs && <TerminalPage active cwd={tabs[0].cwd ?? undefined} pendingRestores={tabs}
+        pendingCmd={null} onConsumedCmd={() => {}} />}
     </div>
   );
 }

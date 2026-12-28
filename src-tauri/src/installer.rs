@@ -1245,18 +1245,47 @@ pub(crate) fn reject_sidecar_self_update() -> Result<(), String> {
     Ok(())
 }
 
-/// 确认弹窗和真正替换之间可能隔着几十秒下载。替换前再核对一次，绝不杀掉确认后新开的终端。
-fn reject_new_terminal_sessions(ack_terminal_count: Option<usize>) -> Result<(), String> {
-    // 即便老前端/脚本没有传 ack，也必须先证明会话表可读；锁中毒绝不能被当作 0 放行。
-    let current = crate::term::term_active_count_checked()?;
-    if let Some(ack) = ack_terminal_count.filter(|ack| current > *ack) {
-        // 本次尚未写快照；上次升级留下的恢复卡只能由用户处理，不能被这次中止误删。
-        return Err(format!(
-            "升级期间新开了 {} 个终端，已中止以保护它们；请重新点击升级",
-            current - ack
-        ));
+static TURN_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn allow_turn() -> Result<(), String> {
+    if TURN_BLOCKED.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("升级期间暂时不能发送新消息".into());
     }
     Ok(())
+}
+
+pub(crate) fn freeze_turns() -> Result<(), String> {
+    TURN_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
+    if crate::agent::turns_active() {
+        return Err("对话仍在运行，已暂停升级".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn release_turn_freeze() {
+    TURN_BLOCKED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 确认弹窗和真正替换之间可能隔着几十秒下载。替换前再核对一次，绝不杀掉确认后新开的终端。
+pub(crate) fn reject_new_terminal_sessions(ack_terminal_ids: Option<Vec<String>>) -> Result<(), String> {
+    let current = crate::term::term_active_ids()?;
+    check_terminal_selection(&current, &ack_terminal_ids.unwrap_or_default())
+}
+
+fn check_terminal_selection(current: &[String], confirmed: &[String]) -> Result<(), String> {
+    if current.iter().any(|id| !confirmed.contains(id)) {
+        return Err("终端已经变化，已中止升级，请重新确认".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn update_needs_exact_terminal_identity() {
+    let seen = ["t1".to_owned()];
+    assert!(check_terminal_selection(&seen, &seen).is_ok());
+    assert!(check_terminal_selection(&[], &seen).is_ok());
+    assert!(check_terminal_selection(&["t2".to_owned()], &seen).is_err());
+    assert!(check_terminal_selection(&seen, &[]).is_err());
 }
 
 /// 替换脚本/安装程序已成功拉起后保持升级冻结，但给「脚本被安全软件拦住、当前进程又没退出」
@@ -1272,7 +1301,7 @@ pub(crate) fn keep_terminal_update_until_exit_or_unfreeze(guard: &mut crate::ter
 /// 软件内「一键升级」（手动按钮，Windows）：确保新版已下到暂存（后台下好则秒回）→ 消费 →
 /// 派生原子替换脚本 → 退出当前进程让脚本接管。返回 Ok(()) 表示替换流程已启动（进程随即退出）。
 #[cfg(windows)]
-pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_count: Option<usize>) -> Result<(), String> {
+pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_ids: Option<Vec<String>>) -> Result<(), String> {
     reject_sidecar_self_update()?;
     // 从用户确认到替换完成整段冻结新 PTY；任何失败经 guard 的 Drop 解冻。
     let mut terminal_update = crate::term::TermUpdatingGuard::begin()?;
@@ -1284,7 +1313,7 @@ pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_count: Option<usize
     let fail = |e: &String| record_update_failure(&info.latest, e);
     let (exe, dir) = exe_dir().inspect_err(fail)?;
     download_new_exe(&info.latest, progress).inspect_err(fail)?;
-    reject_new_terminal_sessions(ack_terminal_count)?;
+    reject_new_terminal_sessions(ack_terminal_ids)?;
     crate::ulog::write("update", "新版包已就位并校验通过，开始替换");
     progress("swap", 0);
     // lib.rs 成功后硬 exit(0)，不会经过退出钩子；必须在 consume 前同步落盘。
@@ -2724,7 +2753,7 @@ exit 0"#)));
 
 /// macOS 应用内一键升级：下载 U-King-Mac.zip → 解包 U-King.app → 退出后替换 .app 并重启。
 #[cfg(target_os = "macos")]
-pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_count: Option<usize>) -> Result<(), String> {
+pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_ids: Option<Vec<String>>) -> Result<(), String> {
     reject_sidecar_self_update()?;
     let mut terminal_update = crate::term::TermUpdatingGuard::begin()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
@@ -2741,7 +2770,7 @@ pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_count: Option<usize
         let trusted_team = trusted_mac_signing_team(&app, deadline)?;
         let staged_app = download_new_mac_app(&root, &info, trusted_team.as_deref(), deadline, progress)?;
         if std::time::Instant::now() >= deadline { return Err("Mac 更新超时".into()); }
-        reject_new_terminal_sessions(ack_terminal_count)?;
+        reject_new_terminal_sessions(ack_terminal_ids)?;
         progress("swap", 0);
         let snapshot_written = crate::term::snapshot_sessions(&uking_home().join("term-snapshot.json"));
         let applied = spawn_mac_swap(&app, &root, &staged_app, &info.latest, mode, lock);
@@ -2761,7 +2790,7 @@ pub fn self_update(progress: &dyn Fn(&str, u8), ack_terminal_count: Option<usize
 
 /// 其它非 Windows/macOS 平台暂不支持软件内自升级，引导去下载页。
 #[cfg(all(not(windows), not(target_os = "macos")))]
-pub fn self_update(_progress: &dyn Fn(&str, u8), _ack_terminal_count: Option<usize>) -> Result<(), String> {
+pub fn self_update(_progress: &dyn Fn(&str, u8), _ack_terminal_ids: Option<Vec<String>>) -> Result<(), String> {
     Err("当前平台暂不支持应用内升级，请到下载页获取新版".into())
 }
 

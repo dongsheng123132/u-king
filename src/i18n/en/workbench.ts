@@ -1,5 +1,10 @@
 /** 英文覆盖字典 · OpenCodex / U-Workspace 工作台（opencodex/*）。 */
 export const workbench: Record<string, string> = {
+  "对话或草稿尚未处理完，已暂停升级。": "Finish the conversation or handle pending drafts before updating.",
+  "请先处理未发草稿或关闭该会话的终端，再归档。": "Handle unsent drafts or close this session's terminals before archiving.",
+  "已保留 {n} 个会话，请检查终端、草稿或进行中的任务。": "Kept {n} sessions. Check terminals, drafts or active tasks.",
+  "暂时无法连接终端，点击重新检查": "Could not connect to the terminal. Click to check again.",
+  "已接回原终端，等待新输出。": "Reconnected to the original terminal. Waiting for output.",
   "创作与技能": "Create & skills",
   "收起核对结果": "Hide results",
   "查看本轮结果": "Review this turn",

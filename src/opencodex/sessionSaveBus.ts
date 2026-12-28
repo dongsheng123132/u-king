@@ -22,6 +22,7 @@ type SessionUiState = {
   engine?: Engine;
   cloudModel?: string;
   draft?: string;
+  repair?: boolean;
   panelDraft?: string;
   followDriver?: boolean;
 };
@@ -54,6 +55,43 @@ export type ArchivePrepResult = "ok" | "busy" | "save_failed";
 
 const saveSlots = new Map<string, SaveSlot>();
 const uiStates = new Map<string, SessionUiState>();
+const terminals = new Map<string, Set<symbol>>();
+const watchers = new Set<() => void>();
+let updating = false;
+
+// Acquired synchronously before mounting a tab, including the delayed first open.
+// The release belongs to one tab only. EOF, close and a late response may race.
+export function holdTerminal(sid: string): (() => void) | null {
+  if (isSessionClosing(sid)) return null;
+  const slots = terminals.get(sid) ?? new Set<symbol>();
+  const token = Symbol();
+  slots.add(token);
+  terminals.set(sid, slots);
+  if (slots.size === 1) watchers.forEach(notify => notify());
+  return () => {
+    if (!slots.delete(token) || slots.size) return;
+    terminals.delete(sid);
+    watchers.forEach(notify => notify());
+  };
+}
+
+export function hasTerminal(sid: string) { return terminals.has(sid); }
+export function watchTerminals(notify: () => void) {
+  watchers.add(notify);
+  return () => { watchers.delete(notify); };
+}
+
+export function hasDraft(sid: string) {
+  return !!(getSessionUiState(sid).draft || uiStates.get(sid + "-claude")?.panelDraft || uiStates.get(sid + "-codex")?.panelDraft);
+}
+
+export function beginWorkspaceUpdate() {
+  if (updating || [...saveSlots.values()].some(s => s.busy || s.closing && !s.archiving || s.seq > s.persistedSeq) ||
+      [...uiStates.values()].some(s => s.draft || s.panelDraft)) return false;
+  updating = true;
+  return true;
+}
+export function endWorkspaceUpdate() { updating = false; }
 
 function getSlot(sid: string): SaveSlot {
   let slot = saveSlots.get(sid);
@@ -81,13 +119,13 @@ export function setSessionBusy(sid: string, busy: boolean): void {
 
 /** 查询会话当前是否正忙（阻止归档）。 */
 export function isSessionBusy(sid: string): boolean {
-  return saveSlots.get(sid)?.busy ?? false;
+  return hasTerminal(sid) || !!saveSlots.get(sid)?.busy;
 }
 
 /** 查询会话是否已进入关闭/归档栅栏（阻止新发送）。 */
 export function isSessionClosing(sid: string): boolean {
   const slot = saveSlots.get(sid);
-  return Boolean(slot && (slot.closing || slot.archiving));
+  return updating || Boolean(slot && (slot.closing || slot.archiving));
 }
 
 /**
@@ -144,7 +182,7 @@ export function registerSessionFlusher(sid: string, flusher: () => Promise<boole
  */
 export async function flushSessionBeforeArchive(sid: string): Promise<ArchivePrepResult> {
   const slot = getSlot(sid);
-  if (slot.busy || slot.closing || slot.archiving) return "busy";
+  if (isSessionBusy(sid) || isSessionClosing(sid) || hasDraft(sid)) return "busy";
 
   slot.closing = true;
   let flushPromise: Promise<boolean> | null = null;
@@ -220,14 +258,32 @@ export function clearSessionMemory(sid: string): void {
 }
 
 /** 读取会话在 LRU 淘汰前暂存的引擎和草稿。 */
+const repairKey = (sid: string) => "uking.repair-draft." + sid;
+
+export function stageRepairDraft(sid: string, draft: string) {
+  patchSessionUiState(sid, { engine: "uking", draft, repair: true });
+}
+
 export function getSessionUiState(sid: string): SessionUiState {
-  return uiStates.get(sid) ?? {};
+  const cached = uiStates.get(sid);
+  if (cached) return cached;
+  try {
+    const draft = sessionStorage.getItem(repairKey(sid));
+    if (draft) return { engine: "uking", draft, repair: true };
+  } catch { /* memory remains available */ }
+  return {};
 }
 
 /** 更新会话在 LRU 淘汰期间需保留的引擎或草稿。 */
 export function patchSessionUiState(sid: string, patch: SessionUiState): void {
-  const prev = uiStates.get(sid) ?? {};
+  const prev = getSessionUiState(sid);
   const next: SessionUiState = { ...prev, ...patch };
+  if (next.repair && patch.draft !== undefined) {
+    try {
+      if (patch.draft) sessionStorage.setItem(repairKey(sid), patch.draft);
+      else sessionStorage.removeItem(repairKey(sid));
+    } catch { /* keep the editable draft in memory */ }
+  }
   if ((!next.engine || next.engine === "claude") && !next.draft && !next.panelDraft && !next.followDriver) {
     uiStates.delete(sid);
   } else {

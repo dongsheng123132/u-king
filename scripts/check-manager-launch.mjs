@@ -65,6 +65,7 @@ try {
           if (id === 'runtime.provider.effective') result = { targets: [] };
           return { ok: true, version: 1, action_id: id, execution_id: 'demo', result };
         }
+        case 'term_window_plan': return {cwd:folder, cmd:'hermes',ticket:'1',opening:false,live:[]};
         case 'term_open': return 'demo-pty';
         default: return cmd.startsWith('plugin:event|') ? 1 : null;
       }
@@ -125,7 +126,7 @@ try {
   assert.ok(await page.evaluate(() => window.testTools.find(tool => tool.id === 'mimo-code')?.installed), 'MiMo must be detected after installation');
   mkdirSync('shots/manager-check', { recursive: true });
   await page.screenshot({ path: 'shots/manager-check/install-result.png' });
-  await page.goto(url + '?pane=terminal&cwd=' + encodeURIComponent(folder) + '&cmd=hermes', { waitUntil: 'domcontentloaded' });
+  await page.goto(url + '?pane=terminal', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.testCalls.some(c => c.cmd === 'term_open'));
   const pty = await page.evaluate(() => window.testCalls.filter(c => c.cmd === 'term_open'));
   assert.ok(pty.some(c => c.args.cwd === folder && c.args.initialCmd === 'hermes'), 'Terminal window must pass cwd and initial command to native PTY');

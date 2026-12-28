@@ -396,8 +396,6 @@ export function ChatPanel({
   composerFooter,
   modelPicker,
   onPreview,
-  seedPrompt,
-  onSeedSent,
   onSwitchToLight,
   onBusyChange,
   isClosing,
@@ -440,10 +438,6 @@ export function ChatPanel({
    *  本组件不拥有预览面板（那是 Chat 的），所以只发路径不自己渲染。不传则不显示预览按钮 ——
    *  **宁可没这个按钮，也不给一个点了没反应的**。 */
   onPreview?: (path: string) => void;
-  /** 宿主投进来的第一轮（护照交接）。发一次就够 —— 见下方 `seedSent`。不传＝没人交接过。 */
-  seedPrompt?: string | null;
-  /** 上面那一轮真发出去了。宿主的「已送达」由它签字。 */
-  onSeedSent?: () => void;
 }) {
   const { t } = useI18n();
   /** 矮屏（1366×768 客户区 ~688px）：这一栏的固定占用（顶部留白 + 空态留白 + 起手词 + 输入框）
@@ -876,26 +870,6 @@ export function ChatPanel({
     }
     if (!await runTurn(prepared, text)) restoreImages(text, images);
   }, [input, ready, runTurn, takeImages, restoreImages, t]);
-
-  /**
-   * 护照交接的第一轮：宿主投进来一段状态，这里发一次就够。
-   *
-   * `seedSent` 认的是**内容**不是布尔：会话切来切去会重挂载，光用 `once` 布尔会在
-   * 重挂载后清零、把同一张护照再发一遍 —— 用户会看到 AI 反复接手同一个任务。
-   * `onSeedSent` 是**回执**，宿主那句「已送达」由它签字，不是宿主自己说的。
-   */
-  const seedSent = useRef<string | null>(null);
-  useEffect(() => {
-    const text = seedPrompt?.trim();
-    if (!ready || !text || seedSent.current === text) return;
-    seedSent.current = text;
-    // 重挂载或未确认的历史不能触发重放，也不能在发送失败时签收。
-    if (currentItems.current.length) return;
-    void runTurn(text).then(sent => {
-      if (sent) onSeedSent?.();
-      else setInput(draft => draft || text);
-    });
-  }, [seedPrompt, runTurn, onSeedSent, ready]);
 
   const interrupt = useCallback(() => {
     if (!inFlightRef.current || stopping.current) return;

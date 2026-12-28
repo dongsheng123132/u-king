@@ -26,7 +26,7 @@ import { AnchoredMenu } from "../components/AnchoredMenu";
 import { askConfirm } from "../lib/confirm";
 import { useWorkbenchOffer } from "./useWorkbenchOffer";
 import { migratePanelSession } from "./panelHistory";
-import { clearSessionMemory, clearSessionUiState, flushSessionBeforeArchive, isSessionBusy, releaseSessionArchiveLock } from "./sessionSaveBus";
+import { hasDraft, hasTerminal, clearSessionMemory, clearSessionUiState, flushSessionBeforeArchive, isSessionBusy, releaseSessionArchiveLock } from "./sessionSaveBus";
 
 /**
  * 「这个会话此刻真的有 AI 在干活」。
@@ -183,6 +183,13 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
   /** 归档单个会话。返回 "ok" 表示卡片可移除；"busy" 表示会话仍在回复中已拒绝；"failed" 表示落盘/归档出错。 */
   const archiveOne = async (id: string, opts?: { silentBusy?: boolean }): Promise<"ok" | "busy" | "failed"> => {
     const task = state.tasks.find((x) => x.id === id);
+    if (hasTerminal(id) || hasDraft(id)) {
+      if (!opts?.silentBusy) {
+        openSession(id);
+        onToast?.(tr("请先处理未发草稿或关闭该会话的终端，再归档。"));
+      }
+      return "busy";
+    }
     if ((task && isLive(task)) || isSessionBusy(id)) {
       if (!opts?.silentBusy) onToast?.(tr("该会话正在回复中，请先停止或等待本轮完成后再归档"));
       return "busy";
@@ -230,14 +237,14 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
   // 整组关闭：逐个归档，只移除归档成功的卡片；仍在回复中的会话保留在列表里并提醒。
   const onDelGroupClick = async (_projKey: string, ids: string[]) => {
     const removable: string[] = [];
-    let skippedBusy = 0;
+    const skippedBusy: string[] = [];
     for (const id of ids) {
       const r = await archiveOne(id, { silentBusy: true });
       if (r === "ok") removable.push(id);
-      else if (r === "busy") skippedBusy += 1;
+      else if (r === "busy") skippedBusy.push(state.tasks.find(x => x.id === id)?.name || id);
     }
-    if (skippedBusy > 0) {
-      onToast?.(tr("有 {n} 个会话正在回复中，已保留未归档", { n: skippedBusy }));
+    if (skippedBusy.length) {
+      onToast?.(tr("已保留 {n} 个会话，请检查终端、草稿或进行中的任务。", { n: skippedBusy.length }) + " " + skippedBusy.join("、"));
     }
     if (removable.length > 0) {
       await removeProject(removable);
@@ -990,7 +997,7 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
-                            onDelGroupClick(projKey, [only.id]);
+                            onDelClick(only.id);
                           }}
                           className="inline-flex items-center justify-center w-5 h-5 rounded text-ink-4 hover:text-ink-1 hover:bg-bg-3"
                           title={tr("归档这个会话（聊天记录保留，可从底部归档区恢复）")}
