@@ -5,7 +5,8 @@
 | 需要做什么 | 脚本 | 默认设置 |
 |---|---|---|
 | 文字作图、参考图编辑 | `gen-image.mjs` | `gpt-image-2`。文生图可选 1 至 4 张，参考图用 `--ref` |
-| 文生视频、图生视频 | `gen-video.mjs` | `doubao-seedance-2-0-mini-260615`，默认 5 秒、480p。时长范围 5 至 15 秒，分辨率可选 480p、720p 或 1080p |
+| 文生视频、图生视频 | `gen-video.mjs` | `doubao-seedance-2-0-mini-260615`，默认 5 秒、480p。时长范围 5 至 15 秒，分辨率可选 480p、720p |
+| 漫剧 | `creator.mjs` | GPT Image 2.6 1K 插画、MiniMax Speech 2.8 Turbo 配音。选 video 才逐镜调用 Seedance 2.0 Mini 720p |
 | 歌曲、歌词成曲 | `gen-music.mjs` | `suno_music`，默认 `--mv chirp-v5-5`。同一单可能返回多首，以下载到的作品为准 |
 | 云端写歌词 | `gen-music.mjs --gen-lyrics` | `suno_lyrics`。本地拟稿无需调用 |
 | 纯配乐 | `gen-bgm.mjs` | `minimax-music-v2.6` |

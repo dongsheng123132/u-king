@@ -8,7 +8,7 @@ import { join, resolve, dirname } from "node:path";
 import { parseArgs } from "node:util";
 import { checkedId, readReceipt, saveMedia, validMedia, withLock, writeReceipt } from "./xiapan-files.mjs";
 import { downloadTo, requestJson, resolveKey } from "./xiapan-http.mjs";
-import { apiError } from "./xiapan-api.mjs";
+import { apiError, estimateCost } from "./xiapan-api.mjs";
 
 // ── 输出路径归一化：弱模型常给 git-bash 风格 `/c/Users/...`（node 会错解成 C:\c\Users），
 // 或指向还不存在的子目录 → 转成 Windows 绝对路径 + 自动建父目录，挡掉 ENOENT/路径穿帮。
@@ -21,23 +21,13 @@ function normalizeOut(p) {
   return abs;
 }
 
-const BASE_PRICE_CNY = { "doubao-seedance-2-0-mini-260615": 2.9, "doubao-seedance-2-0-fast-260128": 4.9, "doubao-seedance-2-0-260128": 6.9 };
-function estimateCost(model, durationSec, resolution) {
-  const base = BASE_PRICE_CNY[model];
-  if (!base) return null;
-  const durMult = Math.max(1, durationSec / 5);
-  // 480p 基准；720p ×1.5（实测定价）；1080p 更贵，这里给个粗略 ×2.5 提示（非精确账单，实扣以余额为准）。
-  const resMult = resolution === "1080p" ? 2.5 : resolution === "720p" ? 1.5 : 1;
-  return Math.round(base * durMult * resMult * 100) / 100;
-}
-
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const hash = value => createHash("sha256").update(value).digest("hex");
 const log = line => { if (!process.argv.includes("--quiet")) console.error(line); };
 
 function options() {
   const flags = ["json", "quiet", "dry-run", "force-new", "help"];
-  const strings = ["prompt", "model", "duration", "resolution", "image", "key", "out", "task-id", "retries"];
+  const strings = ["prompt", "model", "duration", "resolution", "ratio", "image", "key", "out", "task-id", "retries"];
   const options = Object.fromEntries([...flags, ...strings].map(k => [k, { type: flags.includes(k) ? "boolean" : "string" }]));
   options.help.short = "h";
   let args;
@@ -48,7 +38,7 @@ function options() {
     throw Object.assign(new Error("参数值不能为空。"), { exitCode: 2 });
   }
   if (args["task-id"]) {
-    if (["prompt", "image", "model", "resolution", "duration", "force-new"].some(k => k in args)) {
+    if (["prompt", "image", "model", "resolution", "ratio", "duration", "force-new"].some(k => k in args)) {
       throw Object.assign(new Error("按任务号取回时请去掉新建参数。"), { exitCode: 2 });
     }
     checkedId(args["task-id"]);
@@ -59,8 +49,14 @@ function options() {
 function payload(args) {
   const { prompt, model = "doubao-seedance-2-0-mini-260615" } = args;
   const duration = Math.min(15, Math.max(5, parseInt(args.duration, 10) || 5));
-  const resolution = ["720p", "1080p"].includes(args.resolution) ? args.resolution : "480p";
-  const body = { model, prompt, duration, resolution };
+  const resolution = args.resolution || "480p";
+  if (!["480p", "720p"].includes(resolution))
+    throw Object.assign(new Error("虾盘云视频支持 480p 和 720p。请改选可用档位，已有任务用 --task-id 取回。"), { exitCode: 2 });
+  if (args.ratio && !["9:16", "16:9", "1:1"].includes(args.ratio))
+    throw Object.assign(new Error("画幅请选择 9:16、16:9 或 1:1。"), { exitCode: 2 });
+  // No new field for legacy calls: preserve their receipt fingerprint.
+  const frame = args.ratio ? { ratio: args.ratio } : {};
+  const body = { model, prompt, duration, resolution, ...frame };
   let imageHash = "";
   if (args.image) {
     const buf = readFileSync(args.image);
@@ -68,7 +64,7 @@ function payload(args) {
     const mime = buf[0] === 255 && buf[1] === 216 ? "image/jpeg" : "image/png";
     body.image_url = `data:${mime};base64,${buf.toString("base64")}`;
   }
-  return { body, identity: { model, prompt, duration, resolution, imageHash } };
+  return { body, identity: { model, prompt, duration, resolution, imageHash, ...frame } };
 }
 
 function checkResponse(value) {
@@ -110,14 +106,14 @@ async function main() {
   const args = options();
   if (args.help) {
     console.log("node gen-video.mjs --prompt <描述> [--image <首帧>] 或 --task-id <原任务号>\n" +
-      "可选 --dry-run --model --duration --resolution --out --json --quiet。--retries 仅重试查询与下载，--force-new 会重新计费。");
+      "可选 --dry-run --model --duration --resolution --ratio --out --json --quiet。--retries 仅重试查询与下载，--force-new 会重新计费。");
     return;
   }
   const start = Date.now();
   const taskId = args["task-id"];
   const { body, identity } = taskId ? { identity: { task_id: taskId } } : payload(args);
   if (args["dry-run"]) return { ok: true, dry_run: true, kind: "video", task_id: taskId,
-    model: body?.model, duration: body?.duration, resolution: body?.resolution, has_image: Boolean(args.image) };
+    model: body?.model, duration: body?.duration, resolution: body?.resolution, ratio: body?.ratio, has_image: Boolean(args.image) };
   const key = resolveKey(args);
   const out = args.out && normalizeOut(args.out);
   const retries = Math.min(5, Math.max(0, Number.parseInt(args.retries ?? "2", 10) || 0));

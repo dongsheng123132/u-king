@@ -31,6 +31,75 @@ mod feedback;
 mod metrics;
 mod model_catalog;
 mod music;
+mod creator;
+
+// 从同一清单释放私有临时副本，创作与歌曲均不执行用户编辑过的技能。
+mod creator_runtime {
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    pub(crate) struct Scripts(pub(crate) PathBuf);
+    impl Scripts {
+        pub(crate) fn prepare(dir: &Path) -> io::Result<Self> {
+            let nonce = getrandom::u64().map_err(|_| io::ErrorKind::Other)?;
+            let root = dir.join(format!(".run-{nonce:016x}"));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&root)?;
+            let scripts = Self(root);
+            for (name, source) in crate::skillpack::creator_scripts() {
+                std::fs::write(scripts.0.join(name), source)?;
+            }
+            Ok(scripts)
+        }
+    }
+
+    impl Drop for Scripts {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(crate) fn node_path() -> Option<PathBuf> {
+        let path = crate::installer::find_node().filter(|p| p.is_absolute() && p.is_file())?;
+        let mut probe = crate::installer::base_command(path.to_str()?);
+        probe.env_remove("NODE_OPTIONS").arg("--version");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let version = crate::installer::command_output_before(probe, deadline)?;
+        let major = std::str::from_utf8(&version.stdout)
+            .ok()?
+            .trim()
+            .trim_start_matches('v')
+            .split('.')
+            .next()?
+            .parse::<u32>()
+            .ok()?;
+        (version.status.success() && major >= 20).then_some(path)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn configure_media_path(cmd: &mut std::process::Command) -> Result<(), String> {
+        use crate::installer;
+        let mut dirs = Vec::new();
+        if let Some(dir) = Path::new(&installer::system_tool("curl")).parent() {
+            dirs.push(dir.to_path_buf());
+        }
+        dirs.extend(
+            crate::toolbox::probe_dirs()
+                .into_iter()
+                .filter(|d| d.is_absolute() && d.join("ffmpeg.exe").is_file()),
+        );
+        cmd.env(
+            "PATH",
+            std::env::join_paths(dirs).map_err(|_| "请检查 FFmpeg 安装路径。")?,
+        );
+        Ok(())
+    }
+}
 mod video;
 mod vision;
 mod fs;
@@ -1585,6 +1654,10 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
             },
             None,
         ),
+        creator::plan_action(),
+        creator::submit_action(actions::CREATOR_SCRIPT, "Write a comic storyboard", "Spend wallet credit on text only. Returns editable scene | narration lines. No images or videos."),
+        creator::submit_action(actions::CREATOR_TTS, "Narrate text", "Spend wallet credit on Xiapan speech. Returns a local MP3."),
+        creator::submit_action(actions::CREATOR_REEL, "Produce a narrated comic", "Spend wallet credit on illustration and speech, plus video only in video mode. Returns a complete subtitled MP4. Preview with runtime.creator.plan first."),
         actions::with_progress(actions::write(
             actions::CREATOR_MUSIC_SUBMIT,
             "Generate or retrieve a song",

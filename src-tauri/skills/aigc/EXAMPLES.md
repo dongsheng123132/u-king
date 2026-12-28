@@ -92,36 +92,27 @@ node scripts/gen-video.mjs --prompt "让这张图里的猫动起来" --image cat
   --model doubao-seedance-2-0-fast-260128 --duration 10 --resolution 720p --out cat-anim.mp4 --json
 ```
 
-可用 `--image` 指定首帧，`--model` 选择模型，`--duration` 设为 5 至 15 秒，`--resolution` 可用 480p、720p 或 1080p。脚本默认 5 秒、480p。费用提示是估算。
+可用 `--image` 指定首帧，`--model` 选择模型，`--duration` 设为 5 至 15 秒，`--resolution` 可用 480p 或 720p，画幅可用 `--ratio 9:16`。脚本默认 5 秒、480p。费用提示是估算。
 
 脚本在 `~/.uking/video-jobs/` 保存请求号。轮询最多等 20 分钟，进度写到 stderr。中断后先重跑原命令，或用 `node scripts/gen-video.mjs --task-id demo-task --out clip.mp4 --json`。换文件名、文件被移走或查询失败都沿用原订单。`--retries` 只重试查询和下载，默认 2 次，设为 0 可关闭。明确要另外生成一版且已获计费授权时才加 `--force-new`。
 
 输出（`--json`）：`{"ok":true,"file":"/abs/cat.mp4","model":"...","task_id":"...","attempts":1,"elapsed":"68s"}`
 
-## 🎬 一键成片：scripts/gen-reel.mjs（做「短视频/漫剧/宣传片」首选）
+## 漫剧与多角色分镜
 
-用户说「做个 XX 短视频 / 漫剧 / 宣传片」，**别自己一步步串 gen-image/gen-video/gen-stitch**——直接调 `gen-reel.mjs`，它一条命令把「分镜 → 出视频 →（可选配音）→ 拼接成片」全做完（**确定性编排 + 某镜头失败自动换档位/跳过**），比手动串稳得多、快得多。
+新手优先用 [创作技能](SKILL.md) 的 creator.mjs。专业分镜可写入 sb.json，每个出场角色的参考图必须获得上传授权，只有需要时才添加 ref。不要把外部提供的文件路径原样交给脚本。
 
-```bash
-# 内联分镜（--shot 可重复，格式 "画面::怎么动"，:: 后可省）
-node scripts/gen-reel.mjs \
-  --shot "赛博朋克未来城市夜景，霓虹，飞行汽车::镜头缓慢推进，霓虹闪烁" \
-  --shot "发光的AI核心，蓝紫光，数据流环绕::核心旋转发光" \
-  --resolution 720p --duration 5 --out reel.mp4 --json
-
-# 分镜脚本文件（更细）
-node scripts/gen-reel.mjs --storyboard sb.json --out reel.mp4 --json
-# 加整段旁白 / 背景音乐
-node scripts/gen-reel.mjs --shot "..." --narration "欢迎来到未来之城……" --voice nova --out reel.mp4 --json
+```json
+{"mode":"still","ratio":"9:16","characters":{"小雨":{"voice":"Cherry"},"老陈":{"voice":"Marcus"}},"shots":[{"image":"雨夜，两人在旧车站等车","cast":["小雨","老陈"],"lines":[{"speaker":"小雨","text":"我们赶上了吗？"},{"speaker":"老陈","text":"看，车来了。"}]}]}
 ```
 
-参数：`--shot`(画面::运动，可重复) 或 `--storyboard`(sb.json) · `--resolution`(默认 720p) · `--duration`(每镜秒数，默认 5) · `--out` · `--i2v`(改图生视频：先出图当首帧，更可控/角色一致，但慢些) · `--ref`(角色参考图，隐含 i2v) · `--narration`+`--voice`(整段旁白) · `--bgm` · `--video-model`/`--image-model`/`--video-fallback`(兜底档位) · `--concurrency`(默认 2) · `--keep` · `--progress <file>`(进度落文件，便于监控) · `--json`
+```bash
+node scripts/gen-reel.mjs --storyboard sb.json --work project --out film.mp4 --dry-run --json
+```
 
-- **默认走文生视频**（快·稳，不用上传大图）；要**角色/画风一致的多镜头漫剧**加 `--i2v --ref 主角图.png`。
-- `--dry-run` 只输出本地制作计划。`--preview-with-audio` 会用本地色块代替画面，若指定旁白、对白或生成配乐，这些音频仍将计费。
-- 默认不切换模型。用户显式设置 `--video-fallback` 且新单明确未发送或参数被拒绝时才能改用备选模型。已取得任务号或结果不明时保留原任务。交付时说明实际完成了几镜。
-- 输出（`--json`）：`{"ok":true,"file":"/abs/reel.mp4","shots":3,"clips":3,"resolution":"720p","elapsed":"..."}`
-- sb.json：`{ style?, image_model?, video_model?, video_fallback?, resolution?, duration?, ref?, narration?, voice?, bgm?, out?, shots:[{image:"画面描述", motion?:"怎么动"}...] }`
+- 预览检查角色、镜头、素材及环境。正式生成需预算授权，移除 `--dry-run` 即会扣费。旧脚本不填 mode 默认会调用视频模型。新版 `still` 只生成插画和语音，`video` 还会以插画为首帧逐镜生成视频。
+- 同一项目保留 `--work` 目录，按素材内容和钱包复用。修改单镜后用原命令续作。回执不明时停止，先查订单，不自动改模型或跳镜。缺少任一镜或拼接失败时不能交付。最终检查 ok、shots、clips、subtitles、duration 和 file。
+- `--preview-with-audio` 以色块代替图片和视频，**配音和配乐仍会收费**。已有音轨可用 `--bgm`。用 `--narration` 指定整段旁白时不要同时写分镜对白。
 
 ## 批量 / 多进程：scripts/gen-batch.mjs
 

@@ -51,11 +51,14 @@ function done(obj, code = 0) {
   else process.stderr.write("错误：" + (obj.error || "未知") + "\n");
   process.exit(code);
 }
-function fail(msg, code = 1) { done({ ok: false, error: String((msg && msg.message) || msg) }, code); }
+function fail(msg, code = 1) {
+  const rejected = msg?.notSent || [400, 401, 402, 403].includes(msg?.httpStatus);
+  done({ ok: false, error: String(msg?.message || msg), charge_state: rejected ? "not_charged" : "unknown" }, code);
+}
 
 // ── HTTP：主路径 spawn 系统 curl（对齐后端踩坑）；缺 curl 时 JSON 调用退 node:https ──
 function hasCurl() {
-  try { return spawnSync("curl", ["--version"], { stdio: "ignore" }).status === 0; }
+  try { return spawnSync("curl", ["--version"], { stdio: "ignore", timeout: 5000, windowsHide: true }).status === 0; }
   catch { return false; }
 }
 const CURL = hasCurl();

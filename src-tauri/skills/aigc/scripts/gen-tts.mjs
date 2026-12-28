@@ -9,7 +9,7 @@
 //   node scripts/gen-tts.mjs --list-voices --json
 //   echo "很长的旁白…" | node scripts/gen-tts.mjs --out narration.mp3
 import { BASE, curlResult, resolveKey } from "./xiapan-http.mjs";
-import { apiError } from "./xiapan-api.mjs";
+import { apiError, billableChars } from "./xiapan-api.mjs";
 import { saveMedia } from "./xiapan-files.mjs";
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, statSync, mkdtempSync, rmSync, mkdirSync } from "node:fs";
@@ -35,6 +35,10 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a.startsWith("--")) {
       const k = a.slice(2);
+      if (k === "text") {
+        if (i + 1 >= argv.length || argv[i + 1].startsWith("--")) fail("请在 --text 后填写正文，或通过标准输入传入。", 2);
+        out.text = argv[++i]; continue;
+      }
       if (BOOL.has(k)) { out[k] = true; continue; }
       out[k] = i + 1 < argv.length && !argv[i + 1].startsWith("--") ? argv[++i] : true;
     } else out._.push(a);
@@ -68,20 +72,15 @@ function normalizeOut(p) {
   return abs;
 }
 function hasCurl() {
-  try { return spawnSync("curl", ["--version"], { stdio: "ignore" }).status === 0; }
+  try { return spawnSync("curl", ["--version"], { stdio: "ignore", timeout: 5000, windowsHide: true }).status === 0; }
   catch { return false; }
 }
 function isMp3(buf) {
   return buf.length >= 3 && (buf.subarray(0, 3).equals(Buffer.from("ID3"))
     || (buf[0] === 0xff && (buf[1] === 0xfb || buf[1] === 0xf3 || buf[1] === 0xf2)));
 }
-function billableChars(text) {
-  let count = 0;
-  for (const ch of text) count += /[\u3400-\u4DBF\u4E00-\u9FFF]/u.test(ch) ? 2 : 1;
-  return count;
-}
 function durationOf(f) {
-  const r = spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f], { encoding: "utf8" });
+  const r = spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f], { encoding: "utf8", timeout: 15000, windowsHide: true });
   if (r.status !== 0) return null;
   const d = parseFloat(String(r.stdout).trim());
   return Number.isFinite(d) ? Math.round(d * 100) / 100 : null;
@@ -125,6 +124,7 @@ function synthesize({ key, model, input, voice, out }) {
 }
 
 function main() {
+  JSONMODE = process.argv.includes("--json");
   const args = parseArgs(process.argv.slice(2));
   QUIET = !!args.quiet; JSONMODE = !!args.json;
   if (args.help || process.argv.includes("-h")) { console.log("node gen-tts.mjs --text <文字> [--voice <音色>] [--dry-run] [--json]"); return; }
@@ -143,7 +143,8 @@ function main() {
   if (charged > MAX_BILLABLE_CHARS)
     fail(`文本计费字符超限（${charged} > ${MAX_BILLABLE_CHARS}；汉字按 2、其他按 1 计）`, 2);
 
-  if (args["dry-run"]) { console.log(JSON.stringify({ ok: true, dry_run: true, kind: "tts", billable_chars: charged })); return; }
+  if (args["dry-run"]) { console.log(JSON.stringify({ ok: true, dry_run: true, kind: "tts", billable_chars: charged,
+    model: DEFAULT_MODEL })); return; }
   const key = resolveKey(args);
   if (!hasCurl()) fail("语音合成需要系统 curl（Win10+ 自带）。装好 curl 后重试。", 1);
   const model = (typeof args.model === "string" && args.model) || DEFAULT_MODEL;

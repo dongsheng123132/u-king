@@ -257,7 +257,7 @@ fn persistent_path_dirs() -> Vec<PathBuf> {
 /// 探测用的目录集：installer::search_paths（便携 node/git/python 等）+ **真实系统 PATH**
 /// （ffmpeg 这类装在任意 PATH 目录的工具靠这个）+ winget 的 CLI shim 目录（winget 装完的
 /// 命令行工具落在这，且刚装完当前进程 PATH 可能还没刷新，直接查这个目录能立刻探到）。
-fn probe_dirs() -> Vec<PathBuf> {
+pub(crate) fn probe_dirs() -> Vec<PathBuf> {
     let sep = if cfg!(windows) { ';' } else { ':' };
     let mut dirs = crate::installer::search_paths(None);
     if let Ok(path) = std::env::var("PATH") {
@@ -428,11 +428,23 @@ pub fn list_tools() -> Vec<ToolStatus> {
 /// 一键装一个厨具。进度走回调（前端 toast 实时显示）。
 /// Windows 走 winget（--silent + 接受协议 + 关交互）；轮询到探测已装即成功。
 pub fn install_tool(id: &str, on_progress: &(dyn Fn(&str) + Send + Sync)) -> Result<String, String> {
+    // The comic editor needs libass. Keep the normal FFmpeg tool and its uninstall target intact.
+    let full = id == "ffmpeg-full" && cfg!(target_os = "macos");
+    let id = if full { "ffmpeg" } else { id };
     let def = CATALOG
         .iter()
         .filter(|d| visible_here(d))
         .find(|d| d.id == id)
         .ok_or_else(|| format!("未知工具: {id}"))?;
+    let full_def;
+    let def = if full {
+        full_def = ToolDef {
+            brew_id: "ffmpeg-full", probe_cmds: &[],
+            probe_paths_mac: &["/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg", "/usr/local/opt/ffmpeg-full/bin/ffmpeg"],
+            ..*def
+        };
+        &full_def
+    } else { def };
     if is_installed(def) {
         return Ok(format!("{} 已安装。", def.name));
     }
