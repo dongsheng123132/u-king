@@ -17,41 +17,29 @@ const THEME_LABELS: Record<TermThemeId, string> = { dark: "暗黑（默认）", 
 
 export function TerminalPage({
   active,
-  pendingCmd,
-  onConsumedCmd,
   cwd,
-  initialCmd,
-  lesson,
   pendingRestores,
   onRestoreFailed,
   onConsumedRestores,
 }: {
   active: boolean;
-  /** 待运行命令（点工具「打开终端」时塞进来），运行后回调清空 */
-  pendingCmd: string | null;
-  onConsumedCmd: () => void;
   cwd?: string;
-  initialCmd?: string;
-  lesson?: string;
   /** 自升级后的会话快照：逐条打开成独立终端标签。 */
   pendingRestores?: TermRestore[] | null;
   onRestoreFailed?: (failed: TermRestore[]) => void;
   onConsumedRestores?: () => void;
 }) {
   const { t: tr } = useI18n();
-  const { hostRef, tabs, activeKey, setActiveKey, newTerm, closeTerm, restartTerm, runInActive, dropOver } = useTermGroup({
+  const { hostRef, preview, tabs, activeKey, setActiveKey, newTerm, closeTerm, restartTerm, runInActive, dropOver } = useTermGroup({
     open: active,
     cwd,
-    initialCmd,
-    pendingCmd,
-    onConsumedCmd,
     pendingRestores,
     onRestoreFailed,
     onConsumedRestores,
   });
 
   // Do not show paste instructions after switching to a plain shell tab.
-  const lessonActive = lesson && tabs.some(tab => tab.key === activeKey && tab.title === initialCmd && !tab.dead);
+  const lesson = tabs.find(tab => tab.key === activeKey && !tab.dead)?.lesson;
 
   // 新手引导卡：默认显示（只给小白），× 永久关闭，之后靠小灯泡重新展开
   const [guideHidden, setGuideHidden] = useState(() => {
@@ -174,9 +162,10 @@ export function TerminalPage({
         </div>
       </div>
       {/* 新手引导卡：默认显示（只给小白），× 永久关闭；不破坏终端，终端自动让位 */}
-      {lesson && lessonActive && <TerminalLesson id={lesson} />}
+      {lesson && <TerminalLesson id={lesson} />}
       {!lesson && !guideHidden && <TermGuide onRun={runInActive} onClose={dismissGuide} />}
       {/* 终端宿主（各终端容器绝对定位叠在这里，靠 display 切换）*/}
+      {preview}
       <div ref={hostRef} className="relative flex-1 min-h-0">
         {dropOver && (
           <div className="absolute inset-0 z-30 border-2 border-dashed border-accent/60 bg-accent/[0.06] grid place-items-center pointer-events-none">

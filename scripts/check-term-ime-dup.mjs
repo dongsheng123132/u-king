@@ -23,7 +23,8 @@
  *
  * 用法：node scripts/check-term-ime-dup.mjs
  */
-import { chromium } from "playwright";
+import { createRequire } from "node:module";
+const { chromium } = createRequire(import.meta.url)("playwright");
 import { transformWithEsbuild } from "vite";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -151,7 +152,7 @@ async function run(page, { patched, scrollUp, keyboardPick = true, aiBusy = fals
   );
 }
 
-const browser = await chromium.launch();
+const browser = await chromium.launch({ channel: process.env.UKING_TEST_CHANNEL });
 const page = await browser.newPage({ viewport: { width: 1100, height: 700 } });
 await page.addStyleTag({ content: XTERM_CSS });
 await page.addScriptTag({ content: XTERM_JS });

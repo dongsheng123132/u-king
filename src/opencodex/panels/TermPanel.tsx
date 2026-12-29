@@ -207,6 +207,7 @@ export type TermPanelApi = {
 };
 
 export function TermPanel({
+  ownerSession,
   cwd,
   active,
   tool,
@@ -216,6 +217,7 @@ export function TermPanel({
   onOpenFile,
   onToast,
 }: {
+  ownerSession?: string;
   cwd: string;
   active: boolean;
   tool?: string;
@@ -232,8 +234,9 @@ export function TermPanel({
 }) {
   const { t: tr } = useI18n();
   // 拖文件进终端 = 贴路径到当前输入行（逻辑集中在 useTermGroup，dropOver 用于高亮）
-  const { hostRef, tabs, activeKey, setActiveKey, newTerm, closeTerm, restartTerm, moveTab, runInActive, runInNew, writeToActive, scrollActive, dropOver, fileMenu, closeFileMenu, activeTui } = useTermGroup({
+  const { hostRef, preview, tabs, activeKey, setActiveKey, newTerm, closeTerm, restartTerm, moveTab, runInActive, runInNew, writeToActive, previewText, scrollActive, dropOver, fileMenu, closeFileMenu, activeTui } = useTermGroup({
     open: active,
+    ownerSession,
     cwd,
     tool,
     initialCmd,
@@ -418,8 +421,8 @@ export function TermPanel({
 
   // 透出当前标签 / 新标签执行与粘贴给父级。
   useEffect(() => {
-    onReady?.({ runCmd: runInActive, runCmdNew: runInNew, paste: writeToActive });
-  }, [onReady, runInActive, runInNew, writeToActive]);
+    onReady?.({ runCmd: runInActive, runCmdNew: runInNew, paste: previewText });
+  }, [onReady, runInActive, runInNew, previewText]);
 
   return (
     <div className="relative flex flex-col h-full min-h-0">
@@ -621,6 +624,7 @@ export function TermPanel({
         </div>
       </div>
       {/* 终端宿主 */}
+      {preview}
       <div ref={hostRef} className="relative flex-1 min-h-0" />
 
       {/* 中文小抄：只有真跑起英文 TUI 时才出现，一行，可永久关掉 */}

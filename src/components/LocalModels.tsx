@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { invoke } from "@tauri-apps/api/core";
 import { ACTION, createTauriActionClient } from "../generated/action-client";
 import { useI18n } from "../i18n";
@@ -71,6 +72,13 @@ export function LocalModels({ codex }: { codex: boolean }) {
         ? t("没有可用的本地模型。请先在 Ollama 下载模型，再重新检测。")
         : t("未检测到本机服务。请启动 Ollama 或通过 U-King CLI 启动 llama.cpp，再重新检测。")}</p>}
       {endpoint && row(endpoint, t("复制 llama.cpp 地址"))}
+      <div className="border-t border-ink-5/15 pt-3">
+        <button type="button" className="text-accent hover:underline" onClick={() =>
+          void openUrl("https://ollama.com/library").catch(() => setMessage(t("请在浏览器打开 https://ollama.com/library")))}>
+          {t("浏览 Ollama 模型库")} ↗
+        </button>
+        <span className="ml-2">{t("在浏览器中选择模型。下载后回到这里重新检测。")}</span>
+      </div>
       {message && <p role="status">{message}</p>}
     </section>
   );

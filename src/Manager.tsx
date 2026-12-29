@@ -68,7 +68,7 @@ const callAction = createTauriActionClient(invoke, { surface: "gui" });
  *  2026-10-03 收敛 2c 新增 `account`（账号 · 充值）。
  *  2026-11-05 1.4.12 曾新增 `route`（路由）页签 —— 2026-11-07 撤掉：magpie 现在是
  *  「供应商库」里的一家普通供应商（模型就是它的路由组），再单开一页等于同一件事摆两处。 */
-export type SettingsTab = "tools" | "providers" | "account" | "usage" | "advanced";
+export type SettingsTab = "tools" | "providers" | "account" | "usage" | "local" | "advanced";
 
 // `EffectiveConfig`（回验结论：`readable === false` 是「不知道」不是「没配置」）的定义搬到了
 // `lib/types.ts`——「我的 AI」(toolhub/ToolHub.tsx) 也要读它，同一份类型只留一处（宪法第 8 条）。
@@ -1499,7 +1499,8 @@ export function Manager({
           ["providers", t("供应商库"), t("增删改各家 API，所有 AI 共用一份"), KeyRound],
           ["account", t("账号 · 充值"), t("余额 · 充值 · 内置 Key · 一键配好"), Wallet],
           ["usage", t("用量账单"), t("钱花在哪了"), BarChart3],
-          ["advanced", t("高级"), t("工具状态、本地模型与 Codex 路由"), Settings],
+          ["local", t("本地模型"), t("使用本机的 Ollama 或 llama.cpp"), Cpu],
+          ["advanced", t("高级"), t("工具状态与 Codex 路由"), Settings],
         ] as const).map(([id, label, hint, Icon]) => (
           <button
             key={id}
@@ -2343,6 +2344,9 @@ export function Manager({
         );
       })()}
 
+      {settingsTab === "local" && (
+        <LocalModels codex={!!tools?.some(tool => tool.id === "codex" && tool.installed)} />
+      )}
       {settingsTab === "advanced" && (
       <details open className="group rounded-card border border-white/[0.08] bg-bg-1/70 shadow-card overflow-hidden">
         <summary className="flex items-center gap-2 px-4 py-3 cursor-pointer select-none list-none text-[13px] font-medium text-ink-1 hover:bg-white/[0.02]">
@@ -2406,7 +2410,6 @@ export function Manager({
         </section>
       )}
 
-          <LocalModels codex={!!tools?.some(tool => tool.id === "codex" && tool.installed)} />
           <CodexRouteCard
             installed={!!tools?.some(tool => tool.id === "codex" && tool.installed)}
             onChanged={() => { void refresh(); void refreshEffective("codex"); }}

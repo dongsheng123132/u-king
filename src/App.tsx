@@ -40,7 +40,7 @@ import { CloudStart } from "./opencodex/CloudStart";
 import { Sidebar, type TabId } from "./components/Sidebar";
 import { ToolIcon } from "./components/ToolIcon";
 import { TUI_APPS, isTuiAppId } from "./opencodex/apps";
-import type { Engine } from "./opencodex/types";
+import { beginWorkspaceUpdate, endWorkspaceUpdate } from "./opencodex/sessionSaveBus";
 import { ProviderManager } from "./components/ProviderManager";
 import { ApplyScopeDialog } from "./components/ApplyScopeDialog";
 import { PanelBoundary } from "./components/PanelBoundary";
@@ -195,7 +195,7 @@ export function App() {
       library: "toolhub",
     };
     if (tab === "guide" || tab === "xiapan" || tab === "codex" || tab === "localllm") {
-      setManageInitialTab(tab === "codex" || tab === "localllm" ? "advanced" : "account");
+      setManageInitialTab(tab === "localllm" ? "local" : tab === "codex" ? "advanced" : "account");
       setTab("manage");
       return;
     }
@@ -210,7 +210,11 @@ export function App() {
   // 作图与工作台各自滚动，外层不再加第二条滚动条。
   const selfHeightTab = tab === "workbench" || tab === "create";
   // 「发一句话」handoff：页面里「让 AI 帮你…」→ 存这里 + 切到工作台 → UWorkspace 自动新开轻助手会话。
-  const [pendingChatPrompt, setPendingChatPrompt] = useState<{ prompt: string; engine?: Engine; passportId?: string } | null>(null);
+  const [pendingChatPrompt, setPendingChatPrompt] = useState<{ prompt: string } | null>(null);
+  const openRepairDraft = (prompt: string) => {
+    setPendingChatPrompt({ prompt });
+    setTab("workbench");
+  };
   // 访问过的 TUI 应用（懒挂载，挂载后常驻 display 切换保活，不卸载 → PTY 续跑）
   const [mountedTui, setMountedTui] = useState<Set<string>>(new Set());
   useEffect(() => {
@@ -220,13 +224,11 @@ export function App() {
   useEffect(() => {
     startFileDrop();
   }, []);
-  // 终端页 + 待运行命令（点工具「打开终端」时塞进来）
+  // 终端页与升级恢复
   const [termMounted, setTermMounted] = useState(false);
-  const [pendingCmd, setPendingCmd] = useState<string | null>(null);
   const [termSnapshot, setTermSnapshot] = useState<TermSnapshotInfo | null>(null);
   const [pendingTermRestores, setPendingTermRestores] = useState<TermSnapshotSession[] | null>(null);
-  // 恢复失败项不再塞回 pending（那会触发 effect 立即自动重试）；只等用户点「重试」才重入队列。
-  const [failedTermRestores, setFailedTermRestores] = useState<TermSnapshotSession[] | null>(null);
+  const restoring = useRef(false);
   const [recoveringTermSnapshot, setRecoveringTermSnapshot] = useState(false);
   // 进终端页就懒挂载，挂载后常驻保活（display 切换，PTY 续跑）
   useEffect(() => {
@@ -234,7 +236,11 @@ export function App() {
   }, [tab]);
   // 自升级是硬退出，旧 PTY 无法存活；新版只在「我的 AI」放一次轻量重开入口。
   useEffect(() => {
-    invoke<TermSnapshotInfo | null>("term_snapshot_pending").then(setTermSnapshot).catch(() => {});
+    invoke<TermSnapshotInfo | null>("term_snapshot_pending").then(snapshot => {
+      if (snapshot?.sessions.length) setTermSnapshot({
+        sessions: snapshot.sessions.map(({cwd, tool, resumeHint}, restoreKey) => ({ cwd, tool, resumeHint, restoreKey, cmd:null })),
+      });
+    }).catch(() => {});
   }, []);
   // 新版检测
   const [update, setUpdate] = useState<{
@@ -527,21 +533,23 @@ export function App() {
     }
   };
 
-  const confirmTerminalShutdown = async (action: "upgrade" | "reinstall"): Promise<number | null> => {
-    let count: number;
+  const confirmTerminalShutdown = async (action: "upgrade" | "reinstall"): Promise<string[] | null> => {
+    let ids: string[];
     try {
-      count = await invoke<number>("term_active_count");
+      ids = await invoke<string[]>("term_active_ids");
+      if (!Array.isArray(ids) || ids.some(id => typeof id !== "string")) throw Error();
     } catch {
       flash(tr("无法确认终端运行状态，已暂停本次升级以保护运行中的终端，请稍后再试"));
       return null;
     }
-    if (count <= 0) return count;
+    const count = ids.length;
+    if (!count) return ids;
     const message = action === "upgrade"
       ? tr("有 {n} 个终端正在运行，升级会关闭它们。是否立即升级？取消则暂不执行。", { n: count })
       : tr("有 {n} 个终端正在运行，重装会关闭它们。是否立即重装？取消则暂不执行。", { n: count });
     const ok = await askConfirm(message);
     if (!ok) flash(action === "upgrade" ? tr("升级已延后，终端关闭后可再来升级") : tr("重装已延后，终端关闭后可再来重装"));
-    return ok ? count : null;
+    return ok ? ids : null;
   };
 
   // 侧栏、横幅和体检卡共用一个入口。终端检查也会异步，不能等它返回后才防重复点击。
@@ -556,14 +564,18 @@ export function App() {
       openUrl(update.download_url).catch(() => {});
       return;
     }
+    if (!beginWorkspaceUpdate()) {
+      flash(tr("对话或草稿尚未处理完，已暂停升级。"));
+      return;
+    }
     updateInFlight.current = true;
     setUpdating(true);
     let unlisten: (() => void) | undefined;
     let restarting = false;
     let installing = false;
     try {
-      const ackTerminalCount = await confirmTerminalShutdown(action);
-      if (ackTerminalCount == null) return;
+      const ackTerminalIds = await confirmTerminalShutdown(action);
+      if (ackTerminalIds == null) return;
       setUpdatePct(0);
       flash(action === "upgrade" ? tr("正在下载新版…") : tr("正在下载官网安装包…"));
       unlisten = await listen<{ phase: string; percent: number }>("uking:update_progress", (e) => {
@@ -571,11 +583,11 @@ export function App() {
         else if (e.payload.phase === "swap") setUpdatePct(100);
       });
       if (action === "upgrade") {
-        await invoke("self_update", { ackTerminalCount });
+        await invoke("self_update", { ackTerminalIds });
         flash(tr("新版已下载完成，正在自动替换并重启 —— 窗口会消失几秒，请稍候，会自动打开新版（无需重新安装）"));
       } else {
         installing = true;
-        const path = await invoke<string>("reinstall_latest", { ackTerminalCount });
+        const path = await invoke<string>("reinstall_latest", { ackTerminalIds });
         flash(tr("安装包已下载到 {p}，正在打开安装程序 —— U-King 会先退出，一路「下一步」装完会自动打开新版（配置和对话不会丢）", { p: path }));
       }
       // 后台脚本已接手，在旧窗口真正退出之前也不能再次提交。
@@ -592,6 +604,7 @@ export function App() {
       }
     } finally {
       if (!restarting) {
+        endWorkspaceUpdate();
         updateInFlight.current = false;
         setUpdating(false);
         setUpdatePct(null);
@@ -787,7 +800,6 @@ export function App() {
           }
           // 2026-09-06 起不再 setTab("terminal") 塞进内嵌终端整页 —— 那页侧栏入口平时隐藏，
           // 一旦从这里落进去就没有能切回来的入口（幽灵页）。内嵌终端页现在只留给快照恢复用，
-          // pendingCmd / TerminalPage 的 prop 结构不动，只是这个分支不再是它的生产者。
           await invoke("open_terminal_window", { cwd, cmd })
             .catch((e) => flash(tr("拉出终端窗口失败：{msg}", { msg: String(e) })));
           return;
@@ -1085,7 +1097,7 @@ export function App() {
                   </button>
                 </div>
               )}
-              <div className="min-h-0 flex-1">
+              <div className="min-h-0 flex-1" inert={updating}>
                 <UWorkspace
                   visible={tab === "workbench"}
                   onToast={flash}
@@ -1093,7 +1105,6 @@ export function App() {
                   onConsumedChat={() => setPendingChatPrompt(null)}
                   onInstallClaude={startInstallAll}
                   onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)}
-                  paneMode="chat"
                 />
               </div>
             </div>
@@ -1137,21 +1148,21 @@ export function App() {
               <Suspense fallback={<PageFallback />}>
                 <TerminalPage
                   active={tab === "terminal"}
-                  pendingCmd={pendingCmd}
-                  onConsumedCmd={() => setPendingCmd(null)}
                   pendingRestores={pendingTermRestores}
                   onRestoreFailed={(failed) => {
                     setRecoveringTermSnapshot(false);
                     setPendingTermRestores(null);
-                    setFailedTermRestores(failed);
+                    restoring.current = false;
                     flash(tr("有 {n} 个终端重开失败，快照已保留，可重试", { n: failed.length }));
                   }}
                   onConsumedRestores={() => {
                     setPendingTermRestores(null);
-                    setFailedTermRestores(null);
+                    restoring.current = false;
                     setRecoveringTermSnapshot(false);
-                    setTermSnapshot(null);
-                    void invoke("term_snapshot_consume").catch(() => {});
+                    const restored = pendingTermRestores?.[0]?.restoreKey;
+                    const remaining = termSnapshot?.sessions.filter(s => s.restoreKey !== restored) ?? [];
+                    setTermSnapshot(remaining.length ? { sessions:remaining } : null);
+                    if (!remaining.length) void invoke("term_snapshot_consume").catch(() => {});
                   }}
                 />
               </Suspense>
@@ -1228,7 +1239,7 @@ export function App() {
                 onGoPage={setTab}
                 onDeviceKeyChange={setDeviceKey}
                 onRecharge={(url) => openRechargeAndWatch(url)}
-                onAskAI={(prompt) => { setPendingChatPrompt({ prompt, engine: "uking", passportId: "ai-settings-repair" }); setTab("workbench"); }}
+                onAskAI={openRepairDraft}
                 theme={theme}
                 onToggleTheme={() => setTheme((m) => (m === "dark" ? "light" : "dark"))}
                 onRecheckUpdate={recheck}
@@ -1262,7 +1273,7 @@ export function App() {
                 onGoSetup={() => setTab("toolhub")}
                 onGoManage={() => setTab("manage")}
                 onGoSkillPack={() => setTab("skillpack")}
-                onAskAI={(prompt) => { setPendingChatPrompt({ prompt, engine: "uking", passportId: "airuntime-doctor" }); setTab("workbench"); }}
+                onAskAI={openRepairDraft}
               />
             ) : tab === "feedback" ? (
               <Feedback version={APP_VERSION} onToast={flash} />
@@ -1318,28 +1329,25 @@ export function App() {
                   onRefreshTools={refresh}
                   onToast={flash}
                   onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)}
-                  onAskAiToFix={(prompt) => {
-                    setPendingChatPrompt({ prompt, engine: "uking", passportId: "toolhub-repair" });
-                    setTab("workbench");
-                  }}
+                  onAskAiToFix={openRepairDraft}
                   onGoSetup={startInstallAll}
                   onGoDoctor={() => setTab("myai")}
                   onGoChat={() => setTab("workbench")}
                   termSnapshot={termSnapshot}
                   recoveringTermSnapshot={recoveringTermSnapshot}
-                  failedTermRestoreCount={failedTermRestores?.length ?? 0}
-                  onRestoreTermSnapshot={() => {
-                    if (!termSnapshot) return;
+                  onRestoreTermSnapshot={(index) => {
+                    const selected = termSnapshot?.sessions[index];
+                    if (!selected || restoring.current) return;
+                    restoring.current = true;
                     setRecoveringTermSnapshot(true);
-                    setPendingTermRestores(() => failedTermRestores?.length
-                      ? failedTermRestores.map((session) => ({ ...session }))
-                      : termSnapshot.sessions.map((session, restoreKey) => ({ ...session, restoreKey })));
+                    // Upgrade snapshots are directory hints, never executable requests.
+                    setPendingTermRestores([{...selected, cmd:null}]);
                     setTab("terminal");
                   }}
                   onDismissTermSnapshot={() => {
+                    if (restoring.current) return;
                     void invoke("term_snapshot_consume").catch(() => {});
                     setPendingTermRestores(null);
-                    setFailedTermRestores(null);
                     setTermSnapshot(null);
                   }}
                 />
@@ -1367,10 +1375,7 @@ export function App() {
                   lesson={wizard.lesson}
                   targetsForTool={(id) => toolTargets(tools.find((tool) => tool.id === id) ?? { id })}
                   onFinished={refresh}
-                  onHandoffToAssistant={(prompt) => {
-                    setPendingChatPrompt({ prompt, engine: "uking", passportId: "wizard-handoff" });
-                    setTab("workbench");
-                  }}
+                  onHandoffToAssistant={openRepairDraft}
                   onGoToolhub={() => setTab("toolhub")}
                   startClaudeChat={<StartClaudeChat fromSetup onEnter={() => setTab("workbench")} />}
                   onRecharge={(url) => openRechargeAndWatch(url ?? deviceKey?.recharge_url)}

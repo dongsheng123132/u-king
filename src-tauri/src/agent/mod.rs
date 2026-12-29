@@ -111,6 +111,10 @@ impl TurnSlotGuard {
     }
 }
 
+pub(crate) fn turns_active() -> bool {
+    turn_slots().lock().map_or(true, |slots| !slots.is_empty()) || chat::has_active_runs()
+}
+
 fn try_begin_turn(
     agent: &str,
     task_id: &str,
@@ -118,6 +122,7 @@ fn try_begin_turn(
 ) -> Result<TurnSlotGuard, String> {
     let key = format!("{agent}:{task_id}");
     let mut slots = turn_slots().lock().unwrap_or_else(|e| e.into_inner());
+    crate::installer::allow_turn()?;
     if slots.contains_key(&key) {
         return Err("这个任务的上一轮还在跑 —— 等它说完（或点「停止」）再发下一条。".into());
     }

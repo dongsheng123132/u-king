@@ -190,6 +190,15 @@ struct InstallProgress {
 // ============================================================
 
 #[tauri::command]
+async fn chat_session_restore(session_id: String) -> Result<tasks::Task, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        chatstore::restore_with_task(session_id, |entry| {
+            tasks::ensure_restored(&entry.session_id, &entry.name, entry.dir.as_deref())
+        })
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn chat_session_purge(session_id: String) -> Result<(), String> {
     chatstore::purge_archived_session(session_id, agent::turn_store::clear_archived_session)
 }
@@ -642,6 +651,8 @@ async fn codex_status() -> serde_json::Value {
 /// （功能模块之间不互相 import，组合根在这儿接）。`tool` 为空 = 纯开终端，不算谁的使用。
 #[tauri::command]
 async fn term_open(
+    window: tauri::Window,
+    launch_ticket: Option<String>,
     cols: u16,
     rows: u16,
     on_data: tauri::ipc::Channel<Vec<u8>>,
@@ -650,7 +661,9 @@ async fn term_open(
     tool: Option<String>,
 ) -> Result<String, String> {
     let tag = tool.clone();
-    let r = term::term_open_pty(cols, rows, on_data, initial_cmd, cwd, tool).await;
+    let opening = term::windows::begin(window.label(), launch_ticket.as_deref())?;
+    let owner = opening.as_ref().map(|o| o.owner);
+    let r = term::open_owned_pty(cols, rows, on_data, initial_cmd, cwd, tool, owner).await;
     // 「点了没反应」在终端这条链路上尤其容易发生（懒启动、异步建 PTY），且以前失败路径
     // 完全没有日志——客户报「工具没起来」时我们连它到底是没建成 PTY 还是别的都不知道。
     match &r {
@@ -2481,6 +2494,30 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
                         Err(format!("未支持的启动方式：{:?}", plan.mode))
                     }
                 }
+            },
+            None,
+        ),
+        actions::write(
+            actions::OPTIMIZER_RANK,
+            "Compare this optimizer score",
+            "After explicit consent, report only the current score, U-King version and OS to the ranking service. Use a fresh 32-character lowercase hex request_id per consent. A repeated request never resubmits.",
+            75_000,
+            "required",
+            serde_json::json!({
+                "score":{"type":"integer","minimum":0,"maximum":100},
+                "request_id":{"type":"string","pattern":"^[0-9a-f]{32}$"}
+            }),
+            &["score","request_id"],
+            &["percentile","score"],
+            |_, input, _| {
+                let score = input["score"].as_u64().filter(|n| *n <= 100).ok_or("invalid_input: score")? as u32;
+                let request = input["request_id"].as_str().ok_or("invalid_input: request_id")?;
+                if doctor_score() != Some(score) {
+                    return Err("conflict: 体检结果已变化，请重新体检。".into());
+                }
+                let dir = installer::uking_home().join("score-receipts");
+                let percentile = airuntime::report_score(&dir, request, score)?;
+                Ok(serde_json::json!({"score":score,"percentile":percentile}))
             },
             None,
         ),
@@ -5800,7 +5837,7 @@ async fn check_update() -> installer::UpdateInfo {
 /// 应用内一键自升级：下新版 → 启动替换脚本 → 退出本进程让脚本覆盖并重启。
 /// 成功后本函数返回 Ok(())，前端收到后短暂提示，进程随即退出。
 #[tauri::command]
-async fn self_update(app: AppHandle, ack_terminal_count: Option<usize>) -> Result<(), String> {
+async fn self_update(app: AppHandle, ack_terminal_ids: Option<Vec<String>>) -> Result<(), String> {
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         installer::self_update(&move |phase: &str, percent: u8| {
@@ -5808,7 +5845,7 @@ async fn self_update(app: AppHandle, ack_terminal_count: Option<usize>) -> Resul
                 "uking:update_progress",
                 serde_json::json!({ "phase": phase, "percent": percent }),
             );
-        }, ack_terminal_count)
+        }, ack_terminal_ids)
     })
     .await
     .map_err(|e| format!("升级任务异常: {e}"))??;
@@ -5836,7 +5873,7 @@ async fn self_update(app: AppHandle, ack_terminal_count: Option<usize>) -> Resul
 ///
 /// 返回安装包路径给前端显示；随后 1.2s 本进程退出（安装程序要替换正在运行的 exe）。
 #[tauri::command]
-async fn reinstall_latest(app: AppHandle, ack_terminal_count: Option<usize>) -> Result<String, String> {
+async fn reinstall_latest(app: AppHandle, ack_terminal_ids: Option<Vec<String>>) -> Result<String, String> {
     #[cfg(windows)]
     {
         let app2 = app.clone();
@@ -5852,14 +5889,7 @@ async fn reinstall_latest(app: AppHandle, ack_terminal_count: Option<usize>) -> 
             })?;
             // 下载完成到拉起安装器之间再验一次：覆盖安装同样会令当前 PTY 随进程退出。
             // 不论调用方是否来自新版确认弹窗，都必须能读会话表；锁中毒时保护性中止。
-            let current = term::term_active_count_checked()?;
-            if let Some(ack) = ack_terminal_count.filter(|ack| current > *ack) {
-                // 本次尚未写快照，不能拿中止路径删掉上次升级遗留的恢复卡。
-                return Err(format!(
-                    "升级期间新开了 {} 个终端，已中止以保护它们；请重新点击升级",
-                    current - ack
-                ));
-            }
+            installer::reject_new_terminal_sessions(ack_terminal_ids)?;
             let snapshot_written = term::snapshot_sessions(&installer::uking_home().join("term-snapshot.json"));
             if let Err(e) = installer::launch_installer(&p) {
                 if snapshot_written {
@@ -7121,7 +7151,7 @@ fn artifact_protocol(path: &str) -> tauri::http::Response<Vec<u8>> {
 /// ⚠️ 注意「注册表和心跳」是**每个 webview 各一份**，不是共用：`registry.ts` 的 `owned`
 /// 和 `main.tsx` 的保活 `setInterval` 都是模块级单例，而两个 webview 是两个独立 JS realm，
 /// 各自登记各自报平安。后端 `term_ping(alive)` 只续命列表里命中的会话、不碰别的，
-/// 所以两个窗口互不误杀；关掉小窗 = 它那份心跳停 = 它名下的会话按 HEARTBEAT_TIMEOUT 老化回收。
+/// 所以两个窗口互不误杀；小窗销毁时只回收本窗口所有的终端。
 /// 走自定义协议的话它就成了「小程序」，命令一个都调不到。
 ///
 /// 每个 (工作目录, 起手命令) 一个窗口——同参数再点就顶到前面不重复跑；不同工具（不同 cmd）
@@ -7157,21 +7187,8 @@ async fn open_terminal_window(app: AppHandle, cwd: Option<String>, cmd: Option<S
         let _ = w.set_focus();
         return Ok("focused");
     }
-    let enc = |s: &str| {
-        s.bytes()
-            .map(|b| match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-                _ => format!("%{b:02X}"),
-            })
-            .collect::<String>()
-    };
-    let mut url = format!("index.html?pane=terminal&cwd={}", enc(&dir));
-    if let Some(id) = lesson_id {
-        url.push_str(&format!("&lesson={}", enc(&id)));
-    }
-    if let Some(c) = cmd.as_deref().filter(|c| !c.trim().is_empty()) {
-        url.push_str(&format!("&cmd={}", enc(c)));
-    }
+    term::windows::register(&label, dir.clone(), cmd, lesson_id)?;
+    let url = "index.html?pane=terminal".to_string();
     let title = if dir.is_empty() {
         "U-CLI".to_string()
     } else {
@@ -7180,9 +7197,10 @@ async fn open_terminal_window(app: AppHandle, cwd: Option<String>, cmd: Option<S
     let builder = child_webview(&app, &label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(960.0, 640.0);
-    builder
-        .build()
-        .map_err(|e| format!("拉出终端窗口失败: {e}"))?;
+    if let Err(e) = builder.build() {
+        term::windows::forget(&label);
+        return Err(format!("拉出终端窗口失败: {e}"));
+    }
     Ok("opened")
 }
 
@@ -8774,6 +8792,9 @@ pub fn run() {
         // 关闭主窗口 = 缩回托盘，而不是退出（360 习惯）；
         // 子窗口（充值 / 浏览器面板）照常关闭，否则会被一并拦住。
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) && window.label().starts_with("uking-term-") {
+                term::windows::forget(window.label());
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if !cfg!(feature = "demo-uninstaller") && window.label() == "main"
                     && window.app_handle().tray_by_id("uking-tray").is_some()
@@ -8893,14 +8914,16 @@ pub fn run() {
             upgrade_cli_tool,
             open_recharge,
             term_open,
+            term::windows::term_window_plan,
+            term::windows::term_attach,
             term::term_open_external,
-            term::term_active_count,
+            term::term_active_ids,
             term::term_snapshot_pending,
             term::term_snapshot_consume,
-            term::term_write,
-            term::term_resize,
+            term::windows::term_write,
+            term::windows::term_resize,
             term::term_pty_info,
-            term::term_close,
+            term::windows::term_close,
             term::term_ping,
             term::wait_port,
             term::prepare_openclaw_home,
@@ -8910,13 +8933,16 @@ pub fn run() {
             tasks::rename_task,
             tasks::record_task_activity,
             tasks::remove_task,
+            chatstore::panel::panel_history_load,
+            chatstore::panel::panel_history_save,
             chatstore::chat_archive_append,
             chatstore::chat_archive_load,
-            chatstore::chat_archive_replace,
+            chatstore::chat_archive_snapshot,
+            chatstore::chat_archive_commit,
             chatstore::chat_archive_delete,
             chatstore::chat_archive_list,
             chatstore::chat_session_archive,
-            chatstore::chat_session_restore,
+            chat_session_restore,
             chatstore::chat_archived_list,
             chat_session_purge,
             tasks::reorder_tasks,

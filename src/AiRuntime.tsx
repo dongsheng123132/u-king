@@ -1,7 +1,7 @@
 // Windows 使用 ukrt，macOS 使用 macopt。体检、优化和复原均不依赖账号。
 import { askConfirm } from "./lib/confirm";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
@@ -13,7 +13,7 @@ import { ACTION, createTauriActionClient } from "./generated/action-client";
 // 使用数据面板（metrics.rs 的 GUI 投影）。同样是独立组件，删它只动本文件。
 import { MetricsPanel } from "./components/MetricsPanel";
 import { buildDoctorPrompt, type DoctorReport as Doctor } from "./airuntime/doctorPrompt";
-import { copyToClipboard } from "./lib/clipboard";
+import { APP_VERSION } from "./version";
 
 const callAction = createTauriActionClient(invoke, {
   command: "action_parity_call",
@@ -114,6 +114,10 @@ function fmtGb(mb: number): string {
 export function AiRuntime({ onToast, onGoSetup, onGoManage, onGoSkillPack, onAskAI }: { onToast?: (msg: string) => void; onGoSetup?: () => void; onGoManage?: () => void; onGoSkillPack?: () => void; onAskAI?: (prompt: string) => void }) {
   const { t } = useI18n();
   const [report, setReport] = useState<Doctor | null>(null);
+  const [before, setBefore] = useState<number | null>(null);
+  const [rank, setRank] = useState<{ report: Doctor; value: number | null }>();
+  const ranking = useRef(false);
+  const checkId = useRef(0);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [lastLog, setLastLog] = useState<string>("");
@@ -128,25 +132,50 @@ export function AiRuntime({ onToast, onGoSetup, onGoManage, onGoSkillPack, onAsk
   const isMac = report?.tool === "macopt";
 
   const doctor = useCallback(async (): Promise<Doctor | null> => {
+    const id = ++checkId.current;
+    setBefore(null);
+    setRank(undefined);
     setBusy((b) => b ?? "doctor");
     try {
       const raw = await invoke<string>("airuntime_doctor");
+      if (id !== checkId.current) return null;
       const d = JSON.parse(raw) as Doctor;
       if (!Array.isArray(d?.checks)) throw new Error(t("体检报告无效"));
       setReport(d);
       setErr(null);
       return d;
     } catch (e) {
-      setErr(String(e));
+      if (id === checkId.current) setErr(String(e));
       return null;
     } finally {
-      setBusy((b) => (b === "doctor" ? null : b));
+      if (id === checkId.current) setBusy((b) => (b === "doctor" ? null : b));
     }
   }, [t]);
 
   useEffect(() => {
     void doctor();
+    return () => { checkId.current++; };
   }, [doctor]);
+
+  const compareScore = async () => {
+    if (!report || busy || ranking.current) return;
+    ranking.current = true;
+    const id = checkId.current;
+    setBusy("rank");
+    try {
+      if (!await askConfirm(t("本次仅发送分数（{score}）、U-King 版本（{version}）和系统类型，向 U-King 查询排名。是否继续？",
+        { score: report.score, version: APP_VERSION })) || id !== checkId.current) return;
+      const request_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
+      const r = await callAction(ACTION.RUNTIME_OPTIMIZER_RANK, { score: report.score, request_id }, {confirmed:true});
+      const p = r.ok && r.result.score === report.score ? r.result.percentile : null;
+      setRank({ report, value: typeof p === "number" && p >= 0 && p <= 100 ? p : null });
+    } catch {
+      setRank({ report, value: null });
+    } finally {
+      ranking.current = false;
+      setBusy(null);
+    }
+  };
 
   // 云端「AI 工具最新提示」：只读探针命中的才返回；网络失败静默（回落内嵌兜底），不影响体检。
   useEffect(() => {
@@ -184,6 +213,7 @@ export function AiRuntime({ onToast, onGoSetup, onGoManage, onGoSkillPack, onAsk
       onToast?.(t("复查失败，请重新体检。"));
       return;
     }
+    setBefore(report?.score ?? null);
     const remaining = after.checks.filter(c => c.status === "warn" || c.status === "fail").length;
     onToast?.(remaining ? t("复查完成，仍有 {n} 项可优化。", { n: remaining }) : t("未发现待优化项"));
   };
@@ -262,11 +292,8 @@ export function AiRuntime({ onToast, onGoSetup, onGoManage, onGoSkillPack, onAsk
     setBusy("ask-ai");
     try {
       const prompt = buildDoctorPrompt(report);
-      const copied = await copyToClipboard(prompt);
       onAskAI?.(prompt);
-      onToast?.(copied
-        ? t("已复制体检结果和提示词，正在打开 AI 工作台")
-        : t("剪贴板复制失败，体检结果仍已交给 AI 工作台"));
+      onToast?.(t("已生成体检草稿，核对后再发送。"));
     } finally {
       setBusy(null);
     }
@@ -318,6 +345,8 @@ export function AiRuntime({ onToast, onGoSetup, onGoManage, onGoSkillPack, onAsk
     .sort((a, b) => Number(b.status === "fail") - Number(a.status === "fail"));
   const passes = report.checks.filter((c) => c.status === "pass");
   const infos = report.checks.filter((c) => c.status === "info");
+  const score = Number.isInteger(report.score) && report.score >= 0 && report.score <= 100 ? report.score : null;
+  const currentRank = rank?.report === report ? rank : undefined;
   const nToken = misses.filter((c) => GAINS[c.id]?.tag === "省Token").length;
   const nCrash = misses.filter((c) => GAINS[c.id]?.tag === "防翻车").length;
 
@@ -325,14 +354,39 @@ export function AiRuntime({ onToast, onGoSetup, onGoManage, onGoSkillPack, onAsk
     <div className="p-6 max-w-3xl space-y-4 overflow-y-auto h-full text-ink-0">
       {err && <div role="alert" className="text-xs text-danger-400 break-all">{err}</div>}
       {/* ===== 主仪表盘 ===== */}
-      <div className="rounded-xl border border-white/[0.08] bg-bg-2 shadow-card p-5 flex items-center gap-6">
-        <div className="flex-1 min-w-0">
+      <div className="rounded-xl border border-white/[0.08] bg-bg-2 shadow-card p-5 flex flex-wrap items-center gap-5">
+        {score !== null && <div role="meter" aria-label={t("AI 战斗力")} aria-valuenow={score} aria-valuemin={0} aria-valuemax={100}
+          className="relative flex h-28 w-28 shrink-0 items-center justify-center">
+          <svg aria-hidden="true" viewBox="0 0 112 112" className="absolute inset-0 h-full w-full -rotate-90">
+            <circle cx="56" cy="56" r="50" fill="none" stroke="currentColor" strokeWidth="8" className="text-ink-5/20"/>
+            <circle cx="56" cy="56" r="50" fill="none" stroke="currentColor" strokeWidth="8" strokeLinecap="round" pathLength="100"
+              strokeDasharray={score + " 100"} className={score === 0 ? "hidden" : score >= 90 ? "text-success-600" : "text-accent"} />
+          </svg>
+          <div className="text-center"><strong className="text-[32px] leading-tight tabular-nums">{score}</strong>
+            <div className="text-[11px] text-ink-3">{t("AI 战斗力")}</div>
+          </div>
+        </div>}
+        <div className="flex-1 min-w-[min(240px,100%)]">
           <div className="flex items-center gap-2 flex-wrap">
             <div className="text-[16px] font-semibold text-ink-0">{t("AI 优化大师")}</div>
+            {score !== null && before !== null && <span className="text-xs font-medium tabular-nums text-accent">
+              {t("优化前后")} {before} → {score}
+            </span>}
           </div>
           <div className="text-[12px] text-ink-3 mt-1">
             {t("已达标 ")}<b className="text-ink-0">{passes.length}</b>{t(" 项 · 可优化 ")}<b className="text-ink-0">{misses.length}</b>{t(" 项")}
           </div>
+          {score !== null && !err && <div className="mt-2 flex flex-wrap items-center gap-2 text-xs" role="status">
+            {currentRank?.value != null ? <span data-testid="optimizer-rank" className="rounded-lg bg-accent/10 px-2 py-1 font-semibold text-accent">
+              {t("超过 {n}% 的参评成绩", { n: currentRank.value })}
+            </span> : <>
+              <button data-action-id={ACTION.RUNTIME_OPTIMIZER_RANK} disabled={!!busy}
+                className="font-semibold text-accent hover:underline disabled:opacity-50" onClick={compareScore}>
+                {busy === "rank" ? t("查询排名中…") : t("查看排名")}
+              </button>
+              <span className="text-ink-3">{currentRank ? t("未取得排名，保留本机分数。") : t("满分 100，确认后才报分")}</span>
+            </>}
+          </div>}
           {(nToken > 0 || nCrash > 0) && (
             <div className="flex items-center gap-1.5 mt-2 flex-wrap">
               {nToken > 0 && (
@@ -358,7 +412,7 @@ export function AiRuntime({ onToast, onGoSetup, onGoManage, onGoSkillPack, onAsk
             <button
               className="px-3.5 py-2 rounded-lg border border-accent/35 bg-accent/[0.07] text-[12px] font-medium text-accent hover:bg-accent/[0.14] disabled:opacity-40 transition-colors"
               disabled={busy !== null || !onAskAI}
-              title={t("复制体检结果和提示词，并打开 AI 工作台自动发送")}
+              title={t("在工作台打开体检草稿，核对后再发送")}
               onClick={() => void askAI()}
             >
               {t("让 AI 给优化建议")}

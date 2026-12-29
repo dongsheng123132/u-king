@@ -17,6 +17,8 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { registerDropZone, pathsToText } from "../../lib/fileDrop";
+import { usePasteReview } from "./PasteReview";
+import { holdTerminal, isSessionClosing } from "../sessionSaveBus";
 import { claimSession, releaseSession } from "./registry";
 import { registerFileLinks } from "./fileLinks";
 import { anchorImeToCursor } from "./imeAnchor";
@@ -149,6 +151,9 @@ function subscribeTermTheme(fn: () => void): () => void {
 }
 
 type TermSession = {
+  release?: () => void;
+  attachId?: string;
+  launchTicket?: string;
   key: number;
   title: string;
   term: XTerm;
@@ -194,7 +199,7 @@ export type RunOutcome =
   | { ok: false; reason: "no_host" | "pty_failed"; detail?: string };
 
 /** 升级快照的一条可重开记录；它描述的是新 PTY 的启动条件，不是旧会话的复活。 */
-export type TermRestore = { cwd: string | null; cmd: string | null; tool: string | null; restoreKey?: number };
+export type TermRestore = { lesson?: string; cwd: string | null; cmd: string | null; tool: string | null; restoreKey?: number; attachId?: string; launchTicket?: string };
 
 /** 在终端里右键某个文件路径时弹的菜单（坐标是视口坐标，调用方 fixed 定位）。 */
 export type TermFileMenu = {
@@ -288,21 +293,18 @@ function disposeTerm(s: TermSession) {
 
 function closeBackend(s: TermSession) {
   s.input.close();
-  if (s.sessionId) {
-    releaseSession(s.sessionId); // 心跳不再上报它 —— 万一 term_close 没送到，后端也会自己收尸
-    invoke("term_close", { sessionId: s.sessionId }).catch(() => {});
-    s.sessionId = null;
-    return;
-  }
-  const pending = s.pending;
-  if (pending) {
-    void pending.then((sid) => {
-      if (sid) {
-        releaseSession(sid);
-        invoke("term_close", { sessionId: sid }).catch(() => {});
-      }
-    });
-  }
+  const release = s.release;
+  const close = async (sid: string | null) => {
+    if (sid) {
+      releaseSession(sid);
+      await invoke("term_close", { sessionId: sid }).catch(() => {});
+    }
+    release?.();
+  };
+  if (s.sessionId) void close(s.sessionId);
+  else if (s.pending) void s.pending.then(close, () => release?.());
+  else release?.();
+  s.sessionId = null;
 }
 
 /**
@@ -564,7 +566,7 @@ export type TermGroup = {
   /** 宿主容器 ref —— 调用方挂到面板/抽屉的终端区 */
   hostRef: React.RefObject<HTMLDivElement | null>;
   /** `dead` = 对面进程已退出，调用方据此把标签置灰并显示「重开」 */
-  tabs: { key: number; title: string; dead: boolean }[];
+  tabs: { key: number; title: string; dead: boolean; lesson?: string }[];
   activeKey: number | null;
   setActiveKey: (k: number) => void;
   newTerm: () => TermSession | undefined;
@@ -579,6 +581,8 @@ export type TermGroup = {
   runInNew: (cmd: string) => Promise<RunOutcome>;
   /** 往当前激活终端（没有则新建）**写入文本但不回车** —— 拖文件进来贴路径用 */
   writeToActive: (text: string) => Promise<RunOutcome>;
+  preview: ReturnType<typeof usePasteReview>["preview"];
+  previewText: (text: string) => void;
   /**
    * 移动当前终端的显示视口，不向 PTY 写任何按键。
    * Codex 等 TUI 自己会使用 ↑/↓（输入历史、选择菜单），所以宿主不能劫持它们翻回滚。
@@ -656,17 +660,15 @@ export function preserveCodexScrollback(cmd: string): string {
 /**
  * @param open  group 是否可见（抽屉展开 / 任务激活）。用于 fit + 懒建首个终端。
  * @param cwd   终端工作目录（任务文件夹）；undefined → 后端回落 home。
- * @param pendingCmd 待运行命令（点工具「打开终端」塞进来）；运行后调 onConsumedCmd 清空。
  */
 export function useTermGroup(opts: {
+  ownerSession?: string;
   open: boolean;
   cwd?: string;
   /** 给本 group 的 PTY 打工具 tag（claude/openclaw…），终端快照（term_snapshot）据此识别 */
   tool?: string;
   /** 首个终端自动跑的启动命令（工具型会话用，如 "openclaw gateway run"）。过后端白名单。 */
   initialCmd?: string;
-  pendingCmd?: string | null;
-  onConsumedCmd?: () => void;
   /** 升级后的多终端重开队列；每条都在独立标签、各自的 cwd/tool 下启动。 */
   pendingRestores?: TermRestore[] | null;
   /** 有任一 PTY 未能创建时保留仅失败项；用户重试不会重复打开已成功终端。 */
@@ -676,7 +678,8 @@ export function useTermGroup(opts: {
    *  不传则不接管左键（链接仍会画出来，点了什么也不做）。 */
   onOpenFile?: (path: string) => void;
 }): TermGroup {
-  const { open, cwd, tool, initialCmd, pendingCmd, onConsumedCmd, pendingRestores, onRestoreFailed, onConsumedRestores, onOpenFile } = opts;
+  const { open, cwd, tool, initialCmd, pendingRestores, onRestoreFailed, onConsumedRestores, onOpenFile } = opts;
+  const owner = opts.ownerSession;
   const hostRef = useRef<HTMLDivElement>(null);
   const sessionsRef = useRef<TermSession[]>([]);
   const seqRef = useRef(0); // 实例内序号，不共用模块全局
@@ -693,7 +696,7 @@ export function useTermGroup(opts: {
   const [fileMenu, setFileMenu] = useState<TermFileMenu | null>(null);
   // 当前终端里跑着哪个英文 TUI（用于中文小抄）。按「敲下去的命令」认，见 tuiOf。
   const [activeTui, setActiveTui] = useState<string | null>(null);
-  const [tabs, setTabs] = useState<{ key: number; title: string; dead: boolean }[]>([]);
+  const [tabs, setTabs] = useState<{ key: number; title: string; dead: boolean; lesson?: string }[]>([]);
   const [activeKey, setActiveKey] = useState<number | null>(null);
   const activeKeyRef = useRef<number | null>(null);
   activeKeyRef.current = activeKey;
@@ -737,11 +740,17 @@ export function useTermGroup(opts: {
   // 并发安全：`term_open` 是 async，只判 `s.sessionId` 挡不住竞态 —— 第二个调用者在第一个
   // await 返回前进来时 sessionId 还是 null，就会给**同一个 xterm 开出第二个 PTY**：两个 shell
   // 的输出都写进同一块屏幕（提示符、回显全是双份），且先开的那个 sessionId 被覆盖后永远
-  // 关不掉，成了泄漏的僵尸进程。触发路径现成的：open effect 建终端的同时 pendingCmd effect
-  // 也在跑，或者用户连点两下工具按钮。改成共用同一个在飞的 promise。
+  // 关不掉。首次打开和用户点击共用在途请求。
   const ensurePty = useCallback(async (s: TermSession): Promise<string | null> => {
+    if (s.closed || s.dead) return null;
     if (s.sessionId) return s.sessionId;
     if (s.pending) return s.pending;
+    if (owner && !s.release) {
+      const release = holdTerminal(owner);
+      if (!release) return null;
+      s.release = release;
+    }
+    const lease = s.release;
     s.pending = (async () => {
       let firstOutput = true;
       const toolName = s.initialCmd?.split(/\s+/)[0];
@@ -753,7 +762,7 @@ export function useTermGroup(opts: {
         const onData = new Channel<number[]>();
         onData.onmessage = (bytes) => {
           // 标签已关 → xterm 已 dispose，后端的收尾帧再往里写会抛（Channel 回调里抛 = 无人接）
-          if (s.closed) return;
+          if (s.closed || s.dead || lease !== s.release) return;
           if (firstOutput && bytes.length > 0) {
             firstOutput = false;
             clearTimeout(slowStart);
@@ -766,10 +775,12 @@ export function useTermGroup(opts: {
             clearTimeout(slowStart);
             firstOutput = false;
             s.dead = true;
+            lease?.();
+            s.release = undefined;
             s.input.disconnect();
             if (s.sessionId) releaseSession(s.sessionId); // 对面进程已退，别再给它报平安
             s.sessionId = null;
-            setTabs((t) => t.map((x) => (x.key === s.key ? { ...x, dead: true } : x)));
+            setTabs((t) => t.map((x) => (x.key === s.key ? { ...x, dead: true, lesson: undefined } : x)));
             return;
           }
           // 回调发生在这块字节被 xterm 解析之后。Windows WebView2 的 DOM 局部重画偶尔会
@@ -779,7 +790,10 @@ export function useTermGroup(opts: {
         // 每个标签都带自己的初始命令；普通 group 仍只会给首个标签拿到默认 initialCmd。
         const initCmd = s.initialCmd ?? null;
         if (initCmd) setActiveTui(tuiOf(initCmd));
-        const sid = await invoke<string>("term_open", {
+        const sid = s.attachId
+          ? await invoke<string>("term_attach", { sessionId: s.attachId, onData })
+          : await invoke<string>("term_open", {
+          launchTicket: s.launchTicket,
           cols: s.term.cols || 80,
           rows: s.term.rows || 24,
           onData,
@@ -788,13 +802,21 @@ export function useTermGroup(opts: {
           tool: s.tool ?? toolRef.current ?? null,
         });
         // 仅在 PTY 确认建成后才消费重放命令。失败/超时后的复用标签仍要能带原命令重试。
+        if (s.attachId && !s.closed && firstOutput) s.term.writeln(translate("已接回原终端，等待新输出。"));
+        s.attachId = undefined;
+        s.launchTicket = undefined;
         s.initialCmd = null;
+        if (s.closed) return sid; // closeBackend is already waiting for this result
+        if (s.dead) return null; // EOF arrived before the invoke response
         s.sessionId = sid;
         s.input.connect(sid);
         claimSession(sid); // 登记归属：心跳靠它告诉后端「这个会话还有人用」
         return sid;
       } catch (e) {
         clearTimeout(slowStart);
+        lease?.();
+        s.release = undefined;
+        if (s.closed) return null;
         s.input.clear();
         s.lastError = String(e);
         s.term.writeln(`\x1b[31m打开终端失败: ${String(e)}\x1b[0m`);
@@ -805,10 +827,11 @@ export function useTermGroup(opts: {
       }
     })();
     return s.pending;
-  }, []);
+  }, [owner]);
 
   // 新建一个终端标签
   const newTerm = useCallback((restore?: TermRestore): TermSession | undefined => {
+    if (owner && isSessionClosing(owner)) return;
     const host = hostRef.current;
     if (!host) return;
     const key = ++seqRef.current;
@@ -880,7 +903,7 @@ export function useTermGroup(opts: {
       ? initialCmdRef.current
       : null;
     if (firstInitialCmd) initialFiredRef.current = true;
-    const rawLaunchCmd = restore?.cmd ?? firstInitialCmd;
+    const rawLaunchCmd = restore ? (restore.launchTicket ? restore.cmd : null) : firstInitialCmd;
     const launchCmd = rawLaunchCmd ? preserveCodexScrollback(rawLaunchCmd) : null;
     s = {
       key,
@@ -899,6 +922,8 @@ export function useTermGroup(opts: {
       tool: restore?.tool ?? toolRef.current ?? null,
       initialCmd: launchCmd,
       restartCmd: launchCmd,
+      attachId: restore?.attachId,
+      launchTicket: restore?.launchTicket,
       restoreKey: restore?.restoreKey,
     };
     if (!shouldUseWebglRenderer()) {
@@ -944,16 +969,22 @@ export function useTermGroup(opts: {
       s.paintRepair?.afterWrite();
     });
 
+    if (owner) {
+      const release = holdTerminal(owner);
+      if (!release) { disposeTerm(s); el.remove(); return; }
+      s.release = release;
+    }
     sessionsRef.current.push(s);
-    setTabs((t) => [...t, { key, title: s.title, dead: false }]);
+    setTabs((t) => [...t, { key, title: s.title, dead: false, lesson: restore?.launchTicket ? restore.lesson : undefined }]);
     setActiveKey(key);
     setTimeout(() => {
+      if (s.closed || s.dead) return;
       try {
         fit.fit();
       } catch {
         /* ignore */
       }
-      ensurePty(s).then(() => pushSize(s));
+      if (!restore) void ensurePty(s).then(() => { if (!s.closed) pushSize(s); });
       term.focus();
     }, 50);
     return s;
@@ -1014,7 +1045,7 @@ export function useTermGroup(opts: {
   const restartTerm = useCallback(
     (key: number) => {
       const s = sessionsRef.current.find((x) => x.key === key);
-      if (!s || !s.dead || s.closed) return;
+      if (!s || !s.dead || s.closed || s.pending || (owner && isSessionClosing(owner))) return;
       s.dead = false;
       setTabs((t) => t.map((x) => (x.key === key ? { ...x, dead: false } : x)));
       s.term.reset();
@@ -1056,12 +1087,19 @@ export function useTermGroup(opts: {
   // 升级恢复：逐条新建标签而非把命令灌进同一个 shell，保证 cwd/tool 不串。
   // 全批共享 60s 总超时；超时和拒绝都只留下失败项。重试会复用同 restoreKey 的 xterm/在飞 promise，
   // 因而不会把已成功项（也不会把尚未返回的同一请求）再开一遍。
-  const consumedRestoresRef = useRef<TermRestore[] | null>(null);
+  const consumedRestoresRef = useRef<{ batch: TermRestore[] } | null>(null);
+  const callbacks = useRef({ onRestoreFailed, onConsumedRestores });
+  callbacks.current = { onRestoreFailed, onConsumedRestores };
+  useEffect(() => () => { consumedRestoresRef.current = null; }, []);
   useEffect(() => {
-    if (!open || !pendingRestores?.length || consumedRestoresRef.current === pendingRestores) return;
-    consumedRestoresRef.current = pendingRestores;
-    let cancelled = false;
+    if (!open || !pendingRestores?.length || consumedRestoresRef.current?.batch === pendingRestores) return;
+    const run = { batch: pendingRestores };
+    consumedRestoresRef.current = run;
     void (async () => {
+      // React may mount, clean up and mount again within one turn. Do not
+      // allocate a PTY for the discarded mount or consume its launch ticket.
+      await Promise.resolve();
+      if (consumedRestoresRef.current !== run) return;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       const timedOut = new Promise<never>((_, reject) => {
         timeoutId = setTimeout(() => reject(new Error("恢复终端超时")), 60_000);
@@ -1081,29 +1119,26 @@ export function useTermGroup(opts: {
         ),
       );
       if (timeoutId !== undefined) clearTimeout(timeoutId);
-      if (cancelled) return;
+      if (consumedRestoresRef.current !== run) return;
       const failed = restored.filter((_, index) => results[index].status !== "fulfilled").map(({ restore }) => restore);
       if (failed.length > 0) {
-        onRestoreFailed?.(failed);
+        callbacks.current.onRestoreFailed?.(failed);
         return;
       }
-      onConsumedRestores?.();
+      callbacks.current.onConsumedRestores?.();
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, [open, pendingRestores, newTerm, ensurePty, onRestoreFailed, onConsumedRestores]);
+  }, [open, pendingRestores, newTerm, ensurePty]);
 
   /**
    * 「找终端（没有则新建）→ 建 PTY → 往里写」这套逻辑被 `runInActive` / `runInNew` /
-   * 待运行命令 effect 共用三份，抽成一个 helper —— 调用方只需决定「用哪个终端」。
+   * writeToActive 共用，抽成一个 helper —— 调用方只需决定「用哪个终端」。
    * `send` 决定写进去之后要不要回车（`writeToActive` 只贴文本，不回车、不切 activeTui）。
    */
   const runCmdInSession = useCallback(
     async (s: TermSession | undefined, cmd: string, opts?: { asCommand?: boolean }): Promise<RunOutcome> => {
       if (!s) return { ok: false, reason: "no_host" };
       const sid = await ensurePty(s);
-      if (!sid) return { ok: false, reason: "pty_failed", detail: s.lastError };
+      if (!sid || s.closed || s.dead || s.sessionId !== sid) return { ok: false, reason: "pty_failed", detail: s.lastError };
       if (opts?.asCommand === false) {
         // 程序化「贴进终端」也必须走 xterm 的 paste：它会统一换行、按当前 TUI 的
         // bracketed-paste 模式加边界，并经唯一的 onData → FIFO 进入 PTY。直接 input.push
@@ -1159,21 +1194,6 @@ export function useTermGroup(opts: {
     [newTerm, runCmdInSession],
   );
 
-  // 待运行命令：在当前（或新建）终端里跑。复用 runInActive，避免重复一份
-  // 「找终端 → 建 PTY → 写命令」的判断逻辑。
-  useEffect(() => {
-    if (!open || !pendingCmd) return;
-    let cancelled = false;
-    void runInActive(pendingCmd).then((r) => {
-      if (cancelled || !r.ok) return;
-      onConsumedCmd?.();
-    });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, pendingCmd]);
-
   // 只滚 xterm 的 viewport，不把控制字符送给正在运行的 Codex CLI。
   // `scrollToBottom` 比反复向下滚可靠：新输出或窗口尺寸变化后仍可精确回到实时位置。
   const scrollActive = useCallback((lines: number) => {
@@ -1219,11 +1239,28 @@ export function useTermGroup(opts: {
   writeRef.current = writeToActive;
   // 图片/超长文本会先异步落盘；完成时用户可能已经切到另一个标签。把触发 paste
   // 时命中的 session 固定下来，绝不悄悄把路径送给「现在恰好激活」的另一个任务。
-  const writePasteRef = useRef((s: TermSession | undefined, text: string) =>
-    s && !s.closed ? runCmdInSession(s, text, { asCommand: false }) : writeRef.current(text),
-  );
-  writePasteRef.current = (s, text) =>
-    s && !s.closed ? runCmdInSession(s, text, { asCommand: false }) : writeRef.current(text);
+  const { review, preview } = usePasteReview();
+  const reviewFor = useCallback((s: TermSession, text: string) => {
+    const id = s.sessionId;
+    const input = s.input;
+    review({ text: text.replace(/\r\n?/g, "\n"), title:s.title, submit: edited => {
+      if (s.closed || s.dead || s.input !== input || s.key !== activeKeyRef.current ||
+          !s.sessionId || (id && id !== s.sessionId)) return false;
+      s.term.paste(edited);
+      s.term.focus();
+      return true;
+    }});
+  }, [review]);
+  const previewText = useCallback((text: string) => {
+    const s = sessionsRef.current.find(x => x.key === activeKeyRef.current) ?? sessionsRef.current[0] ?? newTerm();
+    if (s) reviewFor(s, text);
+  }, [newTerm, reviewFor]);
+  const writePasteRef = useRef<(s: TermSession | undefined, text: string) => void>(() => {});
+  writePasteRef.current = (s, text) => {
+    if (!s || s.closed || s.dead) return;
+    if (/[\x00-\x1f\x7f-\x9f]/.test(text)) reviewFor(s, text);
+    else void runCmdInSession(s, text, { asCommand: false });
+  };
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -1272,7 +1309,13 @@ export function useTermGroup(opts: {
       const text = dt.getData("text/plain");
       if (!text) return;
       const bytes = new TextEncoder().encode(text);
-      if (bytes.length <= PASTE_TO_FILE_BYTES) return;
+      if (bytes.length <= PASTE_TO_FILE_BYTES) {
+        if (!/[\x00-\x1f\x7f-\x9f]/.test(text)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        writePasteRef.current(targetSession, text);
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       void (async () => {
@@ -1321,6 +1364,7 @@ export function useTermGroup(opts: {
     runInActive,
     runInNew,
     writeToActive,
+    preview, previewText,
     scrollActive,
     dropOver,
     fileMenu,

@@ -3356,6 +3356,69 @@
     {
       "bindings": [
         {
+          "surface": "desktop",
+          "target": "tauri:command/action_run"
+        },
+        {
+          "surface": "cli",
+          "target": "cli:action run runtime.optimizer.rank --json --no-input"
+        },
+        {
+          "surface": "mcp",
+          "target": "mcp:tool/runtime_optimizer_rank"
+        }
+      ],
+      "description": "After explicit consent, report only the current score, U-King version and OS to the ranking service. Use a fresh 32-character lowercase hex request_id per consent. A repeated request never resubmits.",
+      "effects": {
+        "audit_required": true,
+        "class": "write",
+        "confirmation": "always",
+        "reversible": true,
+        "risk": "medium"
+      },
+      "execution": {
+        "cancellable": false,
+        "headless": true,
+        "idempotent": true,
+        "progress_events": false,
+        "timeout_ms": 75000
+      },
+      "id": "runtime.optimizer.rank",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_version": {
+            "description": "Optional. The state_version you read before deciding. Mismatch returns conflict instead of overwriting.",
+            "type": "string"
+          },
+          "request_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "score": {
+            "maximum": 100,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "score",
+          "request_id"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "required": [
+          "percentile",
+          "score"
+        ],
+        "type": "object"
+      },
+      "title": "Compare this optimizer score"
+    },
+    {
+      "bindings": [
+        {
           "surface": "cli",
           "target": "cli:action run runtime.optimizer.apply --json --no-input"
         },

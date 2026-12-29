@@ -104,10 +104,20 @@ impl Sandbox {
         // 保护的数据坏了（env 和目录我们在 Drop 里已经还原过），照常接手。
         let lock = SANDBOX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        let root = std::env::temp_dir().join(format!("uking-test-{tag}"));
-        // 上次跑崩留下的残渣先清掉，否则「上一轮的文件」会被这一轮读成事实。
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("建沙箱根目录失败");
+        // The mutex only protects one test process. Another worktree may
+        // be running the very same test, including its update helper.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = loop {
+            let run = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("uking-test-{tag}-{}-{run}", std::process::id());
+            let candidate = std::env::temp_dir().join(name);
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("建沙箱根目录失败: {e}"),
+            }
+        };
         for d in dirs {
             std::fs::create_dir_all(root.join(d)).expect("建沙箱子目录失败");
         }
@@ -141,6 +151,15 @@ impl Drop for Sandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_tag_does_not_reuse_a_previous_directory() {
+        let root = with_sandbox("isolated-run", &[], Path::to_owned);
+        with_sandbox("isolated-run", &[], |next| {
+            assert_ne!(root, next);
+            assert!(!root.exists());
+        });
+    }
 
     /// 沙箱自己也得可信：env 进得去、出得来，panic 也不许漏。
     ///

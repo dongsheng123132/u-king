@@ -197,31 +197,33 @@ console.log(`\n[retry] 「重试」只重挂这一块，不是 reload 整个 U-K
 }
 
 // 直接检查 JSX 祖先关系，避免把邻居的边界当成本页的保护。
-const app = ts.createSourceFile("App.tsx", readFileSync("src/App.tsx", "utf8"), ts.ScriptTarget.Latest);
-const chrome = new Map([["TitleBar", "titlebar"], ["Sidebar", "sidebar"], ["StatusLine", "statusline"]]);
-const pages = new Set([...chrome.keys(), "UWorkspace", "TerminalPage", "ToolAppView", "ToolHub", "DoctorCard", "Create", "Manager", "Wizard"]);
-const seen = new Set();
-let boundaries = 0;
-function visit(node, boundary) {
-  const tag = ts.isJsxElement(node) ? node.openingElement : ts.isJsxSelfClosingElement(node) ? node : null;
-  const name = tag?.tagName.getText(app);
-  if (name === "PanelBoundary") {
-    boundaries++;
-    boundary = tag;
+for (const file of ["src/App.tsx", "src/opencodex/Chat.tsx"]) {
+  const app = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest);
+  const chrome = new Map([["TitleBar", "titlebar"], ["Sidebar", "sidebar"], ["StatusLine", "statusline"]]);
+  const pages = new Set(file.endsWith("Chat.tsx") ? ["ChatPanel","TermPanel"] : [...chrome.keys(), "UWorkspace", "TerminalPage", "ToolAppView", "ToolHub", "DoctorCard", "Create", "Manager", "Wizard"]);
+  const seen = new Set();
+  let boundaries = 0;
+  function visit(node, boundary) {
+    const tag = ts.isJsxElement(node) ? node.openingElement : ts.isJsxSelfClosingElement(node) ? node : null;
+    const name = tag?.tagName.getText(app);
+    if (name === "PanelBoundary") {
+      boundaries++;
+      boundary = tag;
+    }
+    if (pages.has(name)) {
+      seen.add(name);
+      const prop = key => boundary?.attributes.properties.find(p => p.name?.text === key)?.initializer?.text;
+      if (!boundary) fails.push(`<${name}> 缺少 PanelBoundary`);
+      else if (chrome.has(name) && (prop("name") !== chrome.get(name) || prop("variant") !== "chrome"))
+        fails.push(`<${name}> 需要独立的常驻栏边界`);
+    }
+    ts.forEachChild(node, child => visit(child, boundary));
   }
-  if (pages.has(name)) {
-    seen.add(name);
-    const prop = key => boundary?.attributes.properties.find(p => p.name?.text === key)?.initializer?.text;
-    if (!boundary) fails.push(`<${name}> 缺少 PanelBoundary`);
-    else if (chrome.has(name) && (prop("name") !== chrome.get(name) || prop("variant") !== "chrome"))
-      fails.push(`<${name}> 需要独立的常驻栏边界`);
-  }
-  ts.forEachChild(node, child => visit(child, boundary));
+  visit(app);
+  for (const name of pages) if (!seen.has(name)) fails.push(`请核对 ${file} 的 <${name}> 挂载点`);
+  if (boundaries < (file.endsWith("Chat.tsx") ? 2 : 7)) fails.push(`${file} 的 PanelBoundary 仅剩 ${boundaries} 处`);
+  console.log(`[静态] ${file} 检查了 ${seen.size} 个页面与常驻栏，${boundaries} 处边界`);
 }
-visit(app);
-for (const name of pages) if (!seen.has(name)) fails.push(`请核对 App.tsx 的 <${name}> 挂载点`);
-if (boundaries < 7) fails.push(`App.tsx 的 PanelBoundary 仅剩 ${boundaries} 处`);
-console.log(`[静态] 检查了 ${seen.size} 个页面与常驻栏，${boundaries} 处边界`);
 
 await browser.close();
 if (fails.length) {

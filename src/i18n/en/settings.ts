@@ -1,7 +1,11 @@
 /** 英文覆盖字典 · AI 设置 / 驱动 UI（Manager + components/*）。key = 中文原文，value = English。 */
 export const settings: Record<string, string> = {
   "试连会请求模型回复，可能计费。": "Testing requests a model reply and may incur charges.",
-  "工具状态、本地模型与 Codex 路由": "Tool status, local models and Codex routing",
+  "工具状态与 Codex 路由": "Tool status and Codex routing",
+  "使用本机的 Ollama 或 llama.cpp": "Use Ollama or llama.cpp on this computer",
+  "浏览 Ollama 模型库": "Browse Ollama models",
+  "在浏览器中选择模型。下载后回到这里重新检测。": "Choose a model in your browser. After downloading, check again here.",
+  "请在浏览器打开 https://ollama.com/library": "Visit https://ollama.com/library in your browser.",
   "试连（可能计费）": "Test (may incur charges)",
   "测试连通会向所选模型发送一次请求，可能计费。": "A connection test sends one request to the selected model. Charges may apply.",
   // ---- Manager：设置页底部技术支持行（2026-10-21 从侧栏页脚搬来）----

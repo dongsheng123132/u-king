@@ -16,6 +16,16 @@ const recovery = (page) => page.getByTestId("turn-recovery");
 
 async function open(engine, options = {}, page) {
   page ??= await browser.newPage({ viewport: { width: 1080, height: 730 }, serviceWorkers: "block" });
+  const files = new Map(Object.entries(options.files ?? {}));
+  let version = 0;
+  await page.exposeFunction("readPanel", taskId => files.get(taskId) ?? null);
+  await page.exposeFunction("writePanel", ({taskId, raw, expectedRevision}) => {
+    if ((files.get(taskId)?.revision ?? null) !== expectedRevision) throw Error("stale revision");
+    if (files.get(taskId)?.raw === raw) return expectedRevision;
+    const revision = (++version).toString(16).padStart(64, "0");
+    files.set(taskId, { raw, revision });
+    return revision;
+  });
   page.setDefaultTimeout(10000);
   page.on("pageerror", (e) => errors.push(e.message));
   await page.route("**/*", (route) => {
@@ -24,16 +34,28 @@ async function open(engine, options = {}, page) {
     if (url.hostname !== "fixture.invalid" || !file.startsWith(dist + path.sep)) return route.abort();
     return route.fulfill({ path: file });
   });
-  await page.addInitScript(({ engine, missing, broken, archive, hasUpdate }) => {
+  await page.addInitScript(({ engine, missing, broken, archive, nativeLegacy, repair, group, hasUpdate, blockMigration, quota }) => {
     const task = { id: "demo", name: "demo", dir: "D:/demo", tool: engine, order: 1,
       status: "idle", kind: "tool", last_opened_at: Date.now(), created_at: Date.now() };
     localStorage.setItem("uking.lang", "zh");
     if (!localStorage.getItem("fixture.started")) {
       localStorage.setItem("fixture.started", "1");
       localStorage.setItem("uking.lastChatEngine.demo", engine);
+      if (repair) localStorage.setItem("uking.maint.sessions",JSON.stringify([{id:"maint-old",title:"old demo"}]));
+      if (repair) sessionStorage.setItem("uking.repair-draft.demo", repair);
       if (broken) localStorage.setItem("uking.chatpanel.demo-" + engine, broken);
+      if (nativeLegacy) localStorage.setItem("uking.chat.demo",nativeLegacy);
       if (archive) localStorage.setItem("fixture.archive", archive);
+      if (quota) {
+        localStorage.setItem("uking.chatpanel.model.claude", "demo");
+        localStorage.setItem("uking.chatpanel.other-codex", "[]");
+        const part = "中".repeat(100000);
+        try { for (let i = 0; i < 60; i++) localStorage.setItem("filler" + i, part); }
+        catch (e) { if (e.name === "QuotaExceededError") window.quotaReached = true; }
+      }
+      window.blockPanel = blockMigration;
     }
+    window.savedPanels = {};
     window.turns = [];
     window.queries = [];
     window.acks = [];
@@ -50,7 +72,32 @@ async function open(engine, options = {}, page) {
       convertFileSrc: () => window.badImage ? "data:,broken"
         : "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", transformCallback: () => 1, plugins: {},
       invoke: async (cmd, args) => {
+        if (window.ptyEvent && ["term_window_plan", "term_attach", "term_open"].includes(cmd)) {
+          const result = await window.ptyEvent(cmd, cmd === "term_open" ? [args.launchTicket,args.initialCmd] : args?.sessionId);
+          if (cmd !== "term_window_plan") window.connected = true;
+          return result;
+        }
         switch (cmd) {
+          case "term_write":
+            (window.typed ??= []).push(args.data);
+            return;
+          case "term_open":
+            (window.safety ??= []).push(["term_open",args.initialCmd ?? null]);
+            return new Promise(resolve => { window.releaseOpen = () => resolve("mock"); });
+          case "chat_session_archive": case "remove_task": case "term_close":
+            window.safety?.push([cmd,args.sessionId ?? args.id]);
+            return;
+          case "panel_history_load": {
+            const file = await window.readPanel(args.taskId);
+            window.savedPanels[args.taskId] = file?.raw;
+            return file;
+          }
+          case "panel_history_save":
+            if (window.blockPanel) { window.denied++; throw Error("disk full"); }
+            if (window.holdPanel) await new Promise(resolve => { window.releasePanel = resolve; });
+            const revision = await window.writePanel(args);
+            window.savedPanels[args.taskId] = args.raw;
+            return revision;
           case "agent_turn_receipt":
             window.queries.push(args);
             if (localStorage.getItem("fixture.hold")) return new Promise(resolve => { window.releaseReceipt = resolve; });
@@ -73,7 +120,7 @@ async function open(engine, options = {}, page) {
           case "chat_send": case "claude_send": case "codex_send":
             await window.recordSend?.(args.messages);
             return new Promise((resolve) => window.turns.push({
-              cmd, task: args.taskId, id: args.turnId, text: args.prompt ?? args.messages.at(-1).content,
+              cmd, mode: args.approvalMode, workspace: args.workspace, task: args.taskId, id: args.turnId, text: args.prompt ?? args.messages.at(-1).content,
               push: (event) => args.onEvent.onmessage(event), release: resolve,
             }));
           case "chat_interrupt": case "claude_interrupt": case "codex_interrupt":
@@ -81,9 +128,14 @@ async function open(engine, options = {}, page) {
             window.stopTarget = { task: args.taskId, id: args.turnId };
             return;
           case "chat_archive_load":
+            if (args.sessionId === "maint-old") return [{type:"text",role:"assistant",content:"old response"}];
+            return [];
+          case "chat_archive_snapshot":
             window.archiveReads++;
-            return window.readArchive ? window.readArchive() : JSON.parse(localStorage.getItem("fixture.archive") || "[]");
-          case "chat_archive_replace": {
+            return { revision: String(window.archiveWrites).padStart(64,"0"),
+              items: window.readArchive ? await window.readArchive() : JSON.parse(localStorage.getItem("fixture.archive") || "[]") };
+          case "chat_archive_commit": {
+            if (args.expectedRevision !== String(window.archiveWrites).padStart(64,"0")) throw Error("stale");
             if (window.saveBlocked) throw new Error("demo save failed");
             const last = args.items.findLast((row) => row.role === "user");
             if (last?.gap?.status === "pending" && last.content === window.holdPending) {
@@ -100,9 +152,9 @@ async function open(engine, options = {}, page) {
             else localStorage.setItem("fixture.archive", JSON.stringify(args.items));
             window.archiveWrites++;
             window.lastQueued = args.items.find((row) => row.queued)?.queued;
-            return;
+            return String(window.archiveWrites).padStart(64,"0");
           }
-          case "list_tasks": return [task];
+          case "list_tasks": return group ? [task, {...task,id:"other",name:"other"}] : [task];
           case "get_env": return { platform: "windows", home_dir: "D:/demo", installed: true };
           case "list_tools": return [{ id: "claude", name: "Claude Code", installed: !missing, action: "cli" }];
           case "get_driver_status": return { active: { codex: "official" }, codex_provider: "official" };
@@ -136,6 +188,12 @@ async function send(page, text) {
   await editor(page).fill(text);
   await editor(page).press("Control+Enter");
   await page.waitForFunction((text) => window.turns.at(-1)?.text === text, text);
+  // The native call can precede React committing the running state. Do not
+  // mistake the previous turn's recovery card for this turn's result.
+  if (await page.evaluate(() => window.turns.at(-1)?.cmd !== "chat_send")) {
+    await page.getByTitle("停止这一轮").waitFor();
+    await recovery(page).waitFor({ state: "hidden" });
+  }
 }
 
 async function finish(page, events, status) {
@@ -207,6 +265,61 @@ async function checkPendingDispatch(accept) {
   await page.close();
 }
 
+async function checkPanelMigration() {
+  const old = JSON.stringify([
+    {kind:"text", role:"user", text:"demo imported"},
+    {kind:"tool", id:"demo", name:"Write", done:true, input:{content:"文".repeat(30000)}, output:"demo saved"},
+    {kind:"text", role:"assistant", text:"demo answer"},
+  ]);
+  const page = await open("claude", { broken: old, quota: true });
+  await page.getByText("demo imported", {exact:true}).waitFor();
+  await page.waitForFunction(() => !localStorage.getItem("uking.chatpanel.other-codex"));
+  assert.deepEqual(await page.evaluate(async () => [
+    window.quotaReached, localStorage.getItem("uking.chatpanel.demo-claude"),
+    localStorage.getItem("uking.chatpanel.model.claude"),
+    (await window.readPanel("other-codex")).raw, (await window.readPanel("demo-claude")).raw,
+  ]), [true, null, "demo", "[]", old]);
+  await page.evaluate(() => { window.holdPanel = true; });
+  await editor(page).fill("demo after migration");
+  await editor(page).press("Control+Enter");
+  await page.waitForFunction(() => !!window.releasePanel);
+  assert.equal(await page.evaluate(() => window.turns.length), 0);
+  await page.evaluate(() => { window.holdPanel = false; window.releasePanel(); });
+  await page.waitForFunction(() => window.turns.length === 1);
+  await finish(page, [{kind:"text", text:"demo complete"}], "ok");
+  await page.waitForFunction(() => window.acks.length === 1);
+  const rows = await page.evaluate(async () => JSON.parse((await window.readPanel("demo-claude")).raw));
+  assert.deepEqual(rows.slice(0,3), JSON.parse(old));
+  assert.equal(rows.at(-1).text, "demo complete");
+  await page.reload();
+  await page.getByTestId("resume-session").click();
+  await page.getByText("demo complete", {exact:true}).waitFor();
+  assert.equal(await page.getByText("demo imported", {exact:true}).count(), 1);
+  assert.equal(await page.evaluate(() => window.turns.length), 0);
+  await page.close();
+
+  const blocked = await open("codex", { broken: old, blockMigration: true });
+  await blocked.getByText(/无法读取或迁移对话/).waitFor();
+  assert.equal(await blocked.evaluate(() => localStorage.getItem("uking.chatpanel.demo-codex")), old);
+  await blocked.evaluate(() => { window.blockPanel = false; });
+  await blocked.getByRole("button", {name:"重新读取对话"}).click();
+  await blocked.getByText("demo imported", {exact:true}).waitFor();
+  assert.equal(await blocked.evaluate(() => localStorage.getItem("uking.chatpanel.demo-codex")), null);
+  await blocked.close();
+
+  for (const raw of [old, "[]"]) {
+    const file = {raw, revision:"b".repeat(64)};
+    const existing = await open("claude", { broken: old, files: {"demo-claude": file} });
+    if (raw === old) await existing.getByText("demo imported", {exact:true}).waitFor();
+    else await existing.getByText(/无法读取或迁移对话/).waitFor();
+    assert.equal(await existing.evaluate(() => localStorage.getItem("uking.chatpanel.demo-claude")), raw === old ? null : old);
+    assert.deepEqual(await existing.evaluate(() => window.readPanel("demo-claude")), file);
+    assert.equal(await existing.evaluate(() => window.turns.length), 0);
+    await existing.close();
+  }
+  console.log("passed quota exhaustion, unopened sessions, cold migration, no replay, write barrier, retry and conflicts");
+}
+
 async function checkPanelRecovery() {
   const page = await open("claude");
   await send(page, "demo saved first");
@@ -218,18 +331,11 @@ async function checkPanelRecovery() {
     push({ kind: "text", text: "demo beginning" });
     push({ kind: "usage" });
   });
-  await page.waitForFunction(() => JSON.parse(localStorage.getItem("uking.chatpanel.demo-claude"))[0].gap.received === 3);
+  await page.waitForFunction(() => JSON.parse(window.savedPanels["demo-claude"])[0].gap.received === 3);
   await page.evaluate(() => {
-    // Both the standard and the compact save fail. The prior checkpoint must stay identifiable.
-    const set = Storage.prototype.setItem;
+    // A failed file commit must leave the previous checkpoint and receipt intact.
     window.denied = 0;
-    Storage.prototype.setItem = function (key, value) {
-      if (key === "uking.chatpanel.demo-claude") {
-        window.denied++;
-        throw new DOMException("demo quota", "QuotaExceededError");
-      }
-      return set.call(this, key, value);
-    };
+    window.blockPanel = true;
     const receipt = { events: 3, done: { kind: "done", status: "ok" }, finalText: "demo beginning and end" };
     localStorage.setItem("fixture.receipt", JSON.stringify(receipt));
     const { push, release } = window.turns[0];
@@ -238,7 +344,7 @@ async function checkPanelRecovery() {
   });
   await page.getByText("demo beginning and end", {exact:true}).waitFor();
   await page.getByText(/未能保存这次对话/).waitFor();
-  assert.equal(await page.evaluate(() => window.denied), 2);
+  assert.equal(await page.evaluate(() => window.denied), 1);
   assert.deepEqual(await page.evaluate(() => window.acks), []);
   await editor(page).fill("demo never sent");
   await editor(page).press("Control+Enter");
@@ -250,7 +356,7 @@ async function checkPanelRecovery() {
   await page.getByText("demo beginning and end", {exact:true}).waitFor();
   await page.waitForFunction(() => window.acks.length === 1);
   assert.deepEqual(await page.evaluate(() => [window.queries, window.acks]), [[key], [key]]);
-  const restored = await page.evaluate(() => JSON.parse(localStorage.getItem("uking.chatpanel.demo-claude")));
+  const restored = await page.evaluate(async () => JSON.parse((await window.readPanel("demo-claude"))?.raw));
   assert.equal(restored[0].gap, undefined);
   assert.equal(restored.filter(row => row.role === "assistant").length, 1);
   assert.equal(restored[1].text, "demo beginning and end");
@@ -283,7 +389,7 @@ async function checkPanelRecovery() {
   await send(delayed, "demo second");
   await delayed.evaluate(() => window.releaseReceipt({ events: 0, done: { kind: "done", status: "ok" }, finalText: "demo stale" }));
   await finish(delayed, [{kind:"text_done", text:"demo next"}], "ok");
-  await delayed.waitForFunction(() => window.acks.length && localStorage.getItem("uking.chatpanel.demo-claude")?.includes("demo next"));
+  await delayed.waitForFunction(() => window.acks.length && window.savedPanels["demo-claude"]?.includes("demo next"));
   assert.equal(await delayed.getByText("demo stale").count(), 0);
   assert.equal(await delayed.evaluate(() => window.acks.length === 1 && window.acks[0].turnId === window.turns[0].id), true);
   await delayed.close();
@@ -294,7 +400,7 @@ async function checkPanelRecovery() {
     window.turns[0].push({kind:"tool_start", name:"Write", id:"demo"});
     localStorage.setItem("fixture.receipt", JSON.stringify({events:1, done:{kind:"done", status:"timeout"}, finalText:"demo forbidden"}));
   });
-  await codex.waitForFunction(() => localStorage.getItem("uking.chatpanel.demo-codex")?.includes('"received":1'));
+  await codex.waitForFunction(() => window.savedPanels["demo-codex"]?.includes('"received":1'));
   await reload(codex);
   await codex.getByText("上轮在使用工具时超时", {exact:true}).waitFor();
   assert.equal(await codex.getByText("demo forbidden").count(), 0);
@@ -307,10 +413,10 @@ async function checkPanelRecovery() {
   assert.deepEqual(await legacy.evaluate(() => [window.queries.length, window.deliveryReports[0].detail]), [0, "received=unknown expected=unknown"]);
   await legacy.close();
   const corrupt = await open("claude", {broken: JSON.stringify([{kind:"text",role:"user",text:"demo",gap:{status:"pending",received:"demo private"}}])});
-  await corrupt.getByText(/未能保存这次对话/).waitFor();
+  await corrupt.getByText(/无法读取或迁移对话/).waitFor();
   assert.equal(await corrupt.evaluate(() => window.queries.length + window.deliveryReports.length), 0);
   await corrupt.close();
-  console.log("passed quota failure, cold and late receipts, known gaps and stale turn isolation");
+  console.log("passed disk failure, cold and late receipts, known gaps and stale turn isolation");
 }
 
 async function checkDoneOrdering() {
@@ -452,6 +558,7 @@ async function checkDraftPerformance(engine, size) {
     : { kind: "tool", id: String(i), name: "Read", input: { file_path: "demo.txt" }, output, done: true });
   const raw = JSON.stringify(rows);
   const page = await open(engine, engine === "uking" ? { archive: raw } : { broken: raw });
+  if (size > 250) await page.getByTestId("earlier-history").click();
   await page.waitForFunction(n => document.querySelectorAll("button").length >= n, size);
   const result = await editor(page).evaluate(async (el, output) => {
     // 用工具输出的行数计算作探针，避免按开发机的绝对耗时判定 CI 成败。
@@ -543,9 +650,9 @@ async function checkUpdateHandoff() {
     const previous = api.invoke;
     window.checks = window.updates = 0;
     api.invoke = async (cmd, args) => {
-      if (cmd === "term_active_count") {
+      if (cmd === "term_active_ids") {
         window.checks++;
-        return new Promise(resolve => { window.allow = () => resolve(0); });
+        return new Promise(resolve => { window.allow = () => resolve([]); });
       }
       if (cmd === "plugin:event|listen" && args.event === "uking:update_progress" && window.checks === 1) {
         throw new Error("demo listener unavailable");
@@ -574,7 +681,145 @@ async function checkUpdateHandoff() {
   console.log("passed update double click, listener failure, retry and restart handoff");
 }
 
+async function measureLongHistory() {
+  const data = Array.from({length:5000}, (_,i) => i%4 === 0
+    ? {kind:"tool", name:"Write", id:String(i), done:true, input:{content:"文".repeat(300)}, output:"ok-"+i}
+    : i%4 === 1 ? {kind:"usage",inTok:i,outTok:10}
+    : {kind:"text",role:i%2?"assistant":"user",text:"sample-"+i});
+  const raw=JSON.stringify(data);
+  const start=Date.now();
+  const p=await open("claude", {files:{"demo-claude":{raw,revision:"a".repeat(64)}}});
+  await p.getByText("sample-4999",{exact:true}).waitFor();
+  console.log("long history", JSON.stringify({ms:Date.now()-start,bytes:Buffer.byteLength(raw),nodes:await p.locator("*").count()}));
+  assert.equal(await p.getByText("sample-2",{exact:true}).count(),0);
+  await send(p,"demo tail");
+  await finish(p,[{kind:"text",text:"demo persisted"}],"ok");
+  await p.waitForFunction(() => window.acks.length === 1);
+  const saved = await p.evaluate(async () => JSON.parse((await window.readPanel("demo-claude")).raw));
+  assert.deepEqual(saved.slice(0,data.length),data);
+  assert.equal(saved.at(-1).text,"demo persisted");
+  await p.reload();
+  await p.getByTestId("resume-session").click();
+  await p.getByText("demo persisted",{exact:true}).waitFor();
+  await p.getByTestId("earlier-history").click();
+  await p.getByText("sample-2",{exact:true}).waitFor();
+  assert.equal(await p.evaluate(() => window.turns.length),0);
+  await p.close();
+  console.log("passed folded save and full 5000-row history after reload");
+}
+
+async function checkNativeConflict() {
+  const nativeLegacy = JSON.stringify([{type:"text",role:"user",content:"demo original",extra:"preserve"}]);
+  const conflict = await open("uking",{nativeLegacy,archive:JSON.stringify([
+    {type:"text",role:"user",content:"other"},{type:"text",role:"assistant",content:"new answer"},
+  ])});
+  await conflict.waitForFunction(() => window.archiveReads >= 2);
+  assert.deepEqual(await conflict.evaluate(() => [localStorage.getItem("uking.chat.demo"),window.archiveWrites,window.acks.length,window.turns.length]),[nativeLegacy,0,0,0]);
+  await conflict.close();
+  const p = await open("uking",{nativeLegacy});
+  await p.waitForFunction(() => !localStorage.getItem("uking.chat.demo"));
+  assert.equal(await p.evaluate(() => localStorage.getItem("fixture.archive")),nativeLegacy);
+  await p.evaluate(() => { window.archiveWrites++; });
+  await editor(p).fill("stale draft");
+  await editor(p).press("Control+Enter");
+  await p.getByText(/未能保存这次对话/).waitFor();
+  assert.equal(await editor(p).inputValue(),"stale draft");
+  assert.deepEqual(await p.evaluate(() => [window.turns.length,window.acks.length,localStorage.getItem("fixture.archive")]),[0,0,nativeLegacy]);
+  await p.close();
+  console.log("passed divergent native history, stale writer, draft retained, zero dispatch and zero ack");
+}
+
+async function checkRepairDraft() {
+  const app = await readFile("src/App.tsx","utf8");
+  assert.equal((app.match(/on(?:AskAI|AskAiToFix|HandoffToAssistant)=\{openRepairDraft\}/g) || []).length,4);
+  const p = await open("uking", { repair:"demo repair" });
+  assert.equal(await editor(p).inputValue(),"demo repair");
+  await p.getByText("旧维护记录（只读）").click();
+  await p.getByText("old demo").click();
+  await p.getByText(/old response/).waitFor();
+  assert.equal(await p.evaluate(() => window.archiveWrites),0);
+  await editor(p).fill("demo edited");
+  await p.waitForFunction(() => sessionStorage.getItem("uking.repair-draft.demo") === "demo edited");
+  assert.equal(await p.evaluate(() => window.turns.length),0);
+  await p.reload();
+  await p.getByTestId("resume-session").click();
+  await editor(p).waitFor();
+  assert.equal(await editor(p).inputValue(),"demo edited");
+  assert.equal(await p.evaluate(() => window.turns.length),0);
+  await send(p,"demo edited");
+  assert.deepEqual(await p.evaluate(() => window.turns.map(t => [t.mode,t.workspace])),[["ask",null]]);
+  await p.close();
+  console.log("passed four repair bindings, editable draft, reload, no inherited workspace and single manual send");
+}
+
+async function checkWorkspaceSafety() {
+  for (const group of [false, true]) {
+    const p = await open("claude", { group, broken: JSON.stringify([{kind:"text", role:"user", text:"demo terminal"}]) });
+    await p.getByText("demo terminal", {exact:true}).waitFor();
+    await p.getByTitle("U-CLI（终端）").click();
+    await p.waitForFunction(() => window.releaseOpen);
+    await p.getByTitle("U-Chat（对话）").click();
+    const archive = group ? p.getByTitle(/^归档整个项目/).first() : p.getByTitle(/^归档这个会话/).first();
+    await archive.evaluate(b => b.click());
+    await p.getByText(group ? /已保留 1 个会话/ : /请先处理未发草稿/).first().waitFor();
+    await p.evaluate(() => window.releaseOpen());
+    await p.getByTitle("U-CLI（终端）").click();
+    await p.getByTitle("U-Chat（对话）").click();
+    await p.getByTitle(/^归档这个会话/).first().evaluate(b => b.click());
+    assert.deepEqual(await p.evaluate(() => window.safety.filter(a => a[1] !== "other")), [["term_open",null]]);
+    await p.getByTitle("U-CLI（终端）").click();
+    if (!group) {
+      await p.getByTitle("收起对话列，终端/预览全屏").click();
+      await p.getByTitle("展开对话列").click();
+      const paste = () => p.locator(".xterm-helper-textarea").first().evaluate(el => {
+        const clipboardData = new DataTransfer();
+        clipboardData.setData("text/plain","echo 一\necho 二\n");
+        el.dispatchEvent(new ClipboardEvent("paste", {clipboardData, bubbles:true, cancelable:true}));
+      });
+      await paste();
+      const review = p.getByTestId("terminal-paste-review");
+      await review.waitFor();
+      await review.getByText("取消").click();
+      assert.deepEqual(await p.evaluate(() => window.typed ?? []),[]);
+      await paste();
+      await review.locator("textarea").fill("echo 测试");
+      await review.getByRole("button",{name:"贴到输入行"}).click();
+      await p.waitForFunction(() => window.typed?.length);
+      assert.equal(await p.evaluate(() => window.typed.join("")),"echo 测试");
+    }
+    await p.getByTitle("关闭此终端").first().evaluate(b => b.click());
+    await p.waitForFunction(() => window.safety.some(a => a[0] === "term_close"));
+    assert.deepEqual(await p.evaluate(() => window.safety.filter(a => a[1] !== "other")), [["term_open",null],["term_close","mock"]]);
+    if (!group) {
+      await p.getByTitle("U-Chat（对话）").click();
+      await p.getByTitle(/^归档这个会话/).first().evaluate(b => b.click());
+      await p.waitForFunction(() => window.safety.some(a => a[0] === "chat_session_archive"));
+    }
+    await p.close();
+  }
+  const p = await open("claude");
+  const calls = [];
+  await p.exposeFunction("ptyEvent", (cmd, arg) => {
+    if (cmd === "term_window_plan") return calls.length
+      ? {cwd:"D:/demo", live:["mock"]} : {cwd:"D:/demo", ticket:"single", cmd:"claude", live:[]};
+    calls.push([cmd,arg]);
+    return "mock";
+  });
+  await p.goto("https://fixture.invalid/index.html?pane=terminal&cmd=ignore");
+  for (let n=0; n<4; n++) {
+    if (n) await p.reload();
+    await p.waitForFunction(() => window.connected);
+  }
+  assert.deepEqual(calls, [["term_open",["single","claude"]],...Array(3).fill(["term_attach","mock"])]);
+  await p.close();
+  console.log("passed pending/hidden terminal archive guards, explicit close and three detached reloads");
+}
+
 try {
+  await measureLongHistory();
+  await checkNativeConflict();
+  await checkRepairDraft();
+  await checkWorkspaceSafety();
   await checkUpdateHandoff();
   await checkDraftPerformance("claude", 242);
   await checkDraftPerformance("claude", 1000);
@@ -597,6 +842,7 @@ try {
     await page.close();
   }
   console.log("passed React input bursts, 3 x 130");
+  await checkPanelMigration();
   await checkPanelRecovery();
   await checkDoneOrdering();
   const slow = await open("claude");
@@ -673,7 +919,7 @@ try {
   await panel.getByText("demo 正常", { exact: true }).waitFor();
   assert.equal(await recovery(panel).count(), 0);
   assert.equal(await panel.getByText("demo stale").count(), 0);
-  assert.equal(await panel.evaluate(() => JSON.parse(localStorage.getItem("uking.chatpanel.demo-claude"))
+  assert.equal(await panel.evaluate(async () => JSON.parse((await window.readPanel("demo-claude"))?.raw)
     .filter((it) => it.kind === "tool" && it.output === "demo saved").length), 1);
   // 模拟应用在写了部分内容、尚未收到任何结束通知时被重新加载。
   await send(panel, "demo 等待重载");
@@ -682,7 +928,7 @@ try {
     push({ kind: "text", text: "demo 重载前" });
     push({ kind: "tool_start", id: "demo", name: "Write" });
   });
-  await panel.waitForFunction(() => localStorage.getItem("uking.chatpanel.demo-claude")?.includes('"done":false'));
+  await panel.waitForFunction(() => window.savedPanels["demo-claude"]?.includes('"done":false'));
   await reload(panel);
   assert.match(await recovery(panel).innerText(), /尚未收到上轮结束的确认/);
   await panel.getByText("demo 重载前", { exact: true }).waitFor();
@@ -706,7 +952,7 @@ try {
   });
   await reload(lost);
   await lost.getByText("demo partial answer recovered", {exact:true}).waitFor();
-  assert.equal(await lost.evaluate(() => localStorage.getItem("uking.chatpanel.demo-claude").includes("x".repeat(20000))), false);
+  assert.equal(await lost.evaluate(async () => (await window.readPanel("demo-claude"))?.raw.includes("x".repeat(20000))), false);
   assert.equal(await lost.evaluate(() => window.turns.length), 0);
   await lost.close();
 
@@ -902,13 +1148,13 @@ try {
   await ready.close();
 
   const empty = await open("claude", { missing: true, broken: "{" });
-  await empty.getByText(/未能保存这次对话/).waitFor();
+  await empty.getByText(/无法读取或迁移对话/).waitFor();
   await empty.getByRole("button", { name: "先用内置轻助手直接聊" }).waitFor();
   assert.equal(await empty.evaluate(() => localStorage.getItem("uking.chatpanel.demo-claude")), "{");
   assert.equal(await empty.evaluate(() => window.installs + window.turns.length), 0);
   await empty.close();
   const malformed = await open("claude", { broken: "[{}]" });
-  await malformed.getByText(/未能保存这次对话/).waitFor();
+  await malformed.getByText(/无法读取或迁移对话/).waitFor();
   assert.equal(await malformed.evaluate(() => localStorage.getItem("uking.chatpanel.demo-claude")), "[{}]");
   await malformed.close();
   const invalidLite = await open("uking", { archive: "[null]" });

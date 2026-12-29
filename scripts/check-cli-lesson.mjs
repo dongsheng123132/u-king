@@ -11,7 +11,7 @@ const capture = async (page, name) => {
     path: path.join(process.env.UKING_PREVIEW, name + ".png"), animations: "disabled",
   });
 };
-async function fixture(mode, search = "") {
+async function fixture(mode, search = "", lesson = null) {
   const page = await browser.newPage({ viewport: { width: 1180, height: 820 }, serviceWorkers: "block" });
   page.setDefaultTimeout(10000);
   page.on("pageerror", e => errors.push(e.message));
@@ -21,7 +21,7 @@ async function fixture(mode, search = "") {
     if (url.origin !== "https://fixture.invalid" || !file.startsWith(dist + path.sep)) return route.abort();
     return route.fulfill({ path: file });
   });
-  await page.addInitScript(mode => {
+  await page.addInitScript(({mode,lesson}) => {
     localStorage.setItem("uking.lang", "zh");
     localStorage.setItem("uking.lastChatEngine.old", "codex");
     localStorage.setItem("uking.termGuide", "1");
@@ -66,7 +66,12 @@ async function fixture(mode, search = "") {
             return {ok:true,result:{packs:[]}};
           }
           case "action_run": return {ok:true,data:{handoffs:[]}};
+          case "term_window_plan": return sessionStorage.getItem("used-launch")
+            ? {cwd:"/fixture/market",cmd:null,ticket:null,opening:false,live:["fixture"],lesson_id:null}
+            : {cwd:"/fixture/market",cmd:"codex",ticket:"fixture",opening:false,live:[],lesson_id:lesson};
+          case "term_attach": calls.push([cmd,args.sessionId]); return args.sessionId;
           case "term_open":
+            if (args.launchTicket === "fixture") sessionStorage.setItem("used-launch", "1");
             calls.push([cmd,args.initialCmd,args.cwd]);
             setTimeout(() => args.onData.onmessage([...new TextEncoder().encode("  U-CLI   /   离线预览     ·     未连接模型\r\n\r\n  > ")]), 50);
             return "fixture";
@@ -82,7 +87,7 @@ async function fixture(mode, search = "") {
         }
       },
     };
-  }, mode);
+  }, {mode,lesson});
   await page.goto("https://fixture.invalid/" + search);
   return page;
 }
@@ -167,7 +172,7 @@ try {
   assert.ok(!(await calls(old)).some(([name])=>["apply_provider","apply_xiapan_everywhere","install_tool"].includes(name)));
   await old.close();
 
-  const term = await fixture("term", "?pane=terminal&cmd=codex&cwd=/fixture/market&lesson="+id);
+  const term = await fixture("term", "?pane=terminal&cmd=ignored&cwd=/wrong&lesson=ignored", id);
   await term.waitForFunction(() => window.calls.some(([c])=>c==="term_open"));
   await term.setViewportSize({width:960,height:640});
   await term.getByTestId("lesson-guide").waitFor();
@@ -190,6 +195,10 @@ try {
   await term.getByTestId("lesson-guide").waitFor({state:"hidden"});
   await term.getByText("codex",{exact:true}).first().click();
   await term.getByTestId("lesson-guide").waitFor();
+  await term.reload();
+  await term.waitForFunction(() => window.calls.some(([name]) => name === "term_attach"));
+  assert.deepEqual(await calls(term), [["term_attach","fixture"]]);
+  assert.equal(await term.getByTestId("lesson-guide").count(), 0, "a reload must not replay a lesson from the URL");
   assert.deepEqual(errors,[]);
   console.log("PASS catalogue, sidebar, checkup, setup, account reuse, scope, terminal, copy-only, missing and ready output");
 } finally { await browser.close(); }

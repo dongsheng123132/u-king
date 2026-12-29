@@ -14,6 +14,8 @@
 //! release profile 是 `panic="abort"`，reader 线程内一旦 panic 会整体 abort。
 //! 因此 reader/writer 热路径**零 unwrap/expect**，全部 `let _ =` / `if let Ok`。
 
+pub(crate) mod windows;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -93,6 +95,10 @@ pub fn term_updating_begin() -> bool {
             reported_wait = true;
             crate::ulog::write("term", "升级冻结等待在飞终端建立超过 5 秒，继续等待其入表或回收");
         }
+        if started.elapsed() >= Duration::from_secs(30) {
+            OPENING_BLOCKED.store(false, Ordering::SeqCst);
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
     UPDATING.store(true, Ordering::SeqCst);
@@ -101,6 +107,7 @@ pub fn term_updating_begin() -> bool {
 
 /// 结束升级冻结期；失败路径必须调用，成功路径会随当前进程硬退出而自然清除。
 pub fn term_updating_end() {
+    crate::installer::release_turn_freeze();
     UPDATING.store(false, Ordering::SeqCst);
     OPENING_BLOCKED.store(false, Ordering::SeqCst);
 }
@@ -113,7 +120,11 @@ pub struct TermUpdatingGuard {
 impl TermUpdatingGuard {
     pub fn begin() -> Result<Self, String> {
         if term_updating_begin() {
-            Ok(Self { armed: true })
+            let guard = Self { armed: true };
+            // Set before taking either registry lock. A racing sender either
+            // observes the freeze or is already visible to this check.
+            crate::installer::freeze_turns()?;
+            Ok(guard)
         } else {
             Err("升级正在进行中，请稍候".into())
         }
@@ -134,6 +145,8 @@ impl Drop for TermUpdatingGuard {
 }
 
 struct PtySession {
+    owner: Option<u64>,
+    output: std::sync::Arc<Mutex<Channel<Vec<u8>>>>,
     master: Box<dyn portable_pty::MasterPty + Send>,
     /// 写入队列 —— **不直接持有 writer**，见 `term_write` 的注释。
     /// 队列断开（本结构被 drop）时 writer 线程自然收尾。
@@ -385,18 +398,11 @@ pub fn snapshot_sessions(path: &Path) -> bool {
     }
 }
 
-/// 当前仍由本进程托管的 PTY 数。升级前不能把锁中毒伪装成 0，否则会放行一次未经确认的关闭。
-pub fn term_active_count_checked() -> Result<usize, String> {
-    sessions()
-        .lock()
-        .map(|map| map.len())
-        .map_err(|_| "终端状态异常，已中止升级以保护运行中的终端".into())
-}
-
-/// 前端确认弹窗用的同一份真实计数；锁中毒会成为 IPC 错误，而不是假装没有终端。
+/// 确认的是具体进程。下载期间关掉 A 又打开 B，数量可能完全相同。
 #[tauri::command]
-pub fn term_active_count() -> Result<usize, String> {
-    term_active_count_checked()
+pub fn term_active_ids() -> Result<Vec<String>, String> {
+    sessions().lock().map(|map| map.keys().cloned().collect())
+        .map_err(|_| "终端状态异常，已中止升级以保护运行中的终端".into())
 }
 
 /// 新版启动后查看是否有未消费且未过期的升级快照（超过 7 天不再提醒）。
@@ -1010,10 +1016,35 @@ pub async fn headless_session_test() -> Result<String, String> {
         fails.push("会话自清：进程退出后 sessions() 里仍留着这条记录".into());
     }
 
+    // A detached PTY survives repeated channel changes. The other window
+    // cannot write or close it, and destroying this one leaves B intact.
+    let label = "uking-term-selftest";
+    windows::register(label, String::new(), None, None)?;
+    let opening = windows::begin(label, None)?.ok_or("窗口没有归属")?;
+    let detached = open_owned_pty(120, 30, collector().0, None, None, None, Some(opening.owner)).await?;
+    drop(opening);
+    if windows::check_owner("main", &detached).is_ok() {
+        fails.push("主窗口不能操作独立终端".into());
+    }
+    for _ in 0..3 {
+        let (next, text, _) = collector();
+        windows::attach(label, detached.clone(), next)?;
+        if !wait_shell_ready(&text, &detached) {
+            fails.push("重连后未收到输出".into());
+            break;
+        }
+    }
+
     // ---- B：大块写入不阻塞 ----
     let (ch_b, text_b, _e_b) = collector();
     let id_b = term_open_pty(120, 30, ch_b, None, None, Some("selftest".into())).await?;
-    wait_shell_ready(&text_b, &id_b);
+    if windows::check_owner(label, &id_b).is_ok() {
+        fails.push("独立窗口不能操作其他窗口的终端".into());
+    }
+    windows::forget(label);
+    if term_write(detached, "x".into()).is_ok() || !wait_shell_ready(&text_b, &id_b) {
+        fails.push("独立终端关闭后会话表不正确".into());
+    }
     let t0 = std::time::Instant::now();
     term_write(id_b.clone(), "A".repeat(1024 * 1024))?;
     let write_ms = t0.elapsed().as_millis();
@@ -1214,6 +1245,18 @@ pub async fn term_open_pty(
     cwd: Option<String>,
     tool: Option<String>,
 ) -> Result<String, String> {
+    open_owned_pty(cols, rows, on_data, initial_cmd, cwd, tool, None).await
+}
+
+pub(crate) async fn open_owned_pty(
+    cols: u16,
+    rows: u16,
+    on_data: Channel<Vec<u8>>,
+    initial_cmd: Option<String>,
+    cwd: Option<String>,
+    tool: Option<String>,
+    owner: Option<u64>,
+) -> Result<String, String> {
     // 必须在 PowerShell 下载、PTY 分配、命令解析等任何资源动作之前拿到在飞票据。
     // 票据直到会话入表才释放，升级冻结便能无竞态地等待这批调用全部可见。
     let _opening = InFlightOpenGuard::begin()?;
@@ -1255,7 +1298,9 @@ pub async fn term_open_pty(
     // Child 本体交给 waiter 线程去阻塞 wait()；会话表里只留这个 killer 供 term_close 用
     let killer = child.clone_killer();
     // waiter 线程要在会话收尾后往前端发「已退出」，得有自己的一份 Channel
-    let on_data_for_waiter = on_data.clone();
+    let output = std::sync::Arc::new(Mutex::new(on_data));
+    let reader_out = output.clone();
+    let on_data_for_waiter = output.clone();
     // slave 端关掉，否则 reader 永远等不到 EOF
     drop(pair.slave);
 
@@ -1293,6 +1338,29 @@ pub async fn term_open_pty(
         }
     });
 
+    let mut killer = killer;
+    match sessions().lock() {
+        Ok(mut map) => {
+            map.insert(
+                id.clone(),
+                PtySession {
+                    owner, output,
+                    master: pair.master,
+                    writer_tx: writer_tx.clone(),
+                    killer,
+                    tool,
+                    cwd: Some(resolved_cwd),
+                    cmd: initial_cmd.clone(),
+                    last_seen: Instant::now(),
+                },
+            );
+        }
+        Err(_) => {
+            // 不能把已经分配的 PTY 藏在表外：升级闸只承认「已入表」的资源。
+            let _ = killer.kill();
+            return Err("终端会话锁异常".into());
+        }
+    }
     // reader 线程：PTY 输出 → Channel（零 unwrap，panic=abort 安全）
     let reader_id = id.clone();
     std::thread::spawn(move || {
@@ -1301,9 +1369,10 @@ pub async fn term_open_pty(
             match reader.read(&mut buf) {
                 Ok(0) => break, // master 被 waiter/term_close 摘掉后走到这儿
                 Ok(n) => {
-                    if on_data.send(buf[..n].to_vec()).is_err() {
-                        // 前端没了（窗口关闭 / webview 刷新）。shell 可能还活着，而且再没人
-                        // 看得到、也没人关得掉 —— 收掉它，别留野进程。
+                    // Detached windows can refresh while their PTY is writing. Swap the
+                    // channel on reconnect. Explicit close or watchdog owns cleanup.
+                    let channel = reader_out.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if channel.send(buf[..n].to_vec()).is_err() && owner.is_none() {
                         take_session(&reader_id, true);
                         return;
                     }
@@ -1325,7 +1394,6 @@ pub async fn term_open_pty(
     //（drop 掉 master → reader 随之收到 EOF 退出、writer_tx 断开 → writer 线程退出），
     // 再把「已退出」告诉前端。session 里只留 clone_killer 出来的 killer 供 term_close 用。
     let waiter_id = id.clone();
-    let on_data_w = on_data_for_waiter;
     std::thread::spawn(move || {
         let mut child = child;
         let code = match child.wait() {
@@ -1340,32 +1408,11 @@ pub async fn term_open_pty(
         // `.catch(() => {})` 吞掉），只能自己关掉重开。
         // 先发一行看得见的说明，再发一个**空帧**当 EOF 哨兵 —— 真实输出永远不会是 0 字节
         //（读到 0 我们是 break 不发送的），所以空帧不会跟输出混淆。
+        let on_data_w = on_data_for_waiter.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let _ = on_data_w.send(format!("\r\n\x1b[90m[进程已退出{code}]\x1b[0m\r\n").into_bytes());
         let _ = on_data_w.send(Vec::new());
     });
 
-    let mut killer = killer;
-    match sessions().lock() {
-        Ok(mut map) => {
-            map.insert(
-                id.clone(),
-                PtySession {
-                    master: pair.master,
-                    writer_tx: writer_tx.clone(),
-                    killer,
-                    tool,
-                    cwd: Some(resolved_cwd),
-                    cmd: initial_cmd.clone(),
-                    last_seen: Instant::now(),
-                },
-            );
-        }
-        Err(_) => {
-            // 不能把已经分配的 PTY 藏在表外：升级闸只承认「已入表」的资源。
-            let _ = killer.kill();
-            return Err("终端会话锁异常".into());
-        }
-    }
     // 会话一出生就挂上 watchdog（幂等，只起一次）：没有它，前端渲染进程崩了之后
     // 空闲 shell 会永远泄漏 —— reader 线程阻塞在 read() 上，send 失败清理根本走不到。
     spawn_watchdog();
@@ -1424,7 +1471,6 @@ fn windows_build_number() -> Option<u32> {
 /// 这个命令是同步的，也就是跑在 UI 主线程上 —— 所以它内部一个阻塞操作都不能有：
 /// 全局锁只用来取一下队列句柄（微秒级），`Sender::send` 是无界的、永不阻塞。
 /// 粘一大段的耗时因此全部落在后台线程，界面不再冻结。
-#[tauri::command]
 pub fn term_write(session_id: String, data: String) -> Result<(), String> {
     let tx = {
         let mut map = sessions().lock().map_err(|_| "终端会话锁异常")?;
@@ -1437,7 +1483,6 @@ pub fn term_write(session_id: String, data: String) -> Result<(), String> {
 }
 
 /// 终端尺寸变化。
-#[tauri::command]
 pub fn term_resize(session_id: String, cols: u16, rows: u16) -> Result<(), String> {
     let mut map = sessions().lock().map_err(|_| "终端会话锁异常")?;
     let s = map.get_mut(&session_id).ok_or("会话不存在")?;
@@ -1453,7 +1498,6 @@ pub fn term_resize(session_id: String, cols: u16, rows: u16) -> Result<(), Strin
 }
 
 /// 关闭会话（杀进程 + 释放）。
-#[tauri::command]
 pub fn term_close(session_id: String) -> Result<(), String> {
     // kill=true：主动关就是要它死。之后 waiter 的 wait() 返回，发现会话已被摘走就只发一条
     // 「已退出」通知（前端那边标签已经关了，会忽略），线程随即收尾。
@@ -1461,38 +1505,15 @@ pub fn term_close(session_id: String) -> Result<(), String> {
     Ok(())
 }
 
-/// 前端心跳：webview 还活着就定期调一次（main.tsx 全局 setInterval，20s）。
-/// 无参刷新全部会话 —— 语义是「webview 存活」，而不是「某个终端在被使用」：
-/// 用户开着终端跑 10 分钟长命令时心跳照发，会话不会被误回收；
-/// 只有渲染进程死了（JS 停摆）心跳才会断，watchdog 才有资格收尸。
-/// `alive` = 前端**还在用**的会话 id（见 src/opencodex/term/registry.ts）。
-///
-/// ★ 为什么心跳必须带归属：老版本不带参数，于是这里把会话表**整张**刷成 now。后果是
-/// WebView2 崩溃/刷新后遗留的孤儿会话（前端 Channel 早没人接了）会被新前端的心跳一起
-/// 续命，`HEARTBEAT_TIMEOUT` 那条回收路径**永远不可能触发** —— 只要还有任何一个前端活着，
-/// 孤儿就是永生的。2026-08-06「实机 35 个泄漏会话」就是这么来的。
-///
-/// 当时没去修归属，而是加了个按会话总数杀人的 MAX_SESSIONS 兜底，结果误伤正常终端
-///（详见 reap_stale 的注释）。带上 alive 之后，没人认领的会话自然老死，兜底已删除。
-///
-/// `alive` 为 None 时退回全表刷新，保持与旧前端的兼容（宁可漏，不可误杀）。
+/// A WebView can only refresh the PTYs it owns and still displays.
 #[tauri::command]
-pub fn term_ping(alive: Option<Vec<String>>) -> Result<(), String> {
-    if let Ok(mut map) = sessions().lock() {
-        let now = Instant::now();
-        match alive {
-            Some(ids) => {
-                for (id, s) in map.iter_mut() {
-                    if ids.iter().any(|x| x == id) {
-                        s.last_seen = now;
-                    }
-                }
-            }
-            None => {
-                for s in map.values_mut() {
-                    s.last_seen = now;
-                }
-            }
+pub fn term_ping(window: tauri::Window, alive: Vec<String>) -> Result<(), String> {
+    let owner = windows::window_owner(window.label())?;
+    let mut map = sessions().lock().map_err(|_| "终端状态不可用")?;
+    let now = Instant::now();
+    for id in alive {
+        if let Some(s) = map.get_mut(&id).filter(|s| s.owner == owner) {
+            s.last_seen = now;
         }
     }
     Ok(())

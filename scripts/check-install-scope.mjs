@@ -45,7 +45,15 @@ async function fixture({ id, target, existing, wallet, mode }) {
           case "list_tasks": return mode === "clean" ? [{ id: "demo-old", kind: "tool", tool: "codex",
             dir: "D:/demo/旧任务", name: "demo-old", status: "idle", last_opened_at: 10, created_at: 10 }] : [];
           case "upsert_task": window.newTasks.push(args.task); return args.task;
+          case "panel_history_load": return window.panel?.taskId === args.taskId ? window.panel : null;
+          case "panel_history_save": {
+            if (args.expectedRevision !== (window.panel?.revision ?? null)) throw Error("stale history write");
+            const revision = String((window.panel?.count ?? 0) + 1).padStart(64, "0");
+            window.panel = {taskId:args.taskId, raw:args.raw, revision, count:(window.panel?.count ?? 0) + 1};
+            return revision;
+          }
           case "claude_send": case "codex_send": case "chat_send":
+            window.historyAtSend = window.panel;
             call.push(["send", cmd, args.cwd, args.model]); return;
           case "list_tools": return [{ id, config_target: target, action: "install", name: id,
             desc: "demo", target: id, installed: mode && !home ? false : installed, hidden: false, launch_mode: "embedded_pty",
@@ -247,6 +255,9 @@ async function recommended(mode) {
             await editor.fill("demo");
             await editor.press("Control+Enter");
             await page.waitForFunction(() => window.writes.some(([type]) => type === "send"));
+            const saved = await page.evaluate(() => window.historyAtSend);
+            assert.equal(saved.taskId, task.id + "-claude");
+            assert.ok(JSON.parse(saved.raw).some(item => item.role === "user" && item.text === "demo"), "the new draft must be saved before dispatch");
             expected.push(["send", "claude_send", task.dir, null]);
             assert.equal(await page.evaluate(() => localStorage.getItem("uking.chatpanel.model.claude")), "demo-legacy-model");
           }

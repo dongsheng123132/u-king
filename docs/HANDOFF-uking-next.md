@@ -18,10 +18,11 @@
 ## 本轮工具精简
 
 - 已合入工具与设置分支 `49dff72`。「我的 AI」首排推荐 Claude Code、Codex CLI、Antigravity CLI。已有任一工具可直接练习。agy 用自己的 Google 账号，不切换驱动。未装时默认引导安装 Claude Code。
-- 「AI 优化大师」保留独立入口，体检不需要充值。去掉排名和分数上报，优化和复原需确认。账单去掉「晒用量报告」，保留实际账单、本机估算和导出。创作海报二维码继续使用原有的 QrMerge。
-- 「AI 设置 → 高级 → 本地模型」复用 `runtime.localllm.inspect`。按需列出本地 Ollama 模型，排除云标签和无法安全拼接的名称。用户自己复制命令，llama.cpp 显示由 U-King 启动并已监听的地址。未接入自动下载和自动运行，旧链接也进入高级设置。
+- 「AI 优化大师」保留独立入口，体检不需要充值。体检和复查显示本机分数，优化后比较前后成绩。「查看排名」经本次确认才调用 `runtime.optimizer.rank`，只发送分数、应用版本和系统类型。未返回有效百分位就保留本机分数。优化和复原需确认。账单去掉「晒用量报告」，保留实际账单、本机估算和导出。创作海报二维码继续使用原有的 QrMerge。
+- 「AI 设置 → 本地模型」复用 `runtime.localllm.inspect`。按需列出本地 Ollama 模型，排除云标签和无法安全拼接的名称。用户自己复制命令，llama.cpp 显示由 U-King 启动并已监听的地址。旧链接也直达这个与「高级」同级的标签。可手动打开 Ollama 官方模型库，应用不会自动下载或运行模型。
 - CLI 下载沿用原货架。只接受分片完整且大小明确的 GGUF，下载先写 .part，核对下载退出码、字节数和文件头。已有同名文件不符时保留并提示换目录。目标盘不支持硬链接时需手动改名。此检查不等于模型推理可用。
-- 会话、终端和安装器分支 `640f4d6` 暂时独立。整合前须逐项核对保存、恢复和归档行为，保留新手练习与创作技能的现有路径。Windows 真机升级另验。
+- 已合入会话、终端和安装器分支 `640f4d6`。详见[工作台的关闭、提交和恢复规则](workbench-lifecycle.md)。存档按会话和引擎隔离，先写入再回读核对，冲突和损坏时保留原件。长对话只折叠显示，保存和导出使用完整记录。维护请求只带入草稿，用户核对后再发。
+- 练习编号和启动命令由独立窗口的首次启动凭据提供。刷新只接回本窗口已有进程，网址不携带指令。升级快照由用户选择要重开的目录，不重放旧命令。安装和卸载均等待程序自行退出，超时停止操作。
 
 ## 在 `37e8480` 基础上的精简
 
@@ -53,7 +54,8 @@ export UKING_PARITY_EXE="$PWD/src-tauri/target/debug/u-king-mini"
 pnpm run action-parity:verify
 env HOME="$UKING_TEST_HOME" USERPROFILE="$UKING_TEST_HOME" "$UKING_PARITY_EXE" --term-session-test
 node --test scripts/check-studio-cli.mjs scripts/test-reel.mjs scripts/check-xiapan-media.mjs scripts/check-xiapan-music.mjs scripts/check-creator-cli.mjs
-for suite in tool-trim cli-lesson codex-astra skillpack-ui draw-recovery install-scope session-navigation manager-launch chat-interruption
+node scripts/check-workbench-lifecycle.mjs
+for suite in tool-trim cli-lesson skillpack-ui draw-recovery install-scope manager-launch
 do
   node "scripts/check-$suite.mjs"
 done

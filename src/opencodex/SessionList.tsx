@@ -2,30 +2,23 @@
  * 左侧列表 —— 按项目（文件夹）分组，每个项目下列多个 AI 会话（claude/codex/openclaw…）。
  * status 小圆点：idle 灰 / running 绿 / error 红。
  *
- * ## 「护照」为什么在这里（借鉴 WorkBuddy 的左栏信息架构）
- * WorkBuddy 把功能入口和会话列表放在**同一根左栏**里，不用离开工作台。
- * （「AI 专家」入口 2026-10-04 随专家墙删除，这里只剩「护照」。）
- *
- * 切到护照面板**不卸载任何会话**（右侧 Chat 实例照旧 display 保活，PTY 不断），
- * 点任意会话就回到 chat 视图。
- *
- * 「新建工作树 / worktree」入口 2026-10-21 按用户口径删除（给 git 老手用的，小白用不到）。
- * 顺带发现：后端从没有 `git_create_worktree` / `git_is_repo` 这两个命令，那颗按钮本来就是死链。
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArchiveRestore, ChevronsLeft, ChevronsRight, ChevronDown, ChevronRight, ChevronUp, ClipboardList, Folder, FolderPlus, MessageSquarePlus, Plus, Search, Trash2, X } from "lucide-react";
+import { Archive, ArchiveRestore, ChevronsLeft, ChevronsRight, ChevronDown, ChevronRight, ChevronUp, Folder, FolderPlus, MessageSquarePlus, Plus, Search, Trash2, X } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import type { Task, WorkView } from "./types";
+import type { Task } from "./types";
 import { dirBasename, normDir } from "./types";
 import { useWorkbench } from "./store";
+import { legacyChatKey } from "./session";
 import { SessionJump } from "./SessionJump";
 import { recentSessions, relativeTimeLabel, sessionMatcher, sessionTime } from "./sessionRecency";
 import { useI18n } from "../i18n";
 import { AnchoredMenu } from "../components/AnchoredMenu";
 import { askConfirm } from "../lib/confirm";
 import { useWorkbenchOffer } from "./useWorkbenchOffer";
-import { clearSessionMemory, clearSessionUiState, flushSessionBeforeArchive, isSessionBusy, releaseSessionArchiveLock } from "./sessionSaveBus";
+import { migratePanelSession } from "./panelHistory";
+import { hasDraft, hasTerminal, clearSessionMemory, clearSessionUiState, flushSessionBeforeArchive, isSessionBusy, releaseSessionArchiveLock } from "./sessionSaveBus";
 
 /**
  * 「这个会话此刻真的有 AI 在干活」。
@@ -84,12 +77,6 @@ function elapsedLabel(ms: number): string {
   return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}`;
 }
 
-/** 左栏功能入口（会话之外的三块）。一份数据驱动展开态和折叠 rail 两处渲染。 */
-const NAV: { id: Exclude<WorkView, "chat">; label: string; hint: string; icon: typeof ClipboardList }[] = [
-  // 「护照」答**事情做到哪**（跨 AI 接力的状态）。（会话看板 2026-10-04 删除，见收敛方案证据表。）
-  { id: "passports", label: "护照", hint: "任务护照：一件事做到哪了，交给 Claude / DeepSeek / Codex 接着干", icon: ClipboardList },
-];
-
 /** 仅用于老会话默认名兜底显示（新开对话统一只用 Claude Code，不再弹出多余 CLI 选择）。 */
 const LEGACY_TOOL_LABELS: Record<string, string> = {
   claude: "Claude Code",
@@ -119,14 +106,8 @@ function sessionLabel(t: { name?: string; tool?: string | null; dir?: string }, 
   return (t.tool && LEGACY_TOOL_LABELS[t.tool]) || raw;
 }
 
-/**
- * `view`/`onView` 可选：老的 OpenCodex 工作台（`workbench` tab）没有护照面板，
- * 不传就整块不渲染 —— 别为了共用组件，硬给一个点了没反应的入口。
- */
-export function SessionList({ view = "chat", onView, onToast, visible = true }: {
+export function SessionList({ onToast, visible = true }: {
   visible?: boolean;
-  view?: WorkView;
-  onView?: (v: WorkView) => void;
   onToast?: (m: string) => void;
 } = {}) {
   const { t: tr } = useI18n();
@@ -137,9 +118,6 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
   // 正在重命名的会话 id + 输入框内容（测试报告 #016）。双击名字进入，回车/失焦保存，Esc 取消。
   const [renaming, setRenaming] = useState<{ id: string; text: string } | null>(null);
 
-  // 「更多」折叠（2026-08-25，学 OpenClaw 的渐进式披露）：护照这个低频
-  // 入口默认收起，省出半栏给会话列表。正开着某个视图时收起态亮蓝点，防「状态丢了」的感觉。
-  const [moreOpen, setMoreOpen] = useState(false);
   // 实时搜索过滤（会话多了以后必须一秒搜到，不翻几十屏）
   const [query, setQuery] = useState("");
   // 项目分组展开/折叠覆盖（key -> true 展开 / false 折叠）；未手动点过的，默认只展开**第一个**
@@ -182,6 +160,13 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
   /** 归档单个会话。返回 "ok" 表示卡片可移除；"busy" 表示会话仍在回复中已拒绝；"failed" 表示落盘/归档出错。 */
   const archiveOne = async (id: string, opts?: { silentBusy?: boolean }): Promise<"ok" | "busy" | "failed"> => {
     const task = state.tasks.find((x) => x.id === id);
+    if (hasTerminal(id) || hasDraft(id)) {
+      if (!opts?.silentBusy) {
+        openSession(id);
+        onToast?.(tr("请先处理未发草稿或关闭该会话的终端，再归档。"));
+      }
+      return "busy";
+    }
     if ((task && isLive(task)) || isSessionBusy(id)) {
       if (!opts?.silentBusy) onToast?.(tr("该会话正在回复中，请先停止或等待本轮完成后再归档"));
       return "busy";
@@ -198,6 +183,14 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
       return "failed";
     }
     try {
+      // A legacy-only session must be opened and verified before its card can disappear.
+      if (localStorage.getItem(legacyChatKey(id)) !== null) {
+        releaseSessionArchiveLock(id);
+        if (!opts?.silentBusy) openSession(id);
+        onToast?.(tr("旧记录尚未迁移，请先打开会话核对。"));
+        return "failed";
+      }
+      await migratePanelSession(id);
       await invoke("chat_session_archive", {
         sessionId: id,
         name: task?.name ?? "",
@@ -228,14 +221,14 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
   // 整组关闭：逐个归档，只移除归档成功的卡片；仍在回复中的会话保留在列表里并提醒。
   const onDelGroupClick = async (_projKey: string, ids: string[]) => {
     const removable: string[] = [];
-    let skippedBusy = 0;
+    const skippedBusy: string[] = [];
     for (const id of ids) {
       const r = await archiveOne(id, { silentBusy: true });
       if (r === "ok") removable.push(id);
-      else if (r === "busy") skippedBusy += 1;
+      else if (r === "busy") skippedBusy.push(state.tasks.find(x => x.id === id)?.name || id);
     }
-    if (skippedBusy > 0) {
-      onToast?.(tr("有 {n} 个会话正在回复中，已保留未归档", { n: skippedBusy }));
+    if (skippedBusy.length) {
+      onToast?.(tr("已保留 {n} 个会话，请检查终端、草稿或进行中的任务。", { n: skippedBusy.length }) + " " + skippedBusy.join("、"));
     }
     if (removable.length > 0) {
       await removeProject(removable);
@@ -255,20 +248,41 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
       .catch(() => setArchived([]));
   };
   useEffect(refreshArchived, []);
+  // Only old installations have this title index. Never write or delete it.
+  // The offline export also includes files absent from the index.
+  const [maintenance] = useState(() => {
+    try {
+      const rows = JSON.parse(localStorage.getItem("uking.maint.sessions") ?? "[]");
+      return (Array.isArray(rows) ? rows : []).filter((row): row is {id:string;title:string} =>
+        typeof row?.id === "string" && /^maint-[a-z0-9_-]+$/i.test(row.id) && typeof row.title === "string");
+    } catch { return []; }
+  });
+  const [reading, setReading] = useState("");
+  const [transcript, setTranscript] = useState("");
+  const readRequest = useRef(0);
+  const readMaintenance = async (id: string) => {
+    const request = ++readRequest.current;
+    setReading(id);
+    setTranscript("");
+    if (!id) return;
+    try {
+      const items = await invoke<unknown[]>("chat_archive_load", { sessionId:id });
+      if (request === readRequest.current) setTranscript(items.length ? JSON.stringify(items, null, 2) : tr("未找到旧维护记录"));
+    } catch {
+      if (request === readRequest.current) setTranscript(tr("读取会话历史失败，请切换会话或稍后重试"));
+    }
+  };
 
-  /** 从归档区恢复：挪回活跃区 → 用原 id 原样重建任务卡片（历史自动接上）→ 刷新清单。
-   *  恢复失败绝不装成功：不建卡、不切页，归档条目原样留着。 */
+  /** 后端先保存任务卡再挪回记录。两步成功后才解锁会话。 */
   const onRestoreClick = async (a: ArchivedItem) => {
     try {
-      await invoke("chat_session_restore", { sessionId: a.session_id });
+      await restoreTask(a.session_id);
     } catch (e) {
       console.error("[archive] 恢复失败:", e);
       refreshArchived();
       return;
     }
     releaseSessionArchiveLock(a.session_id);
-    await restoreTask({ id: a.session_id, name: a.name, dir: a.dir });
-    onView?.("chat");
     refreshArchived();
   };
 
@@ -302,7 +316,6 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
   const pickFolder = async () => {
     const dir = await openDialog({ directory: true, multiple: false, title: tr("选择项目文件夹") });
     if (typeof dir === "string" && dir) {
-      onView?.("chat");
       // 空文件夹先问一句要不要布置成工作台 —— 选完空目录什么都没有，正是他最需要答案的一秒。
       // 非空目录是他自己的项目，`offer` 会一个字都不说。
       await offer(dir);
@@ -312,7 +325,6 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
 
   // 在指定项目下直接新开一个 Claude Code 对话（U-Chat 不再弹出 OpenClaw/Codex/Hermes 等多余 CLI 选择）
   const newChatInProject = (dir: string) => {
-    onView?.("chat");
     // 🔴 不再叫「新对话」：终端型会话不经过 Chat.onTitle，永远改不了名，
     // 一个项目里能堆出六个同名「新对话」（客户截图实锤）。用「工具 · 目录」起名，
     // 读得懂、能区分；聊天型会话发第一句话后仍会被内容标题覆盖（见 Chat.onTitle）。
@@ -330,7 +342,6 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
   }, [newChatPick, state.tasks]);
 
   const openNewChat = async (ev: React.MouseEvent<HTMLElement>) => {
-    onView?.("chat");
     const active = state.tasks.find((t) => t.id === state.activeId);
     const dir = active?.dir;
     if (!dir) {
@@ -347,9 +358,7 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
     setNewChatPick({ dir });
   };
 
-  /** 点会话 = 回到对话视图（否则点了半天没反应，因为护照面板盖在上面）。 */
   const openSession = (id: string) => {
-    onView?.("chat");
     activate(id);
   };
 
@@ -624,7 +633,7 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
     <SessionJump
       enabled={visible && !newChatPick && !renaming}
       compact
-      onEnter={() => { setQuery(""); onView?.("chat"); }}
+      onEnter={() => { setQuery(""); }}
     />
   );
 
@@ -669,20 +678,6 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
           <FolderPlus size={15} />
         </button>
         {jump}
-        {onView && <div className="w-6 h-px bg-white/[0.08] my-1" />}
-        {onView && NAV.map((n) => (
-          <button
-            key={n.id}
-            onClick={() => onView(n.id)}
-            title={tr(n.label)}
-            className={
-              "relative w-8 h-8 grid place-items-center rounded " +
-              (view === n.id ? "text-accent-400 bg-accent/[0.14]" : "text-ink-3 hover:text-ink-0 hover:bg-white/[0.06]")
-            }
-          >
-            <n.icon size={15} />
-          </button>
-        ))}
         {/* 收起态照样能点「新建项目」，弹窗就得跟着渲染 —— 少挂一处 = 那条路上按钮点了没反应 */}
         {newChatPicker}
         {workbenchOffer}
@@ -754,47 +749,6 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
           </div>
         </div>
       )}
-      {/* 护照 —— 和会话同一根左栏（WorkBuddy 式） */}
-      {onView && (
-      <div className="px-2.5 pt-1 pb-2 shrink-0 space-y-0.5 border-t border-b border-white/[0.06] mt-1 mb-1">
-        {/* 🔴 这一小行标题是分层用的，不是装饰。这一列里挤着**三种不同的东西**：
-            上面是动作（新建对话 / 新建项目）、这里是别的视图（护照）、
-            下面是状态（已打开的项目）。三种平铺成一串没有间隔的按钮时，
-            人只能靠逐个点进去才知道哪个会**离开当前对话**——而「已打开的项目」那行早就有标题了，
-            缺的只是中间这一层。上下各加一条分隔线，让三段各自成块。 */}
-        {/* 「更多」渐进式披露（2026-08-25）：低频视图默认收起。开着非聊天视图时收起，
-            用蓝点提示「你现在不在会话里」，别让切换状态悄悄丢在折叠里。 */}
-        <button
-          onClick={() => setMoreOpen((v) => !v)}
-          className="w-full inline-flex items-center gap-2 h-7 px-2.5 rounded-card text-[12px] text-ink-3 hover:bg-white/[0.04] hover:text-ink-1"
-          title={tr("护照")}
-        >
-          {moreOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-          <span className="flex-1 text-left">{tr("更多")}</span>
-          {!moreOpen && view !== "chat" && (
-            <span className="w-1.5 h-1.5 rounded-full bg-accent-400" title={tr("当前不在这个视图上")} />
-          )}
-        </button>
-        {moreOpen &&
-          NAV.map((n) => (
-          <button
-            key={n.id}
-            onClick={() => onView(view === n.id ? "chat" : n.id)}
-            title={tr(n.hint)}
-            className={
-              "w-full inline-flex items-center gap-2 h-7 px-2.5 rounded-card text-[12px] " +
-              (view === n.id
-                ? "bg-accent/[0.14] text-accent-400 font-medium"
-                : "text-ink-3 hover:bg-white/[0.04] hover:text-ink-1")
-            }
-          >
-            <n.icon size={13} />
-            {tr(n.label)}
-          </button>
-        ))}
-      </div>
-      )}
-
       <div className="px-3 pb-1.5 shrink-0 flex items-center gap-2 text-[10.5px] font-medium tracking-wide text-ink-5">
         <span>{tr("已打开的项目")}</span>
         <span className="h-px flex-1 bg-white/[0.06]" />
@@ -988,7 +942,7 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
-                            onDelGroupClick(projKey, [only.id]);
+                            onDelClick(only.id);
                           }}
                           className="inline-flex items-center justify-center w-5 h-5 rounded text-ink-4 hover:text-ink-1 hover:bg-bg-3"
                           title={tr("归档这个会话（聊天记录保留，可从底部归档区恢复）")}
@@ -1104,6 +1058,14 @@ export function SessionList({ view = "chat", onView, onToast, visible = true }: 
         )}
       </div>
 
+      {maintenance.length > 0 && (
+        <details className="px-3 py-2 text-xs max-h-[35%] overflow-auto">
+          <summary className="cursor-pointer">{tr("旧维护记录（只读）")}</summary>
+          {maintenance.map(row => <button key={row.id} type="button" className="block truncate w-full text-left py-1"
+            onClick={() => void readMaintenance(reading === row.id ? "" : row.id)}>{row.title || row.id}</button>)}
+          {reading && <pre className="whitespace-pre-wrap break-all select-text">{transcript}</pre>}
+        </details>
+      )}
       {/* 归档区：关掉的会话都在这，可恢复、可彻底删。有存货才显示，默认折叠。 */}
       {(archived?.length ?? 0) > 0 && (
         <div className="shrink-0 border-t border-white/[0.06]">

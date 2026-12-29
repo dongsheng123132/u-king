@@ -19,7 +19,8 @@
  * 每个用例都跑两遍：不打补丁必须红、打了补丁必须绿。
  * 只验「打了补丁是绿的」证明不了补丁有用 —— 一条永远绿的跑道等于没有跑道。
  */
-import { chromium } from "playwright";
+import { createRequire } from "node:module";
+const { chromium } = createRequire(import.meta.url)("playwright");
 // 走 vite 的公开 API 而不是直接 import esbuild：esbuild 是 vite 的传递依赖，
 // 在 pnpm 的严格 node_modules 里从脚本这儿解析不到（第一版就是这么炸的）。
 import { transformWithEsbuild } from "vite";
@@ -107,7 +108,7 @@ async function run(page, { scrollUp, patched }) {
   );
 }
 
-const browser = await chromium.launch();
+const browser = await chromium.launch({ channel: process.env.UKING_TEST_CHANNEL });
 const page = await browser.newPage({ deviceScaleFactor: 2, viewport: { width: 1100, height: 700 } });
 await page.addStyleTag({ content: XTERM_CSS });
 await page.addScriptTag({ content: XTERM_JS });

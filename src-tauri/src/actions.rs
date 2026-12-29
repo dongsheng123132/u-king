@@ -523,6 +523,7 @@ pub const LOCALLLM_DOWNLOAD: &str = "runtime.localllm.download";
 /// `ukrt undo` 每调一次回退一层 journal，重放会一路往回剥 —— 不满足「只登记幂等的写」。
 /// undo 仍留在 GUI（那里有一次点击等于一层的直觉），要上动作得先给 ukrt 一个
 /// 「回退到某个 journal id」的定点语义。
+pub const OPTIMIZER_RANK: &str = "runtime.optimizer.rank";
 pub const OPTIMIZER_APPLY: &str = "runtime.optimizer.apply";
 // 带进度的长任务（波次 3）
 pub const FOOTPRINT_REMOVE: &str = "runtime.footprint.remove";

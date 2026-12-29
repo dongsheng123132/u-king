@@ -10,8 +10,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { Bot, FileEdit, Terminal as TermIcon, Eye, Globe, Wrench, RotateCcw, AlertTriangle, Copy, Check, X, ChevronDown, ChevronRight, Info, Play, Loader2, FolderOpen, Cpu, File as FileIcon, Sparkles } from "lucide-react";
 import { resolvePath } from "../term/fileLinks";
-import { panelChatKey } from "../session";
-import { TurnRecovery, ackSavedTurns, finishTurn, invokeTurn, lastUser, latestGap, pendingTurn, readForReview, recordEvent, turnGap, validStoredGap, type TurnEnd, type TurnGap, type Stage } from "../TurnRecovery";
+import { useHistoryWindow } from "../HistoryWindow";
+import { usePanelHistory } from "./usePanelHistory";
+import { TurnRecovery, finishTurn, invokeTurn, lastUser, latestGap, pendingTurn, readForReview, recordEvent, turnGap, type TurnEnd, type TurnGap, type Stage } from "../TurnRecovery";
 import { DiffView } from "./DiffView";
 import { copyToClipboard } from "../../lib/clipboard";
 import { useDropZone, pathsToText } from "../../lib/fileDrop";
@@ -54,56 +55,9 @@ const CODEX_MODELS: { id: string; label: string }[] = [
 ];
 const MODEL_KEY = "uking.chatpanel.model.";
 
-// 对话历史持久化：存 localStorage（跨刷新/重启不丢，治「刷新后对话全清空」）。key 用 taskId
-// （= sessionId-engine，每会话每引擎一份）。工具输出可能很大，存档时截断防撑爆配额。
 function closeUnconfirmedTools(items: Item[]): Item[] {
   return items.map((it) => it.kind === "tool" && !it.done
     ? { ...it, done: true, isError: true, unconfirmed: true } : it);
-}
-
-function loadChatItems(key: string): Item[] | null {
-  try {
-    const raw = localStorage.getItem(panelChatKey(key));
-    const arr = raw === null ? [] : JSON.parse(raw);
-    if (!Array.isArray(arr) || !arr.every((it) => {
-      if (it?.kind === "text") return (it.role === "user" || it.role === "assistant") && typeof it.text === "string" && validStoredGap(it.gap);
-      if (it?.kind === "tool") return typeof it.name === "string" && (it.output == null || typeof it.output === "string");
-      return it?.kind === "usage" && typeof it.inTok === "number" && typeof it.outTok === "number";
-    })) return null;
-    return closeUnconfirmedTools(arr);
-  } catch {
-    return null;
-  }
-}
-function saveChatItems(key: string, items: Item[]) {
-  try {
-    // A single tool can contain a whole document. Limit the history copy, not the live event.
-    const trimmed = items.map((it) => {
-      if (it.kind !== "tool") return it;
-      const output = it.output && it.output.length > 4000 ? it.output.slice(0, 4000) + "\n…（历史已截断）" : it.output;
-      if (it.input && JSON.stringify(it.input).length > 16384) {
-        const input = it.input as Record<string, unknown>;
-        const paths = Object.fromEntries(Object.entries(input).filter(([k, v]) =>
-          (k === "file_path" || k === "path") && typeof v === "string" && v.length <= 2048));
-        return { ...it, input: paths, output, historyTrimmed: true };
-      }
-      return { ...it, output };
-    });
-    try {
-      localStorage.setItem(panelChatKey(key), JSON.stringify(trimmed));
-    } catch (err) {
-      if (!(err instanceof DOMException) || err.name !== "QuotaExceededError") throw err;
-      // Retry only this turn. Preserve all earlier turns, user messages and answers.
-      const start = lastUser(trimmed);
-      if (start < 0) return false;
-      const compact = trimmed.map((it, i) => i > start && it.kind === "tool"
-        ? { ...it, input: undefined, output: undefined, historyTrimmed: true } : it);
-      localStorage.setItem(panelChatKey(key), JSON.stringify(compact));
-    }
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /** 「多久没新动静就该提醒一句」。后端的硬死线是 300s（agent/claude.rs::STALL_SECS），
@@ -167,7 +121,8 @@ type ToolItem = {
 };
 type TextItem = { kind: "text"; gap?: TurnGap; role: "user" | "assistant"; text: string; detail?: string; needRecharge?: boolean };
 type UsageItem = { kind: "usage"; inTok: number; outTok: number; cacheRead: number; cacheWrite: number; costUsd: number; ms: number };
-type Item = TextItem | ToolItem | UsageItem;
+export type PanelItem = TextItem | ToolItem | UsageItem;
+type Item = PanelItem;
 
 function completePanelTurn(items: Item[], gap: TurnGap | undefined, text?: string): Item[] {
   const next = finishTurn(closeUnconfirmedTools(items), gap);
@@ -442,8 +397,6 @@ export function ChatPanel({
   composerFooter,
   modelPicker,
   onPreview,
-  seedPrompt,
-  onSeedSent,
   onSwitchToLight,
   onBusyChange,
   isClosing,
@@ -486,10 +439,6 @@ export function ChatPanel({
    *  本组件不拥有预览面板（那是 Chat 的），所以只发路径不自己渲染。不传则不显示预览按钮 ——
    *  **宁可没这个按钮，也不给一个点了没反应的**。 */
   onPreview?: (path: string) => void;
-  /** 宿主投进来的第一轮（护照交接）。发一次就够 —— 见下方 `seedSent`。不传＝没人交接过。 */
-  seedPrompt?: string | null;
-  /** 上面那一轮真发出去了。宿主的「已送达」由它签字。 */
-  onSeedSent?: () => void;
 }) {
   const { t } = useI18n();
   /** 矮屏（1366×768 客户区 ~688px）：这一栏的固定占用（顶部留白 + 空态留白 + 起手词 + 输入框）
@@ -498,31 +447,11 @@ export function ChatPanel({
   /** 这个面板驱动的是哪个大脑 —— 一切对客户说话的地方都用它，别再写死「Claude」
    *  （codex 引擎下显示「Claude 正在干活」是明确的错话，小白会照着它去排错 Claude）。 */
   const agentName = agent === "codex" ? "Codex" : "Claude";
-  // 无法解析或读取时保留旧存档，避免一挂载就用空数组覆盖上轮记录。
-  const unreadable = useRef(false);
-  const [items, setItems] = useState<Item[]>(() => {
-    const stored = loadChatItems(taskId);
-    unreadable.current = stored === null;
-    return stored ?? [];
-  });
-  const currentItems = useRef(items);
-  currentItems.current = items;
-  const savedItemsRef = useRef(items);
-  const [saveFailed, setSaveFailed] = useState(unreadable.current);
-  const [sendBlocked, setSendBlocked] = useState(false);
-  const persist = useCallback((snapshot: Item[]) => {
-    const saved = !unreadable.current && saveChatItems(taskId, snapshot);
-    if (saved) {
-      savedItemsRef.current = snapshot;
-      ackSavedTurns(snapshot, taskId, agent);
-    }
-    setSaveFailed(!saved);
-    return saved;
-  }, [taskId, agent]);
-  useEffect(() => {
-    if (unreadable.current || items === savedItemsRef.current) return;
-    persist(items);
-  }, [persist, items]);
+  const [busy, setBusy] = useState(false);
+  const [preparing, setPreparing] = useState(false);
+  const { items, setItems, currentItems, state: historyState, dirty, retryLoad,
+    persist, saveFailed, sendBlocked, setSendBlocked } = usePanelHistory(taskId, agent, busy);
+  const ready = historyState === "ready";
   // 单条移除（报错/无用消息可单独关，不必清空整段——治「报错只能靠刷新/清空消除」）
   const removeItem = useCallback((i: number) => setItems((prev) => prev.filter((_, j) => j !== i)), []);
   const [input, setInput] = useState(() => getSessionUiState(taskId).panelDraft ?? "");
@@ -619,7 +548,7 @@ export function ChatPanel({
     insertPaths,
     onError: (e) => setItems((prev) => [...prev, { kind: "text", role: "assistant", text: t("粘贴图片失败: {e}", { e }) }]),
   });
-  const [busy, setBusy] = useState(false);
+
   const [describing, setDescribing] = useState(false);
   const describingCountRef = useRef(0);
   /**
@@ -635,8 +564,8 @@ export function ChatPanel({
   const isClosingRef = useRef(isClosing);
   isClosingRef.current = isClosing;
   useEffect(() => {
-    onBusyChangeRef.current?.(busy || describing);
-  }, [busy, describing]);
+    onBusyChangeRef.current?.(busy || describing || preparing || dirty || pendingImages.length > 0);
+  }, [busy, describing, preparing, dirty, pendingImages.length]);
   useEffect(() => () => {
     onBusyChangeRef.current?.(false);
   }, []);
@@ -863,18 +792,24 @@ export function ChatPanel({
    * 护照交接就是这种：会话是被一张任务护照点名建出来的，进来第一轮由机器发。
    * 抽出来而不是复制一份：复制的那份迟早跟这份漂开，而漂开的那次正好是出事那次。
    */
-  const runTurn = useCallback(async (text: string) => {
-    if (!text || inFlightRef.current || describingCountRef.current > 0 || isClosingRef.current?.()) return false;
+  const runTurn = useCallback(async (text: string, titleText?: string) => {
+    if (!ready || !text || inFlightRef.current || describingCountRef.current > 0 || isClosingRef.current?.()) return false;
     const gap = pendingTurn();
     const turnId = gap.turnId;
     // 必须在 CLI 开始操作之前写入可核对的轮次。无法写入时保留旧存档和草稿。
     const history: Item[] = [...currentItems.current, { kind: "text", role: "user", text, gap }];
-    if (!persist(history)) {
+    inFlightRef.current = true;
+    onBusyChangeRef.current?.(true);
+    setPreparing(true);
+    const saved = await persist(history);
+    setPreparing(false);
+    if (!saved) {
+      inFlightRef.current = false;
       setSendBlocked(true);
       return false;
     }
     setSendBlocked(false);
-    inFlightRef.current = true;
+    if (titleText && lastUser(history) === 0) onFirstPrompt?.(titleText);
     activeTurn.current = turnId;
     turnBillingRef.current = "unknown";
     onBusyChangeRef.current?.(true);
@@ -893,10 +828,10 @@ export function ChatPanel({
     const sendModel = modelPicker ? modelPicker.value : model;
     await invokeTurn(`${agent}_send`, { taskId, turnId, prompt: text, cwd, model: sendModel || null, system: system ?? null }, applyEvent);
     return true;
-  }, [taskId, cwd, applyEvent, scrollToEnd, agent, system, model, modelPicker, onStatus, persist]);
+  }, [taskId, cwd, applyEvent, scrollToEnd, agent, system, model, modelPicker, onStatus, persist, ready, onFirstPrompt]);
 
   const send = useCallback(async () => {
-    if (isClosingRef.current?.()) return;
+    if (!ready || isClosingRef.current?.()) return;
     const text = input.trim();
     // 识图那段是 await，`busy` 在这期间仍是 false —— 必须用同步计数挡，否则第二次发送
     // 会和识图回来后的 `runTurn` 各起一轮，后端拒掉一条并抹掉还在流式那一轮的 busy。
@@ -934,31 +869,8 @@ export function ChatPanel({
         if (describingCountRef.current === 0) setDescribing(false);
       }
     }
-    if (isClosingRef.current?.()) return;
-    const sent = runTurn(prepared);
-    if (inFlightRef.current && !items.some((item) => item.kind === "text" && item.role === "user")) onFirstPrompt?.(text);
-    if (!await sent) restoreImages(text, images);
-  }, [input, items, onFirstPrompt, runTurn, takeImages, restoreImages, t]);
-
-  /**
-   * 护照交接的第一轮：宿主投进来一段状态，这里发一次就够。
-   *
-   * `seedSent` 认的是**内容**不是布尔：会话切来切去会重挂载，光用 `once` 布尔会在
-   * 重挂载后清零、把同一张护照再发一遍 —— 用户会看到 AI 反复接手同一个任务。
-   * `onSeedSent` 是**回执**，宿主那句「已送达」由它签字，不是宿主自己说的。
-   */
-  const seedSent = useRef<string | null>(null);
-  useEffect(() => {
-    const text = seedPrompt?.trim();
-    if (!text || seedSent.current === text) return;
-    seedSent.current = text;
-    // 重挂载或未确认的历史不能触发重放，也不能在发送失败时签收。
-    if (currentItems.current.length) return;
-    void runTurn(text).then(sent => {
-      if (sent) onSeedSent?.();
-      else setInput(draft => draft || text);
-    });
-  }, [seedPrompt, runTurn, onSeedSent]);
+    if (!await runTurn(prepared, text)) restoreImages(text, images);
+  }, [input, ready, runTurn, takeImages, restoreImages, t]);
 
   const interrupt = useCallback(() => {
     if (!inFlightRef.current || stopping.current) return;
@@ -974,11 +886,22 @@ export function ChatPanel({
   }, [taskId, agent, t]);
 
   const reset = useCallback(() => {
-    if (inFlightRef.current || describingCountRef.current > 0) return;
-    invoke(`${agent}_reset`, { taskId }).catch(() => {});
-    setItems([]);
-    streaming.current = false;
-  }, [taskId, agent]);
+    if (!ready || inFlightRef.current || describingCountRef.current > 0 || isClosingRef.current?.()) return;
+    inFlightRef.current = true;
+    setPreparing(true);
+    onBusyChangeRef.current?.(true);
+    const empty: Item[] = [];
+    void persist(empty).then(async ok => {
+      if (!ok) return;
+      setItems(empty);
+      setSendBlocked(false);
+      streaming.current = false;
+      await invoke(`${agent}_reset`, { taskId }).catch(() => {});
+    }).finally(() => {
+      inFlightRef.current = false;
+      setPreparing(false);
+    });
+  }, [taskId, agent, ready, persist]);
 
   // 输入框的 `@`（引用 cwd 里的文件）和 `/`（指令 + 起手词全表）。跟轻助手共用同一个 hook。
   // 这一侧的真指令只有「清空对话」—— 终端/文件面板归宿主管，这里编不出来就不列。
@@ -991,17 +914,19 @@ export function ChatPanel({
   });
 
   // 草稿和输入法预编辑会频繁更新。历史、操作权限或回调变化时才重建消息和文件卡片。
-  const historyRows = useMemo(() => <>{items.map((it, i) =>
+  const { start, earlier } = useHistoryWindow(items.length, active);
+  const historyRows = useMemo(() => <>{items.slice(start).map((it, offset) => {
+    const i = start + offset;
     /* A3：本轮文件汇总放在消耗尾注上方，只在 usage 节点前插一次（2026-09-06 Astra UI 规格） */
-    it.kind === "usage" ? (
+    return it.kind === "usage" ? (
       <div key={i}>
         <TurnFiles files={collectTurnFiles(items, i, cwd)} onPreview={onPreview} />
-        <Bubble item={it} onDismiss={busy ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
+        <Bubble item={it} onDismiss={busy || preparing ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
       </div>
     ) : (
-      <Bubble key={i} cwd={cwd} item={it} onDismiss={busy ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
-    ),
-  )}</>, [items, cwd, busy, removeItem, onPreview, onRunInTerminal, onRecharge]);
+      <Bubble key={i} cwd={cwd} item={it} onDismiss={busy || preparing ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
+    );
+  })}</>, [start, items, cwd, busy, preparing, removeItem, onPreview, onRunInTerminal, onRecharge]);
 
   const notReadyMsg = t("未检测到 {agent}，可先检查安装情况。", { agent: agent === "codex" ? "Codex" : "Claude Code" });
 
@@ -1106,6 +1031,7 @@ export function ChatPanel({
               </div>
             </div>
           )}
+          {earlier}
           {historyRows}
           <TurnRecovery gap={recovery} engine={agent} taskId={taskId} restore={restore} files={reviewFiles}
             hasOpenTools={tail.some(it => it.kind === "tool" && !!it.unconfirmed)}
@@ -1118,8 +1044,11 @@ export function ChatPanel({
       </div>
       {saveFailed && (
         <div role="alert" className="px-4 text-[12px] text-warning-700 dark:text-warning-400">
-          {sendBlocked ? t("未能保存本轮请求，尚未发送。请先复制草稿并检查本地存储。") : t("未能保存这次对话，请在关闭前复制需要的内容。")}
-          {!unreadable.current && !sendBlocked && !busy && <button type="button" className="ml-2 text-accent hover:underline"
+          {historyState === "failed" ? t("无法读取或迁移对话，已保留原记录。请检查本地存储后重试。")
+            : sendBlocked ? t("未能保存本轮请求，尚未发送。请先复制草稿并检查本地存储。") : t("未能保存这次对话，请在关闭前复制需要的内容。")}
+          {historyState === "failed" && <button type="button" className="ml-2 text-accent hover:underline"
+            onClick={retryLoad}>{t("重新读取对话")}</button>}
+          {ready && (!sendBlocked || dirty) && !busy && !preparing && <button type="button" className="ml-2 text-accent hover:underline"
             onClick={() => persist(items)}>{t("重新保存对话")}</button>}
         </div>
       )}
@@ -1187,7 +1116,7 @@ export function ChatPanel({
             onSend={() => void send()}
             onStop={interrupt}
             busy={busy}
-            disabled={busy || describing}
+            disabled={!ready || preparing || busy || describing}
             textareaRef={inputRef}
             menu={composer.menu}
             onKeyDown={composer.onKeyDown}
@@ -1201,7 +1130,7 @@ export function ChatPanel({
                就消失**的东西 —— 真正需要这些提示的时刻它已经不在了。教学挪进 `+` 菜单，
                那个随时点得开；`@` `/` 拖放照常能用。 */
             placeholder={
-              busy
+              historyState === "loading" ? t("正在读取对话…") : busy
                 ? t("{name} 正在干活…", { name: agentName })
                 : t("告诉 U-King，你想完成什么…")
             }

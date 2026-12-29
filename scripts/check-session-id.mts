@@ -16,7 +16,7 @@
  */
 import {
   chatEngineKey, diskTask, isDurableSession, legacyChatKey, newIdSuffix, newSessionId,
-  panelChatKey, promptTitle, rememberChatEngine, savedChatEngine,
+  panelChatKey, promptTitle, rememberChatEngine, savedChatEngine, legacyTerminalShortcut,
 } from "../src/opencodex/session.ts";
 
 let fail = 0;
@@ -141,6 +141,10 @@ console.log("\n6. 同前缀的新旧会话按完整键读取，面板和引擎�
     eq("切回 Claude", savedChatEngine(ids[0]), "claude");
     storage.set(chatEngineKey(ids[1]), "claude-cli");
     eq("不凭存储值自动开终端", savedChatEngine(ids[1]), "claude");
+    eq("旧 CLI 按钮", legacyTerminalShortcut(ids[1]), "claude");
+    storage.set(chatEngineKey(ids[1]), "hermes");
+    eq("旧 Hermes 按钮", legacyTerminalShortcut(ids[1]), "hermes");
+    eq("Hermes 不自动开启", savedChatEngine(ids[1]), "claude");
     eq("引擎偏好不覆盖聊天内容", storage.get(legacyChatKey(ids[0])), ids[0]);
   } finally {
     if (before) Object.defineProperty(globalThis, "localStorage", before);

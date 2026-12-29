@@ -52,6 +52,7 @@ try {
     const invoke = async (cmd, args) => {
       window.testCalls.push({ cmd, args });
       switch (cmd) {
+        case 'list_tasks': return [];
         case 'list_tools': return tools;
         case 'get_env': return { platform: 'windows', home_dir: 'C:/Users/demo', running_from_local: true, opened_dir: null };
         case 'get_driver_status': return driver;
@@ -78,6 +79,11 @@ try {
           if (id === 'runtime.provider.effective') result = { targets: [] };
           return { ok: true, version: 1, action_id: id, execution_id: 'demo', result };
         }
+        case 'term_snapshot_pending': return {sessions:[
+          {cwd:'D:/other',tool:'claude',cmd:'claude'},
+          {cwd:folder,tool:'codex',cmd:'codex exec demo'},
+        ]};
+        case 'term_window_plan': return {cwd:folder, cmd:'hermes',ticket:'1',opening:false,live:[]};
         case 'term_open': return 'demo-pty';
         default: return cmd.startsWith('plugin:event|') ? 1 : null;
       }
@@ -129,6 +135,8 @@ try {
   await page.getByTestId('toolhub-config-guide').click();
   await page.waitForFunction(() => window.testCalls.some(c => c.args?.url === 'https://mimo.mi.com/docs/zh-CN/tokenplan/integration/mimo-code'));
   await page.getByTestId('toolhub-batch-toggle').click();
+  // Obsolete identifiers may still have guide links, but must not enter the install queue.
+  assert.ok(await tile('mimo-code').isDisabled());
   const batch = ['codex', 'pi', 'antigravity-cli'];
   for (const id of batch) await tile(id).click();
   await page.getByTestId('toolhub-batch-install').click();
@@ -141,9 +149,19 @@ try {
     mkdirSync(process.env.UKING_PREVIEW, { recursive: true });
     await page.screenshot({ path: path.join(process.env.UKING_PREVIEW, 'install-result.png') });
   }
-  await page.goto(url + '?pane=terminal&cwd=' + encodeURIComponent(folder) + '&cmd=hermes', { waitUntil: 'domcontentloaded' });
+  await page.goto(url, { waitUntil:'domcontentloaded' });
+  const restore = page.getByTestId('toolhub-term-restore');
+  await restore.nth(1).waitFor();
+  assert.equal(await page.evaluate(() => window.testCalls.some(c => c.cmd === 'term_open')),false);
+  await restore.nth(1).evaluate(b => { b.click(); b.click(); });
+  await page.waitForFunction(() => window.testCalls.some(c => c.cmd === 'term_open'));
+  await page.getByTestId('toolhub-term-snapshot').waitFor({state:'hidden'});
+  assert.deepEqual(await page.evaluate(() => window.testCalls.filter(c => c.cmd === 'term_open').map(c => [c.args.cwd,c.args.initialCmd])),[[folder,null]]);
+  assert.equal(await page.evaluate(() => window.testCalls.some(c => c.cmd === 'term_snapshot_consume' || c.cmd === 'term_write')),false);
+  await page.goto(url + '?pane=terminal', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.testCalls.some(c => c.cmd === 'term_open'));
   const pty = await page.evaluate(() => window.testCalls.filter(c => c.cmd === 'term_open'));
+  assert.equal(pty.length, 1, 'Only the final mount can consume a launch');
   assert.ok(pty.some(c => c.args.cwd === folder && c.args.initialCmd === 'hermes'), 'Terminal window must pass cwd and initial command to native PTY');
   assert.equal(errors.length, 0, errors.join('\n'));
   console.log('PASS: restored installed agents visible, retired tools preserved for existing users, official sign-in label, Hermes folder launch, desktop launch, ordered batch install, preserved config, terminal cwd and initial command');

@@ -38,7 +38,8 @@ async function check(mode) {
             return args.task;
           case "list_tasks":
             return mode === "restore-skill" && sessionStorage.getItem("demo-task") ? [JSON.parse(sessionStorage.getItem("demo-task"))] : [];
-          case "chat_archive_load": return [];
+          case "chat_archive_snapshot": return {items:[],revision:"0".repeat(64)};
+          case "chat_archive_commit": return "1".repeat(64);
           case "chat_send":
             calls.push(["chat", args.model, args.apiKey, args.baseUrl, args.workspace]);
             window.sent = args.messages;

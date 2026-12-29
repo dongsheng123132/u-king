@@ -29,7 +29,8 @@
  *
  * 用法：先 `pnpm dev`，再 `node scripts/check-term-teardown.mjs`（换端口用 UKING_DEV_URL=）。
  */
-import { chromium } from "playwright";
+import { createRequire } from "node:module";
+const { chromium } = createRequire(import.meta.url)("playwright");
 import { writeFileSync, unlinkSync } from "node:fs";
 
 const URL = process.env.UKING_DEV_URL || "http://localhost:1430/";
@@ -129,7 +130,7 @@ process.on("exit", () => {
   }
 });
 
-const browser = await chromium.launch({ args: ["--use-gl=swiftshader", "--enable-unsafe-swiftshader"] });
+const browser = await chromium.launch({ channel: process.env.UKING_TEST_CHANNEL, args: ["--use-gl=swiftshader", "--enable-unsafe-swiftshader"] });
 
 /** 跑一档：挂上 → 等终端起来 → 卸载 → 回答「ErrorBoundary 出来了吗」。 */
 async function run(mode) {
