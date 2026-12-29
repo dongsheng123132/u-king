@@ -346,7 +346,6 @@ struct Probes {
     tool_harness_doctor: bool,
     #[cfg(windows)]
     uu_remote: bool,
-    codex_app: bool,
     clawx_app: bool,
     hermes_app: bool,
     ollama: bool,
@@ -384,12 +383,6 @@ fn probe_all() -> Probes {
         let tool_harness_doctor = s.spawn(|| crate::installer::tool_installed("harness-doctor"));
         #[cfg(windows)]
         let uu_remote = s.spawn(|| crate::installer::managed_desktop_installed("uu-remote"));
-        let codex_app = s.spawn(|| {
-            #[cfg(windows)]
-            { crate::installer::codex_app_installed() }
-            #[cfg(not(windows))]
-            { false }
-        });
         let clawx_app = s.spawn(|| {
             #[cfg(windows)]
             { crate::providers::clawx_app_installed() }
@@ -427,7 +420,6 @@ fn probe_all() -> Probes {
             tool_harness_doctor: tool_harness_doctor.join().unwrap_or(false),
             #[cfg(windows)]
             uu_remote: uu_remote.join().unwrap_or(false),
-            codex_app: codex_app.join().unwrap_or(false),
             clawx_app: clawx_app.join().unwrap_or(false),
             hermes_app: hermes_app.join().unwrap_or(false),
             ollama: ollama.join().unwrap_or(false),
@@ -614,16 +606,6 @@ pub fn scan() -> Vec<FootprintItem> {
             warn_tool,
         ));
     }
-    if p.codex_app {
-        v.push(FootprintItem::new(
-            "tool-codex-app",
-            "aitool",
-            "Codex 桌面版",
-            "Microsoft Store / MSIX 应用 OpenAI.Codex".into(),
-            false,
-            warn_tool,
-        ));
-    }
     if p.clawx_app {
         v.push(FootprintItem::new(
             "tool-clawx",
@@ -792,8 +774,6 @@ pub fn remove(id: &str, on_log: &(dyn Fn(&str) + Send + Sync)) -> Result<String,
         // Cline 已下架（2026-09-08）：只保留存量卸载（npm 全局包，走官方 npm uninstall，不 rm）。
         "tool-cline" => npm_uninstall("cline", on_log),
 
-        #[cfg(windows)]
-        "tool-codex-app" => uninstall_appx("OpenAI.Codex", on_log),
         #[cfg(windows)]
         "tool-clawx" => uninstall_app(crate::tools::find_clawx_exe(), on_log),
         #[cfg(windows)]
@@ -1075,23 +1055,6 @@ fn pip_uninstall(pkg: &str, on_log: &(dyn Fn(&str) + Send + Sync)) {
     let _ = c.output();
 }
 
-/// 卸载 Appx/MSIX 包（Codex 桌面版）。仅 Windows。
-#[cfg(windows)]
-fn uninstall_appx(name: &str, on_log: &(dyn Fn(&str) + Send + Sync)) -> Result<String, String> {
-    on_log("正在卸载 Codex 桌面版…");
-    let ps = format!("Get-AppxPackage -Name {name} | Remove-AppxPackage");
-    let out = Command::new(crate::installer::system_tool("powershell"))
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("启动卸载失败: {e}"))?;
-    if out.status.success() {
-        Ok("已卸载 Codex 桌面版".into())
-    } else {
-        Err(format!("卸载失败：{}", String::from_utf8_lossy(&out.stderr).trim()))
-    }
-}
-
 // 前端 App.tsx 里 UNINSTALLABLE 集合镜像下方 match 支持的 tool_id（url 型第三方工具 UU远程
 // 不由我们装，不提供一键卸载）。改这里的支持列表时同步前端那份。
 // 例外：harness-doctor / hermes-app / open365 三个分支只供「装机·体检」逐项清理老客户机上的
@@ -1150,8 +1113,6 @@ pub fn uninstall_ai_tool(tool_id: &str, on_log: &(dyn Fn(&str) + Send + Sync)) -
         }
         "ollama" => uninstall_ollama(on_log),
 
-        #[cfg(windows)]
-        "codex-app" => uninstall_appx("OpenAI.Codex", on_log),
         #[cfg(windows)]
         "clawx" => uninstall_app(crate::tools::find_clawx_exe(), on_log),
         #[cfg(windows)]

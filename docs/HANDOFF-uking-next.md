@@ -11,9 +11,17 @@
 | 直接作图 | 点 AI 创作就能描述画面或拖入参考图。生成会计费。二维码工具留在作图页右上方。 | 从作图记录找回原图。若生成超时先核账，下载失败时优先继续下载。 |
 | 多图比稿与排版 | 点「在线画布」在浏览器中打开 OpenTu。 | 本机不传递文稿、文件或设备 Key，作品不自动同步。 |
 | 做歌曲、短剧、视频或配音 | 在 AI 创作中点技能直接进 U-Chat。点示例只填入输入框，也可以直接说需求。发送后在同一会话改稿和确认制作。 | 回工作台打开原对话，或在对应技能中点「最近作品」。 |
-| 用外部 CLI | 从常驻的「CLI 与技能」确认工具、查看用法或按需安装技能。原有示例、导出、同步、卸载备份和教程仍在。 | 继续使用原工具与原配置。内置 U-Chat 无需额外安装技能包。 |
+| 用外部 CLI | 从常驻的「CLI 与技能」确认工具、查看用法或按需安装技能。保留示例、导出、同步和卸载备份。「试试 CLI」直达「我的 AI」同一套练习。 | 继续使用原工具与原配置。内置 U-Chat 无需额外安装技能包。 |
 
 「我的 AI」里的折叠快捷入口和 AI 创作使用同一组技能 ID。窄窗口的四个技能合为一个下拉框，画布、作图和 CLI 导引仍可见。旧视频和歌曲链接进入对应技能。旧 `uking.studio.last` 只保留原值，打开创作页默认作图。
+
+## 本轮工具精简
+
+- 已合入工具与设置分支 `49dff72`。「我的 AI」首排推荐 Claude Code、Codex CLI、Antigravity CLI。已有任一工具可直接练习。agy 用自己的 Google 账号，不切换驱动。未装时默认引导安装 Claude Code。
+- 「AI 优化大师」保留独立入口，体检不需要充值。去掉排名和分数上报，优化和复原需确认。账单去掉「晒用量报告」，保留实际账单、本机估算和导出。创作海报二维码继续使用原有的 QrMerge。
+- 「AI 设置 → 高级 → 本地模型」复用 `runtime.localllm.inspect`。按需列出本地 Ollama 模型，排除云标签和无法安全拼接的名称。用户自己复制命令，llama.cpp 显示由 U-King 启动并已监听的地址。未接入自动下载和自动运行，旧链接也进入高级设置。
+- CLI 下载沿用原货架。只接受分片完整且大小明确的 GGUF，下载先写 .part，核对下载退出码、字节数和文件头。已有同名文件不符时保留并提示换目录。目标盘不支持硬链接时需手动改名。此检查不等于模型推理可用。
+- 会话、终端和安装器分支 `640f4d6` 暂时独立。整合前须逐项核对保存、恢复和归档行为，保留新手练习与创作技能的现有路径。Windows 真机升级另验。
 
 ## 在 `37e8480` 基础上的精简
 
@@ -23,7 +31,7 @@
 
 ## 数据和计费边界
 
-- WorkBuddy、ClawX、Codex 桌面版撤出首页新装、批量安装和安装向导。已安装的应用继续显示，Codex CLI 继续提供。保留已配置的 ClawX 设置和已装版本明确确认后的修复。没有卸载、迁移、删除配置或清理历史。底层检测和兼容命令暂留。
+- WorkBuddy、ClawX 只保留已装入口和旧配置。U-King 不再安装、启动或卸载 Codex 桌面版，旧列表即使报已装也不显示。保留旧客户端清单、只读检测和历史备份，不碰用户安装。批量写 Codex 配置要求检测到 CLI，沿用对现有登录和自定义配置的保护。已有的 Codex 路由可在「AI 设置 → 高级」关闭并恢复。
 - 练习的 `runtime.lesson.prepare` 只在新目录 `~/U-King-Labs/market-<id>` 写入三份虚构记录。相同编号重入不覆盖。复制提示不会向终端注入回车。用户自行控制实际 CLI 的目录授权和提交。连通测试、发送内容可能计费。
 - 选择技能时只新建或复用尚未发送的相应轻助手会话。会话 ID 下只新增技能类型偏好，已有会话、存档和 Key 不迁移。手动发送后适用原对话计费和存档规则。彻底删除会话时清理关联偏好。
 - U-Chat 只加载内置 `uking-aigc/SKILL.md` 的公共段与当前技能段。最后一条有效的完整稿件才出现制作操作。普通讨论不会自动触发媒体提交。模型仍无权替用户确认付费动作。
@@ -45,7 +53,7 @@ export UKING_PARITY_EXE="$PWD/src-tauri/target/debug/u-king-mini"
 pnpm run action-parity:verify
 env HOME="$UKING_TEST_HOME" USERPROFILE="$UKING_TEST_HOME" "$UKING_PARITY_EXE" --term-session-test
 node --test scripts/check-studio-cli.mjs scripts/test-reel.mjs scripts/check-xiapan-media.mjs scripts/check-xiapan-music.mjs scripts/check-creator-cli.mjs
-for suite in cli-lesson codex-astra skillpack-ui draw-recovery install-scope session-navigation manager-launch chat-interruption
+for suite in tool-trim cli-lesson codex-astra skillpack-ui draw-recovery install-scope session-navigation manager-launch chat-interruption
 do
   node "scripts/check-$suite.mjs"
 done

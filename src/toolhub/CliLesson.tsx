@@ -7,6 +7,7 @@ import { copyToClipboard } from "../lib/clipboard";
 import type { ToolInfo } from "../App";
 
 const call = createTauriActionClient(invoke, { surface: "gui:cli-lesson" });
+const practiceCommands = new Map([["claude-code", "claude"], ["codex", "codex"], ["antigravity-cli", "agy"]]);
 const primary = "inline-flex items-center justify-center gap-1.5 rounded-lg bg-accent px-3 py-2 text-xs font-semibold text-white hover:bg-accent-600 disabled:opacity-50";
 const link = "inline-flex items-center gap-1.5 rounded-lg px-2 py-2 text-xs font-medium text-accent hover:bg-accent/[0.08] disabled:opacity-50";
 type Folder = { cwd: string; output: string | null; pristine: boolean };
@@ -36,9 +37,10 @@ export function CliLesson({ tools, choice, setChoice, describe, detecting, open,
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const installed = tools.filter(x => x.installed && (x.id === "claude-code" || x.id === "codex"));
+  const installed = tools.filter(x => x.installed && practiceCommands.has(x.id));
   const tool = installed.find(x => x.id === choice) ?? installed[0];
-  const service = tool && describe(tool);
+  const agy = tool?.id === "antigravity-cli";
+  const service = agy ? t("用自己的 Google 账号登录 agy") : tool && describe(tool);
   const launch = async () => {
     if (!tool || busy || detecting) return;
     setBusy(true);
@@ -48,7 +50,7 @@ export function CliLesson({ tools, choice, setChoice, describe, detecting, open,
       const plan = await call(ACTION.RUNTIME_TOOL_LAUNCH, { tool_id: tool.id }, { confirmed: true });
       if (!plan.ok) throw new Error(plan.error.message);
       const next = plan.result as { next?: string; launch_cmd?: string; message?: string };
-      if (next.next !== "embedded_pty" || next.launch_cmd !== (tool.id === "codex" ? "codex" : "claude")) {
+      if (next.next !== "embedded_pty" || next.launch_cmd !== practiceCommands.get(tool.id)) {
         throw new Error(next.message || t("请先检查工具是否可以启动。"));
       }
       let id = attempt;
@@ -94,7 +96,7 @@ export function CliLesson({ tools, choice, setChoice, describe, detecting, open,
             onClick={launch} className={primary} disabled={busy}>
             {busy ? t("正在打开…") : attempt ? t("打开练习终端") : t("新建示例并打开终端")}<ArrowRight size={14} />
           </button>
-          <button type="button" className={link} onClick={manage} disabled={busy}>{t("查看模型设置")}</button>
+          {!agy && <button type="button" className={link} onClick={manage} disabled={busy}>{t("查看模型设置")}</button>}
         </div>
         {attempt && <div className="flex flex-wrap gap-1 items-center">
           <CheckOutput id={attempt} key={attempt} />

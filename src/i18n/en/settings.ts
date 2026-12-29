@@ -1,7 +1,7 @@
 /** 英文覆盖字典 · AI 设置 / 驱动 UI（Manager + components/*）。key = 中文原文，value = English。 */
 export const settings: Record<string, string> = {
   "试连会请求模型回复，可能计费。": "Testing requests a model reply and may incur charges.",
-  "工具状态与 Codex 路由": "Tool status and Codex routing",
+  "工具状态、本地模型与 Codex 路由": "Tool status, local models and Codex routing",
   "试连（可能计费）": "Test (may incur charges)",
   "测试连通会向所选模型发送一次请求，可能计费。": "A connection test sends one request to the selected model. Charges may apply.",
   // ---- Manager：设置页底部技术支持行（2026-10-21 从侧栏页脚搬来）----
@@ -161,7 +161,6 @@ export const settings: Record<string, string> = {
   "本机用量估算（含自带 Key）": "Local usage estimate (includes your own keys)",
   "这段时间没有本机用量记录": "No local usage recorded for this period",
   "按公开报价估算，可能包含钱包已扣的用量，请勿相加。": "Estimates use public prices and may overlap with wallet charges. Do not add them together.",
-  "近 {n} 天本机预估花费": "Estimated local cost over {n} days",
   "预估合计": "Estimated total",
   "每日消耗（最近 14 天）": "Daily usage (last 14 days)",
   今日: "Today",
@@ -279,8 +278,17 @@ export const settings: Record<string, string> = {
   "ClawX 可在上方 Tab 一键切；Hermes 走图文教程":
     "ClawX: switch in the tabs above; Hermes: use the illustrated guide",
   "各模型获取 API Key 教程": "How to get an API Key for each model",
-  "检测到 Codex 桌面版：它和 CLI 共用同一份配置，这里切一次两边都生效，不用另外配。":
-    "Codex desktop app detected: it shares one config file with the CLI, so switching here applies to both — no separate setup needed.",
+  "修改 Codex 配置会影响共用该配置的其他客户端。": "Codex settings apply to all clients sharing the same configuration.",
+  "本地模型": "Local models",
+  "检测本机的 Ollama 和 llama.cpp。不会下载模型或修改配置。": "Check for Ollama and llama.cpp on this computer. No downloads or configuration changes.",
+  "检测本机模型": "Find local models",
+  "检测失败，请确认本机服务已启动后重试。": "Check that the local service is running and try again.",
+  "复制 Ollama 命令": "Copy Ollama command",
+  "复制 Codex 命令": "Copy Codex command",
+  "复制 llama.cpp 地址": "Copy llama.cpp address",
+  "请确认终端连接本机 Ollama，再粘贴运行。Codex 需要支持工具调用的模型。": "Check that your terminal connects to local Ollama before pasting. Codex requires a model with tool support.",
+  "没有可用的本地模型。请先在 Ollama 下载模型，再重新检测。": "No local models available. Download a model in Ollama and try again.",
+  "未检测到本机服务。请启动 Ollama 或通过 U-King CLI 启动 llama.cpp，再重新检测。": "No local service detected. Start Ollama or launch llama.cpp from the U-King CLI and try again.",
 
   // 桌面 App 状态条
   "桌面 App（图形版）": "Desktop apps (GUI)",

@@ -23,6 +23,8 @@ export const toolhub: Record<string, string> = {
   "用中文把 3 份示例记录整理成一张待办清单": "Turn three sample notes into one to-do list",
   "收起练习": "Hide practice",
   "继续练习": "Resume practice",
+  "用自己的 Google 账号登录 agy": "Sign in to agy with your Google account",
+  "在 U-Chat 里创作可跳过安装。初次用终端，可用 Claude Code、Codex 或 agy 练习整理示例文件。": "U-Chat needs no extra installation. New to the terminal? Try organizing sample files with Claude Code, Codex or agy.",
   "试试 CLI": "Try the CLI",
   "周六市集有一项任务临时改期。用虚构记录练习，不需要选自己的文件夹。": "One deadline changed at the Saturday market. Practice with fictional notes in a separate folder.",
   "沿用当前工具的账号和模型。发送后可能按量计费，练习不会切换配置。": "Keep using your current account and model. Sending may incur charges. Practice will not change your settings.",

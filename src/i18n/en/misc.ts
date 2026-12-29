@@ -1,4 +1,4 @@
-/** 英文覆盖字典 · 进阶/连接器/动态/教程（Advanced/Connectors/Feed/Tutorial）+ 一批通用词。 */
+/** 英文覆盖字典 · 进阶/连接器/动态（Advanced/Connectors/Feed）+ 一批通用词。 */
 export const misc: Record<string, string> = {
   "（{n}）": "({n})",
   "本机": "This PC",
@@ -140,97 +140,6 @@ export const misc: Record<string, string> = {
     "This doesn't affect install, top-up, image or video. Once the network is back, click “Refresh” to see the latest.",
   "暂时还没有内容，过段时间再来看看～": "No content yet — check back a bit later~",
   "点任意一条用浏览器打开详情": "Click any item to open its details in the browser",
-
-  // ── Tutorial.tsx ───────────────────────────────────────────────
-  "几步开始用 AI · 完全不用懂电脑": "Start using AI in a few steps · no computer skills needed",
-  "U-King 是一个「AI 管家」。它已经帮你把全球最强的 AI 都装好、配好了，你只要照下面几步点一点，就能像微信聊天一样跟 AI 对话——让它写文章、写代码、做表格、查资料、画图，都行。":
-    "U-King is an “AI butler”. It has already installed and configured the world's best AI for you — just follow the steps below and click a few times, and you can chat with AI like on WeChat: writing articles, code, spreadsheets, research, drawing, all of it.",
-  "在「我的 AI」一键装好 Claude Code（最强编程 agent）+ 终端环境":
-    "Install Claude Code (the strongest coding agent) + terminal environment in one click from “My AI”",
-  "新手首选 ": "The top pick for beginners is ",
-  "——全球公认最强的编程 AI，在「我的 AI」里点一键安装，U-King 会帮你":
-    " — the coding AI widely regarded as the strongest in the world. Click one-click install in “My AI” and U-King will ",
-  "自动下载、安装、配好 AI": "automatically download, install, and set up the AI",
-  "，你只要等它装完。想要图形界面（像微信一样点点就能用）也可以额外装":
-    " for you — just wait for it to finish. If you'd also like a GUI (click-based, just like WeChat), you can additionally install ",
-  "去「我的 AI」": "Go to “My AI”",
-  "，在「进阶 / App 版」页可装，非必须。": " — available on the “Advanced / App version” page, not required.",
-  "打开工作台，跟 AI 说话": "Open the workspace and talk to the AI",
-  "装好后点「进 U-Workspace 开始干活」。想要最全能力，在工作台右上角点「终端」，输入 ":
-    "After installing, click “Enter U-Workspace to start working”. For full capability, click “Terminal” at the top-right of the workspace and type ",
-  " 回车即可；不想碰终端，直接在对话框里说人话就行，底下跑的是同一个 Claude Code、同一个 Key。若额外装了 ClawX，第一次打开 Windows 可能弹「是否允许访问网络」，":
-    " and press Enter; if you'd rather not touch the terminal, just type in plain language in the chat box — it runs the same Claude Code with the same key underneath. If you also installed ClawX, Windows may pop up an “Allow network access?” dialog on first launch — ",
-  "一定要点【允许访问】": "you must click [Allow access]",
-  "，不然 AI 连不上。": ", otherwise the AI can't connect.",
-  "第一次用，先充值开通（¥20 起，够聊很久）": "First time: top up to activate (from ¥20, enough for a long time)",
-  "AI 是按量计费的，": "AI is billed by usage; ",
-  "第一次使用前需要先充值开通": "you need to top up to activate before first use",
-  "。在「AI 设置 → 账号 · 充值」里点":
-    ". In “AI Settings → Account & Top-up”, click ",
-  "「充值」": "“Top up”",
-  "，会自动填好你这台电脑的专属 Key，微信扫码即可，": " — it auto-fills this PC's dedicated key; just scan with WeChat to pay. ",
-  "¥20 起充，¥1 = 50 万 token": "From ¥20, ¥1 = 500,000 tokens",
-  "，到账即时、余额永久有效、不用不扣。": " — credited instantly, balance never expires, no charge when unused.",
-  "像聊天一样打字，回车发送": "Type like chatting, press Enter to send",
-  "在 U-Workspace 的对话框或终端里直接打字，比如「": "Type directly in U-Workspace's chat box or terminal, e.g. “",
-  "帮我写一封请假邮件": "Write me a leave-request email",
-  "」，按回车，AI 就会回你。想让它做啥就直说，说中文就行。":
-    "”, press Enter, and the AI replies. Just say what you want — Chinese is fine.",
-  "就这么简单。剩下的，问 AI 自己就好。": "That's it. For the rest, just ask the AI itself.",
-  "AI 能帮你做什么？（直接打字问它就行）": "What can AI do for you? (just type and ask)",
-  "写文章 / 邮件": "Write articles / emails",
-  "「帮我写一份述职报告」": "“Write me a performance report”",
-  "写代码 / 改 bug": "Write code / fix bugs",
-  "「写个 Excel 自动改名脚本」": "“Write a script to auto-rename in Excel”",
-  "做表格 / 整理数据": "Make tables / organize data",
-  "「把这段文字整理成表格」": "“Turn this text into a table”",
-  "翻译 / 润色": "Translate / polish",
-  "「把这段翻成地道英文」": "“Translate this into natural English”",
-  "查资料 / 出主意": "Research / brainstorm",
-  "「给孩子起 10 个名字」": "“Suggest 10 names for a baby”",
-  "AI 画图": "AI drawing",
-  "在「AI 作图」里输入即可": "Just type in “AI Image”",
-  "想要更聪明的回答？在「我的 AI」每个工具下点「单独给这个工具换模型（高级）」可":
-    "Want smarter answers? Under each tool in “My AI”, click “Switch model for this tool (advanced)” to ",
-  "换 AI": "change the AI",
-  "——不确定就用": " — if unsure, use ",
-  "「DeepSeek V4 Pro（推荐）」": "“DeepSeek V4 Pro (recommended)”",
-  "，又快又省；要写代码 / 攻难题，换": ", fast and economical; for coding / hard problems, switch to ",
-  " 系更强（更费额度）。每个选项下都有一句人话说明。":
-    " for more power (uses more quota). Each option has a plain-language note.",
-  "新手常见问题": "Beginner FAQ",
-  "要花钱吗？怎么才能开始用？": "Does it cost money? How do I get started?",
-  "用 AI 是按量计费的（说几句话花几分钱）。": "AI is billed by usage (a few sentences cost a few cents). ",
-  "第一次使用需要先充值开通": "You need to top up to activate before first use",
-  "——充值入口在「AI 设置 → 账号 · 充值」，":
-    " — the top-up entry is in “AI Settings → Account & Top-up”. ",
-  "¥20 起充": "From ¥20",
-  "，到账即时、余额永久有效、不用不扣，¥20 通常够聊很久。":
-    " — credited instantly, balance never expires, no charge when unused; ¥20 usually lasts a long time.",
-  "Claude Code 图标是灰色的、点不动？": "The Claude Code icon is grey and won't click?",
-  "那是还没装好。在「我的 AI」里点它的「安装」，U-King 会自动帮你下载安装（会显示进度），等它装完就能在工作台里用了。":
-    "It isn't installed yet. Click its “Install” in “My AI” and U-King will download and install it for you (with progress); once done you can use it in the Workbench.",
-  "装了 ClawX 但一直转圈、连不上 AI？": "Installed ClawX but it keeps spinning and can't connect to the AI?",
-  "八成是第一次打开时那个「是否允许访问网络」的窗口被点了「取消」。解决：关掉 ClawX，回 U-King 重新点「打开 ClawX」，这次弹窗点【允许访问】即可。详见盘内《第一次打开 ClawX 必看》。ClawX 是可选的图形界面，不装它同样能用 Claude Code。":
-    "Most likely the “Allow network access?” dialog on first launch was clicked “Cancel”. Fix: close ClawX, go back to U-King and click “Open ClawX” again, and this time click [Allow access] on the popup. See “Read Me First When Opening ClawX” on the drive. ClawX is an optional GUI — you can use Claude Code just fine without it.",
-  "充了钱但还是说余额不足 / 连不上？": "Paid but it still says insufficient balance / can't connect?",
-  "回到「AI 设置」点一下「测试连通 / 查询余额」刷新一下。还不行就看盘内《常见故障排查手册》，或按《远程协助看这里》联系我们远程帮你弄。":
-    "Go back to “AI Settings” and click “Test connection / Check balance” to refresh. If it still fails, see “Troubleshooting Handbook” on the drive, or follow “Remote Help Here” to contact us for remote assistance.",
-  "怎么看还剩多少额度？怎么充值？": "How do I see my remaining balance? How do I top up?",
-  "余额显示在「AI 设置」页顶部（多少万 token）。要充值去「AI 设置 → 账号 · 充值」点充值按钮，会打开充值页、自动填好你的 Key，微信扫码即可，¥20 起充，到账即时、永久有效。":
-    "Your balance (in tokens) is shown at the top of “AI Settings”. To top up, go to “AI Settings → Account & Top-up” and click the top-up button — it opens the top-up page with your key pre-filled; pay by WeChat QR, from ¥20, credited instantly and never expires.",
-  "家里 / 单位几台电脑能共用吗？": "Can several PCs at home / work share it?",
-  "可以。同一个 Key（额度）能同时配到多台电脑、手机 App 上用，额度共享、一起扣。在「接入指南」里复制 Key，按上面的说明配到别的设备即可。":
-    "Yes. The same key (quota) can be configured on multiple PCs and phone apps at once, sharing and drawing down the same quota. Copy the key in “Setup Guide” and set it up on other devices per the instructions above.",
-  "关掉窗口 AI 就停了吗？": "Does closing the window stop the AI?",
-  "U-King 点右上角「缩到托盘」是最小化到右下角，还在后台跑。ClawX 是独立程序，直接关它的窗口即可。点工具卡的「打开终端」会弹出独立的终端窗口，关掉 U-King 也不影响它。":
-    "Clicking “Minimize to tray” in U-King's top-right minimizes it to the bottom-right and keeps it running in the background. ClawX is a standalone program — just close its window. Clicking “Open terminal” on a tool card pops up a separate terminal window that isn't affected by closing U-King.",
-  "下面是给进阶用户看的「接入指南」——把这台电脑的 AI 额度配到手机 App、其它软件里用。新手可以先不看。":
-    "Below is the “Setup Guide” for advanced users — how to use this PC's AI quota in phone apps and other software. Beginners can skip it for now.",
-
-  "正在打开…": "Opening…",
-  "打开失败": "Failed to open",
-  "重新打开": "Reopen",
 
   // ── 通用词（原 Experts.tsx / experts.ts 的标签；专家墙 2026-10-04 删除后仍被其它页引用，故保留） ──
   "全部": "All",

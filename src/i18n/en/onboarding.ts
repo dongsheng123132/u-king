@@ -128,7 +128,6 @@ export const onboarding: Record<string, string> = {
   // ---------------- Wizard.tsx ----------------
 
   // Tool names (TOOL_NAMES data, rendered via t())
-  "Codex 桌面版": "Codex Desktop",
   "OpenClaw CLI（原版）": "OpenClaw CLI (original)",
   "Claude 桌面版": "Claude Desktop",
 
@@ -140,18 +139,6 @@ export const onboarding: Record<string, string> = {
   "算了，先逛逛": "Never mind, I'll just look around",
   "好，随时可以从「我的 AI」页重新开始。": "OK. You can restart anytime from the “My AI” page.",
 
-  // pickTools — one-click full install
-  "好嘞，开始一键全安装 👇 ": "Alright, starting the one-click full install 👇 ",
-  "先帮你装好主力工具「图形版 ClawX」（点开就能聊），再":
-    "First I’ll install the main tool “ClawX (GUI)” (chat right away), then ",
-  "依次": "then ",
-  "依次装 Claude Code、Codex（命令行版 + 桌面版）、Hermes、OpenClaw，":
-    "install Claude Code, Codex (CLI + desktop), Hermes and OpenClaw in turn, ",
-  "全程走国内加速 + 自动验证修复。装完自动接好虾盘云驱动，并打通「AI 之间互相调用」，开箱即用。":
-    "using domestic acceleration + auto verify & repair throughout. Once done it auto-connects the Xiapan Cloud provider and enables “AIs calling each other” — ready out of the box.",
-  "一键全安装": "One-click full install",
-  "装 Codex（命令行 + 桌面版）": "Install Codex (CLI + desktop)",
-  "装 Codex 桌面版": "Install Codex Desktop",
   "装 Codex 命令行版": "Install Codex CLI",
   "装 Claude Code": "Install Claude Code",
   "两个都装": "Install both",
@@ -161,41 +148,17 @@ export const onboarding: Record<string, string> = {
   "我再想想，看看其他选项": "Let me think — show other options",
   "Claude Code 和 Codex 都已经在了，直接进入驱动配置（改底层 API 指向国内）。":
     "Claude Code and Codex are both installed. Going straight to provider setup (point the underlying API to China).",
-  "Claude Code 和 Codex CLI 都在了。还可以装 Codex 桌面版（图形界面，跟 CLI 共用同一份驱动配置），或直接配驱动。":
-    "Claude Code and Codex CLI are both installed. You can also install Codex Desktop (GUI, shares the same provider config as the CLI), or configure the provider directly.",
   "跳过，直接配驱动": "Skip, configure provider",
   "直接配驱动": "Configure provider directly",
   "想装哪个？我推荐 Claude Code（最强编程 agent），装好后用国内驱动直连，不用翻墙。":
     "Which do you want to install? I recommend Claude Code (the strongest coding agent); once installed, connect directly via a domestic provider — no VPN needed.",
   "装 {tool}": "Install {tool}",
 
-  // manualCodexApp
-  "没关系，我已经为你打开「Codex 手动安装教程」网页 📖，照着点几下就能装好。也可以直接用下面的按钮 👇\n\n【方式一·推荐】微软商店：点「打开微软商店」→ 在商店页点【获取 / 安装】，等进度跑完。\n【方式二】商店打不开就点「商店网页版」，用浏览器登录微软账号后点【获取】。\n【方式三】点「下载安装包」直接下安装包（约 664MB），下完在浏览器「下载」里双击它装。\n\n⚠️ 微软商店是后台慢慢装的：进度条跑到 100% 才算装好，刚点完可能这里还检测不到，属正常。":
-    "No worries — I’ve opened the “Codex manual install guide” page 📖 for you; a few clicks and it’s done. You can also use the buttons below 👇\n\n[Option 1 · Recommended] Microsoft Store: click “Open Microsoft Store” → on the store page click [Get / Install] and wait for it to finish.\n[Option 2] If the store won’t open, click “Store web version”, sign in to your Microsoft account in the browser, then click [Get].\n[Option 3] Click “Download installer” to download the package directly (about 664MB); when done, double-click it in the browser’s “Downloads” to install.\n\n⚠️ The Microsoft Store installs in the background: it’s only done when the progress bar hits 100%. Right after clicking it may not be detected here yet — that’s normal.",
-  "打开微软商店 ⭐": "Open Microsoft Store ⭐",
-  "商店网页版": "Store web version",
-  "下载安装包（664MB）": "Download installer (664MB)",
   "看教程网页": "View guide page",
   "装好了，重新检测": "Installed — re-check",
-  "打开微软商店": "Open Microsoft Store",
-  "已为你拉起微软商店。在商店页点【获取 / 安装】，等进度条 100% 装完再回来点「装好了，重新检测」。":
-    "Opened the Microsoft Store for you. On the store page click [Get / Install]; once the progress bar reaches 100%, come back and click “Installed — re-check”.",
-  "已打开微软商店网页版，点【获取】即可。装完回来点「装好了，重新检测」。":
-    "Opened the Microsoft Store web version — just click [Get]. When done, come back and click “Installed — re-check”.",
-  "下载安装包": "Download installer",
-  "已开始下载 Codex 安装包（.msix，约 664MB）。下完到浏览器「下载」里双击它，按提示装好后回来点「装好了，重新检测」。":
-    "Started downloading the Codex installer (.msix, about 664MB). When done, double-click it in the browser’s “Downloads”, follow the prompts to install, then come back and click “Installed — re-check”.",
   "已重新打开教程网页。": "Reopened the guide page.",
-  "✅ 检测到 Codex 桌面版已装好，继续帮你配驱动。":
-    "✅ Detected Codex Desktop is installed. Continuing with provider setup.",
-  "我再等等，重新检测": "Wait a bit more, re-check",
-  "知道了，先跳过": "Got it, skip for now",
   "先跳过": "Skip for now",
-  "好。如果商店里 Codex 已经装完了，这里还没认出来，多半是需要重启程序刷新 —— 把 U-King 整个关掉（右下角托盘图标 → 退出），再双击桌面/U盘里的 U-King.exe 重新打开，就能识别 Codex 了。":
-    "OK. If Codex has finished installing in the store but isn’t recognized here yet, it usually just needs a restart to refresh — close U-King entirely (tray icon at the bottom-right → Exit), then double-click U-King.exe on the desktop / USB drive to reopen, and Codex will be recognized.",
-  "再等等，重新检测": "Wait more, re-check",
-  "💡 提示：请先确认商店里 Codex 的进度条已经 100%（商店里按钮变成「打开」就是装完了）。确认装完后还检测不到的话，把 U-King 彻底关掉重开一次即可识别。":
-    "💡 Tip: first confirm the Codex progress bar in the store is at 100% (when the store button turns to “Open”, it’s done). If it’s still not detected after that, fully close and reopen U-King once to recognize it.",
+  "正在打开…": "Opening…",
 
   // manualCodexCli
   "好，我已经打开「Codex CLI 手动安装教程」网页 📖（含可一键复制的命令，共 4 种方案）。\n\n最稳的做法：在 U-King 左侧栏打开「终端」，把教程里【方式一】的几条命令逐条粘贴回车。关键是主包安装时带上 `--include=optional`，避免平台二进制被 npm 跳过。\n\n💡 如果 npm 怎么都装不上，直接用教程最下面的【方式四 · 免 npm】—— 一条命令下官方现成程序，绕开 Node 和 npm 全部坑，最可靠。\n\n装好后命令行里 `codex --version` 能打印版本号就成了，回来点「装好了，重新检测」。":
@@ -217,15 +180,11 @@ export const onboarding: Record<string, string> = {
   "好，我再跑一遍安装验证看看是否已就绪…": "OK, I’ll run the install & verification again to see if it’s ready…",
 
   // installQueue
-  "开始安装 Codex 桌面版（微软商店渠道，不通自动切国内镜像，装完自动验证）…":
-    "Installing Codex Desktop (via Microsoft Store; auto-switches to a domestic mirror if unreachable; auto-verifies when done)…",
   "开始安装 {tool}（走 npmmirror 国内加速，装完自动验证）…":
     "Installing {tool} (via npmmirror domestic acceleration; auto-verifies when done)…",
   "已验证": "verified",
   "，经过一轮自动修复": ", after one round of auto-repair",
   "✅ {tool} 安装成功（{detail}）。": "✅ {tool} installed successfully ({detail}).",
-  "提示：Codex 桌面版默认英文。在它的 Settings → Language 选「简体中文」可切中文，但该功能受 OpenAI 灰度控制，部分账号暂时只能英文（这是 OpenAI 侧的问题，非装机失败）。":
-    "Tip: Codex Desktop defaults to English. You can switch to Chinese in its Settings → Language by choosing “简体中文”, but this feature is gated by OpenAI’s rollout, so some accounts are English-only for now (that’s an OpenAI-side issue, not an install failure).",
   "❌ {tool} 没装上 —— 看起来是：{reason}。\n{err}": "❌ {tool} didn’t install — looks like: {reason}.\n{err}",
   "未知错误": "Unknown error",
   "网络不通或被防火墙拦了": "the network is down or blocked by a firewall",
@@ -363,8 +322,6 @@ export const onboarding: Record<string, string> = {
   // finish
   "· Claude Code：{ver}（终端输入 claude 即可用）": "· Claude Code: {ver} (type claude in the terminal to use it)",
   "· Codex CLI：{ver}（终端输入 codex 即可用）": "· Codex CLI: {ver} (type codex in the terminal to use it)",
-  "· Codex 桌面版：已安装（和 CLI 共用驱动配置，切一次两边生效）":
-    "· Codex Desktop: installed (shares provider config with the CLI; switch once and both take effect)",
   "· 便携 Node 已装到 ~/.uking/runtime（已写入 PATH，新终端生效）":
     "· Portable Node installed at ~/.uking/runtime (added to PATH; effective in new terminals)",
   "⚠️ 检测到系统代理（{proxy}）：claude/codex 会走它。如果上面实测是通的、工具却报连接错误，多半是代理节点失效 —— 把 api.u-claw.org 加进代理的直连名单，或暂时关闭系统代理再试。":

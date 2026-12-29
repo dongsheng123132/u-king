@@ -23,6 +23,8 @@ async function fixture(platform, installed, existingRoute = false) {
   await page.addInitScript(({ platform, installed, existingRoute }) => {
     localStorage.setItem("uking.lang", "zh");
     const writes = window.writes = [];
+    window.inspections = 0;
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => { window.copied = text; } } });
     const no = { found: false };
     let fixed = false;
     let proxy = { on_proxy: existingRoute, running: existingRoute, direct: existingRoute, model: "demo" };
@@ -68,6 +70,18 @@ async function fixture(platform, installed, existingRoute = false) {
             return proxy;
           case "codex_proxy_stop": writes.push(cmd); proxy = { on_proxy:false }; return proxy;
           case "action_parity_call":
+            if (args.request.action_id === "runtime.localllm.inspect") {
+              if (args.request.confirmed) writes.push("unexpected write");
+              window.inspections++;
+              if (window.inspections === 2) return {ok:false};
+              if (window.inspections === 3) return {ok:true, result:{engines:[]}};
+              return {ok:true, result:{engines:[
+                {id:"ollama", endpoint:"http://127.0.0.1:11434/v1", models:[
+                  "new-model:q4","remote:cloud","remote:20b-cloud","-help","bad&exec","../oops","lab/next:v2"
+                ]},
+                {id:"llamacpp", endpoint:"http://127.0.0.1:8080/v1"},
+              ]}};
+            }
             if (args.request.action_id === "runtime.tool.launch") {
               window.routeCalls = (window.routeCalls || 0) + 1;
               return {ok:true, result:{next:"route_tab", route:window.route}};
@@ -159,6 +173,27 @@ try {
     assert.equal(await p.getByText("官网 · 充值说明", {exact:true}).count(), 0);
   }
   await deepLink("localllm");
+  const local = p.getByTestId("local-models");
+  await local.waitFor();
+  assert.equal(await p.getByText("unrelated-install-prompt").count(), 0);
+  assert.equal(await p.evaluate(() => window.inspections), 0);
+  await button(local, "检测本机模型").click();
+  await button(local, "复制 Ollama 命令").click();
+  assert.equal(await p.evaluate(() => window.copied), "ollama run new-model:q4");
+  assert.deepEqual(await local.locator("option").allTextContents(), ["new-model:q4","lab/next:v2"]);
+  await local.getByRole("combobox").selectOption("lab/next:v2");
+  await capture(p, "local-models");
+  await button(local, "复制 Codex 命令").click();
+  assert.equal(await p.evaluate(() => window.copied), "codex --oss --local-provider ollama -m lab/next:v2");
+  await button(local, "复制 llama.cpp 地址").click();
+  assert.equal(await p.evaluate(() => window.copied), "http://127.0.0.1:8080/v1");
+  await button(local, "重新检测").click();
+  await local.getByText(/检测失败/).waitFor();
+  assert.equal(await local.locator("code").count(), 0, "a failed refresh must clear commands");
+  await button(local, "检测本机模型").click();
+  await local.getByText(/未检测到本机服务/).waitFor();
+  assert.deepEqual(await writes(p), []);
+  await p.getByTestId("manager-subtab-tools").click();
   await button(p, "测试连通").first().waitFor();
   assert.equal(await button(p, "全部测速").count(), 0);
   assert.deepEqual(await writes(p), []);

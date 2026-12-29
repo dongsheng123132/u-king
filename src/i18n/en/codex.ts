@@ -27,7 +27,6 @@ export const codex: Record<string, string> = {
   待安装: "Not installed",
   驱动: "Driver",
   已接入: "Connected",
-  "Codex 桌面版": "Codex Desktop",
   装好后: "once it's installed, ",
   虾盘云驱动: "Xiapan Cloud driver",
   已接管: "Managed",

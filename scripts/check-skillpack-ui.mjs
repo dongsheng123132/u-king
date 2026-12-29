@@ -101,6 +101,10 @@ try {
     "quick-install", "quick-install", ["runtime.skillpack.install", "uking-aigc"], ["runtime.skillpack.uninstall", "uking-aigc"],
   ]);
   console.log("PASS direct CLI tab, inspect retry, local export, DSH install, instructions, examples, tab state, sync and backup");
+  assert.equal(await page.getByText(/先充值 20|全球最强/).count(), 0);
+  await click("skills-practice");
+  await page.getByTestId("lesson-toggle").waitFor();
+  assert.equal(await page.getByTestId("lesson-toggle").getAttribute("aria-expanded"), "true");
   await page.getByText("AI 设置", { exact: true }).first().click();
   await click("manager-subtab-account");
   await click("copy-config-instructions");

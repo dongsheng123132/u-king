@@ -49,14 +49,14 @@ async function fixture(mode, search = "") {
           case "install_tool": installed = true; calls.push([cmd,args.toolId]); return { ok:true, tool:args.toolId, version:"demo", attempts:1 };
           case "list_tools": return Object.entries(names).map(([id,name]) => ({
             id, name, target: id, config_target: id === "claude-code" ? "claude" : id === "codex" ? id : null, action: "install",
-            installed: (installed && id === "claude-code") || (mode === "old" && ["codex","clawx","workbuddy","codex-app","uu-remote"].includes(id)),
+            installed: (mode === "agy" && id === "antigravity-cli") || (installed && id === "claude-code") || (mode === "old" && ["codex","clawx","workbuddy","codex-app","uu-remote"].includes(id)),
             kind: "standalone", summary: "", launch_cmd: id === "claude-code" ? "claude" : id, launch_app: ["codex-app","clawx","workbuddy","uu-remote"].includes(id) ? id : "",
           }));
           case "action_parity_call": {
             const { action_id: id, input, confirmed } = args.request;
             if (id === "runtime.tool.launch") {
               calls.push([id,input.tool_id]);
-              return {ok:true,result:{next:"embedded_pty",launch_cmd:input.tool_id==="codex"?"codex":"claude"}};
+              return {ok:true,result:{next:"embedded_pty",launch_cmd:input.tool_id==="codex"?"codex":input.tool_id==="antigravity-cli"?"agy":"claude"}};
             }
             if (id.startsWith("runtime.lesson.")) {
               calls.push([id,input.lesson_id,confirmed]);
@@ -120,10 +120,21 @@ try {
   assert.deepEqual(await calls(configured), []);
   await configured.close();
 
+  const agy = await fixture("agy");
+  await agy.getByTestId("lesson-toggle").click();
+  await agy.getByText(/Google 账号登录 agy/).waitFor();
+  assert.equal(await agy.getByText("查看模型设置").count(), 0);
+  await agy.getByTestId("lesson-launch").click();
+  await agy.getByTestId("lesson-check").waitFor();
+  const agyCalls = await calls(agy);
+  assert.deepEqual(agyCalls, [["runtime.tool.launch","antigravity-cli"], ["runtime.lesson.prepare",agyCalls[1][1],true],
+    ["open_terminal_window",{lessonId:agyCalls[1][1],cmd:"agy"}]]);
+  await agy.close();
   const old = await fixture("old");
   await old.getByTestId("toolhub-tile").first().waitFor();
   const existing = await tiles(old);
-  for (const id of ["codex-app","workbuddy","clawx","uu-remote"]) assert.ok(existing.includes(id));
+  assert.ok(!existing.includes("codex-app"));
+  for (const id of ["workbuddy","clawx","uu-remote"]) assert.ok(existing.includes(id));
   const navigation = () => old.locator("aside nav button").evaluateAll(items => items.map(el => el.title));
   const expanded = await navigation();
   assert.deepEqual(expanded.map(text => text.split(" · ")[0]), ["工作台", "AI 创作", "我的 AI", "AI 优化大师", "AI 设置"]);

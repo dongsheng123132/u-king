@@ -31,7 +31,7 @@ pub struct ToolInfo {
     /// 已装后的启动命令（CLI 工具，如 "claude"）。空 = 无独立启动命令。
     /// 前端「打开终端」按钮会打开终端并把这个命令显示/预填给用户。
     pub launch_cmd: String,
-    /// GUI 应用启动标识（如 "codex-app" / "clawx"）。非空 = 这是图形程序，
+    /// GUI 应用启动标识（如 "clawx"）。非空 = 这是图形程序，
     /// 前端「打开应用」按钮调 `launch_app` 直接启动程序，不进终端。
     pub launch_app: String,
     /// 隐藏入口：true = 不在工具市场/Dock 露出（产品收窄到 4 个核心工具），
@@ -543,19 +543,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         launch_mode: LaunchMode::GuiApp,
         route_tab: None,
     },
-    ToolSpec {
-        // Codex 桌面版：config.toml 跟 Codex CLI 共用同一份，`config_target` 复用 "codex"，
-        // 但没有独立的「AI 设置」Tab（跟 CLI 共用），体检/探测也都挂在 CLI 那条 id 下。
-        id: "codex-app",
-        cmd: "",
-        config_target: Some("codex"),
-        in_list_tools: false,
-        in_checkup: None,
-        probe_args: None,
-        // list_tools() 里 launch_app="codex-app"（GUI，doLaunchApp 直接 invoke launch_app）。
-        launch_mode: LaunchMode::GuiApp,
-        route_tab: None,
-    },
 ];
 
 #[cfg(test)]
@@ -566,17 +553,15 @@ mod tool_specs_tests {
     /// `TOOL_SPECS` 的 id 集合必须和 `list_tools()` 实际构造出的 `ToolInfo.id` 集合完全一致
     /// ——加/删一个工具，两边有一边忘了同步，这条测试就会红，而不是等到运行时才发现
     /// 体检/探测清单里少了一个工具。
-    ///
-    /// 注：`list_tools()` 里 codex-app 这一项挂在
-    /// `#[cfg(windows)]`/`#[cfg(any(windows, target_os = "macos"))]` 后面，`TOOL_SPECS`
-    /// 目前没有对应套 cfg（const 数组内按元素条件编译不方便）。这条测试只在实际跑它的平台
-    /// 上生效——本仓库 `cargo test` 目前只在 Windows 机器上跑，跟这一项的 cfg 覆盖一致；
-    /// 如果以后要在纯 Linux CI 上跑这条测试，需要把 `TOOL_SPECS` 也拆成按平台 cfg 的子表。
     #[test]
     fn tool_specs_ids_match_list_tools_ids() {
         let list_ids: BTreeSet<String> = list_tools().into_iter().map(|t| t.id).collect();
         let spec_ids: BTreeSet<String> =
             TOOL_SPECS.iter().map(|s| s.id.to_string()).collect();
+        assert!(!list_ids.contains("codex-app"));
+        for id in ["claude-code", "codex", "antigravity-cli"] {
+            assert!(list_ids.contains(id));
+        }
         assert_eq!(
             list_ids, spec_ids,
             "TOOL_SPECS 的 id 集合必须和 list_tools() 构造出的 ToolInfo id 集合完全一致"
@@ -1493,13 +1478,7 @@ fn tool_dir_installed(sub: &str) -> bool {
 
 /// 给 Command 加「不弹黑窗」（Windows CREATE_NO_WINDOW），其他平台原样。
 ///
-/// 🔴 为什么带 `cfg_attr(not(windows), allow(dead_code))`（2026-11-02）：
-/// 三处调用点（编辑器启动 / `launch_codex_app` / `launch_clawx_app`）**全部落在
-/// `#[cfg(windows)]` 的函数里**，所以非 Windows 构建下这个 trait 一个使用者都没有 ——
-/// clippy 报的 dead_code 是真的，但那是平台分支的必然结果，不是代码坏了。
-///
-/// 用 `cfg_attr` 而不是无条件 `allow`：Windows 构建上仍然照常检查，
-/// 哪天真的没人用了会在 Windows 的 clippy 里被抓到，而不是被这里永久掩盖。
+/// 调用点仅在 Windows 上编译。
 #[cfg_attr(not(windows), allow(dead_code))]
 trait NoWindow {
     fn no_window(&mut self) -> &mut Self;
@@ -1716,33 +1695,7 @@ fn catalog_with_probes(
             hidden: false,
             config_target: None, version: None, launch_mode: LaunchMode::None,
         },
-        // 核心工具：Claude Code CLI / Codex CLI / Hermes CLI（命令行）
-        // + Codex 桌面版 / ClawX 桌面版（图形）。
     ];
-    // Codex 桌面版：Windows 一键装（微软商店渠道 + 国内镜像 MSIX 兜底）；
-    // macOS 露出检测/启动/手动教程入口，安装走官方 DMG（不做假静默）。
-    #[cfg(any(windows, target_os = "macos"))]
-    v.insert(
-        1,
-        ToolInfo {
-            id: "codex-app".into(),
-            name: "Codex 桌面版".into(),
-            summary: "OpenAI Codex 图形界面版，与 CLI 共用驱动。Windows 可一键装；Mac 走官方 DMG 手动安装。中文需在 Settings → Language 设，部分账号暂只能英文。".into(),
-            kind: "standalone".into(),
-            installed: false,
-            action: if cfg!(windows) { "install" } else { "url" }.into(),
-            target: if cfg!(target_os = "macos") {
-                "https://developers.openai.com/codex/app".into()
-            } else {
-                "".into()
-            },
-            // 桌面版图形程序：点「打开应用」直接启动
-            launch_cmd: "".into(),
-            launch_app: "codex-app".into(),
-            hidden: false,
-            config_target: None, version: None, launch_mode: LaunchMode::None,
-        },
-    );
     // `config_target` 的唯一来源：按 id 从 TOOL_SPECS 取（见字段文档）。TOOL_SPECS 里查不到的
     // id（理论上不会有，`tool_specs_ids_match_list_tools_ids` 单测守着）保持 None，
     // 也就是「不接驱动切换」，宁可少露一个换模型入口，也不编一个 target。
@@ -1777,7 +1730,6 @@ fn probe_tool(id: &str) -> Option<bool> {
         "hermes" => crate::installer::tool_installed("hermes") || tool_dir_installed("hermes"),
         "dsh" => crate::dshdesk::selected_installed(),
         "uu-remote" => crate::installer::managed_desktop_installed("uu-remote"),
-        "codex-app" => crate::installer::codex_app_installed(),
         "workbuddy" => crate::installer::managed_desktop_installed("workbuddy"),
         // 没写分支的 id 一律到这里。编译期不报错，所以靠下面那条单测盯。
         _ => return None,
@@ -2314,7 +2266,7 @@ pub fn install_uu_remote(_on_progress: &(dyn Fn(&str) + Send + Sync)) -> Result<
     Err("当前平台请点「打开官网下载页」安装 UU远程".into())
 }
 
-/// 启动一个 GUI 应用（codex-app / clawx）。CLI 工具走终端，这里只管图形程序。
+/// 启动一个 GUI 应用（DSH / ClawX）。CLI 工具走终端，这里只管图形程序。
 pub fn launch_app(app: &str) -> Result<(), String> {
     // 「点了没反应」是最难远程排的一类投诉 —— 客户看不到任何报错，我们也看不到。
     // 记下点的是哪个应用、找没找到 exe、报了什么，一条就能分清是没装、路径没探到、还是起崩了。
@@ -2329,7 +2281,6 @@ pub fn launch_app(app: &str) -> Result<(), String> {
 fn launch_app_inner(app: &str) -> Result<(), String> {
     if let Some(result) = crate::installer::launch_managed_desktop(app) { return result; }
     match app {
-        "codex-app" => launch_codex_app(),
         "clawx" => launch_clawx_app(),
         // 兼容旧版 launch_app 的应用名和 runtime.tool.launch 使用的工具 ID。
         "dsh-desktop" | "dsh" => crate::dshdesk::launch(),
@@ -2502,45 +2453,6 @@ fn editor_path_env() -> String {
         .into_iter().map(|p| p.display().to_string()).collect();
     if let Ok(sys) = std::env::var("PATH") { dirs.push(sys); }
     dirs.join(";")
-}
-
-/// 启动 Codex 桌面版（MSIX，AppUserModelID = OpenAI.Codex_...!App）。
-/// 用 `explorer shell:AppsFolder\<AUMID>` 拉起，跟开始菜单点图标等效。
-#[cfg(windows)]
-fn launch_codex_app() -> Result<(), String> {
-    // 取 Appx 的 PackageFamilyName，拼 AUMID。Codex 的入口 App id 是 "App"。
-    let out = std::process::Command::new(crate::installer::system_tool("powershell"))
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "(Get-AppxPackage -Name OpenAI.Codex).PackageFamilyName",
-        ])
-        .no_window()
-        .output()
-        .map_err(|e| format!("查 Codex 包失败: {e}"))?;
-    let pfn = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if pfn.is_empty() {
-        return Err("未找到 Codex 桌面版（请先安装）".into());
-    }
-    let aumid = format!("{pfn}!App");
-    // 用 explorer.exe 拉 shell:AppsFolder（实测可靠：裸 "explorer"/CREATE_NO_WINDOW 会启动失败）。
-    // 不加 no_window —— explorer 本身不弹窗，加了反而干扰激活。
-    std::process::Command::new("explorer.exe")
-        .arg(format!("shell:AppsFolder\\{aumid}"))
-        .spawn()
-        .map_err(|e| format!("启动 Codex 桌面版失败: {e}"))?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn launch_codex_app() -> Result<(), String> {
-    // macOS：open -a Codex
-    std::process::Command::new("open")
-        .args(["-a", "Codex"])
-        .spawn()
-        .map_err(|e| format!("启动 Codex 失败: {e}"))?;
-    Ok(())
 }
 
 /// 在常见安装落点里找到 ClawX.exe（NSIS 安装版）。launch 和防火墙放行共用。

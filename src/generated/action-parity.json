@@ -1848,6 +1848,10 @@
     {
       "bindings": [
         {
+          "surface": "desktop",
+          "target": "tauri:command/action_run"
+        },
+        {
           "surface": "cli",
           "target": "cli:action run runtime.localllm.inspect --json --no-input"
         },
@@ -4338,7 +4342,6 @@
               "antigravity-cli",
               "claude-code",
               "codex",
-              "codex-app",
               "dsh",
               "hermes",
               "openclaw",

@@ -1,8 +1,6 @@
 /** Brand artwork is bundled locally. Sources and trademark attribution are in NOTICE. */
 import claudeLogo from "../assets/logos/claude.svg";
 import openaiLogo from "../assets/logos/openai.svg";
-// Codex（CLI / 桌面版）统一用 OpenAI 官方 blossom mark 的内联单色版（fill=currentColor）：
-// 官方 OpenAI/Codex 桌面版图标就是「黑色 app tile + 白色 blossom」，浅/深主题都清晰。
 import geminiLogo from "../assets/logos/gemini.svg";
 import deepseekLogo from "../assets/logos/deepseek.svg";
 import kimiLogo from "../assets/logos/kimi-code.png";
@@ -64,7 +62,7 @@ function OpenAIMark({ size }: { size: number }) {
   );
 }
 
-/** 深色 app tile + 白色官方 mark —— Codex 桌面版 / Hermes 用同一个外壳，跟官方桌面 app 图标同构。 */
+/** Hermes 的深色图标底板。 */
 function AppTile({ size, children }: { size: number; children: React.ReactNode }) {
   return (
     <span
@@ -125,9 +123,6 @@ function XiapanDisk({ size }: { size: number }) {
 function normTool(tool: string): string {
   const t = tool.toLowerCase();
   if (t.includes("claude")) return "claude";
-  // Codex 桌面版单独一支：官方桌面 app 图标是「深色圆角 tile + 白色 OpenAI/Codex mark」，
-  // CLI 用同一枚 mark 但不加 tile，两个入口一眼能区分「命令行 / 桌面版」。
-  if (t === "codex-app") return "codex-app";
   if (t.includes("codex") || t === "openai") return "codex";
   if (t === "clawx") return "clawx";
   if (t.includes("openclaw") || t.includes("claw")) return "openclaw";
@@ -162,13 +157,6 @@ export function ToolIcon({ tool, size = 24, active = true, className = "" }: Pro
   } else if (id === "codex") {
     // Codex CLI：官方 OpenAI/Codex mark 直接上色（fill=currentColor），浅/深主题都清晰。
     inner = <OpenAIMark size={size} />;
-  } else if (id === "codex-app") {
-    // Codex 桌面版：深色圆角 app tile + 白色官方 mark（= 官方桌面 app 图标观感）。
-    inner = (
-      <AppTile size={size}>
-        <OpenAIMark size={Math.round(size * 0.6)} />
-      </AppTile>
-    );
   } else if (id === "hermes") {
     // Hermes：Nous Research 官方 Nous girl 标记（官方 app icon master 白色版）+ 深色 app tile，
     // 不用「NOUS 外框徽章」（40px 下糊成一团），也不在浅底上直贴黑色头像。

@@ -54,7 +54,6 @@ const DARK_ONLY_AMBER = /text-amber-(100|200|300)(\/[0-9[]|\b)/;
 const ALLOW = {
   "Draw.tsx": { count: 1, why: "模型名压在 bg-accent/90 的提示词气泡里（容器已挂 data-on-dark）" },
   "Video.tsx": { count: 1, why: "同上，视频页的提示词气泡" },
-  "components/ShareCard.tsx": { count: 1, why: "海报预览浮层 bg-black/70 上的说明文字（容器已挂 data-on-dark）" },
   "opencodex/panels/BrowserPanel.tsx": { count: 1, why: "「操作中…」压在 bg-black/20 遮罩上（容器已挂 data-on-dark）" },
 };
 

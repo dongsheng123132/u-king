@@ -84,10 +84,12 @@ export function SkillPack({
   deviceKey,
   onToast,
   onRecharge,
+  onPractice,
 }: {
   deviceKey: DeviceKey | null;
   onToast: (s: string) => void;
   onRecharge: () => void;
+  onPractice: () => void;
 }) {
   const { t } = useI18n();
   const [blobDone, setBlobDone] = useState(false);
@@ -177,7 +179,9 @@ export function SkillPack({
           {t("安装后，在常用的 AI 里说出想做的作品。技能使用本机设备钱包，实际生成按次计费。")}
         </p>
         <p className="mt-1.5 text-[11.5px] leading-relaxed text-ink-3">
-          {t("只想在 U-King 里使用这些功能，可以跳过安装。")}
+          {t("在 U-Chat 里创作可跳过安装。初次用终端，可用 Claude Code、Codex 或 agy 练习整理示例文件。")}
+          <button type="button" data-testid="skills-practice" onClick={onPractice}
+            className="ml-2 text-accent font-semibold hover:underline">{t("试试 CLI")} →</button>
         </p>
       </section>
 

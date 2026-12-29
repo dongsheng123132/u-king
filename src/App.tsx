@@ -60,7 +60,6 @@ const callAction = createTauriActionClient(invoke, { surface: "gui" });
 // 非首屏页面按需加载，装机和故障交接共用工作台。
 const Manager = lazy(() => import("./Manager").then((m) => ({ default: m.Manager })));
 const Create = lazy(() => import("./Create").then((m) => ({ default: m.Create })));
-const Tutorial = lazy(() => import("./Tutorial").then((m) => ({ default: m.Tutorial })));
 const SkillPack = lazy(() => import("./SkillPack").then((m) => ({ default: m.SkillPack })));
 const AiRuntime = lazy(() => import("./AiRuntime").then((m) => ({ default: m.AiRuntime })));
 const DemoUninstaller = import.meta.env.DEV || import.meta.env.VITE_UKING_DEMO_UNINSTALLER === "1"
@@ -196,7 +195,7 @@ export function App() {
       library: "toolhub",
     };
     if (tab === "guide" || tab === "xiapan" || tab === "codex" || tab === "localllm") {
-      setManageInitialTab(tab === "codex" ? "advanced" : tab === "localllm" ? "tools" : "account");
+      setManageInitialTab(tab === "codex" || tab === "localllm" ? "advanced" : "account");
       setTab("manage");
       return;
     }
@@ -372,8 +371,8 @@ export function App() {
       readDriver(),
     ]);
     setEnv(e);
-    // Only trim the install catalogue. Keep installed tools, account detection and repair paths.
-    const t = raw.filter((x) => !x.hidden && (x.installed || !RETIRED_INSTALLS.has(x.id)));
+    // 兼容旧版列表。Codex 桌面版完全退出管理，其他下架工具保留已装入口。
+    const t = raw.filter((x) => x.id !== "codex-app" && !x.hidden && (x.installed || !RETIRED_INSTALLS.has(x.id)));
     setTools(t);
     window.dispatchEvent(new Event("uking:stack-updated"));
     setDetectingTools(false);
@@ -1188,6 +1187,7 @@ export function App() {
             <StatusLine
               setupState={
                 tab === "airuntime" || tab === "localllm" || tab === "feedback" || tab === "xiapan" || tab === "skills" ||
+                (tab === "manage" && setupState?.next_step === "install_tool") ||
                 (setupState?.next_step === "recharge" && (tab === "toolhub" || !deviceKey?.balance || deviceKey.charged || usingOwnKey))
                   ? null
                   : tab === "myai" || tab === "toolhub"
@@ -1219,13 +1219,9 @@ export function App() {
                 onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)}
                 initialSub={createInitialSub}
                 onSelect={setCreateInitialSub}
-                skills={
-                  <div className="space-y-6">
-                    <SkillPack deviceKey={deviceKey} onToast={flash} onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)} />
-                    <div className="border-t border-white/[0.06]" />
-                    <Tutorial onGoMyAI={() => setTab("toolhub")} />
-                  </div>
-                }
+                skills={<SkillPack deviceKey={deviceKey} onToast={flash}
+                  onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)}
+                  onPractice={() => { setLessonOpen(true); setTab("toolhub"); }} />}
               />
             ) : tab === "manage" ? (
               <Manager
@@ -1764,7 +1760,6 @@ export function toolTargets(t: Pick<ToolInfo, "id" | "config_target">): string[]
     case "claude-code":
       return ["claude"];
     case "codex":
-    case "codex-app": // Codex 桌面版与 CLI 共用 ~/.codex/config.toml
       return ["codex"];
     case "openclaw":
     case "clawx": // OpenClaw 的 target 字符串是 "clawx"
@@ -1780,7 +1775,7 @@ export function toolTargets(t: Pick<ToolInfo, "id" | "config_target">): string[]
 
 // Keep the first row focused. Pi, Hermes and DSH remain under more tools.
 export const RECOMMENDED_TOOLS: readonly string[] = ["claude-code", "codex", "antigravity-cli"];
-const RETIRED_INSTALLS = new Set(["uu-remote", "workbuddy", "codex-app", "clawx", "openclaw"]);
+const RETIRED_INSTALLS = new Set(["uu-remote", "workbuddy", "clawx", "openclaw"]);
 
 /**
  * 工具 id → 后端 `discover_tools` 用的探测名（`ToolDiscovery.name`）。
@@ -1804,7 +1799,6 @@ function driverModelOf(
       return { covered: true, model: driver?.claude_model ?? null };
     case "codex":
     case "codex-cli":
-    case "codex-app": // Codex 桌面版与 CLI 共用 ~/.codex/config.toml
       return { covered: true, model: driver?.codex_model ?? null };
     case "hermes":
       return { covered: true, model: driver?.hermes_model ?? null };
@@ -1879,7 +1873,6 @@ export function modelReadbackState(
 const UNINSTALLABLE = new Set([
   "claude-code",
   "codex",
-  "codex-app",
   "clawx",
   "hermes",
   "dsh",

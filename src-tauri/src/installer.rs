@@ -456,8 +456,7 @@ pub struct InstallToolResult {
     pub error: Option<String>,
     /// 环境预检拦截（系统盘空间不足、Windows build 不够这类「设计内拦截」）：不是我们的 bug，
     /// 重试也一样，所以 `install_ai_tool_shared` 不为它上报 issue（本地 install.log 照写、
-    /// 界面照常拿到失败结果）。默认 false：只有预检那两处 + 用户在 UAC 点「否」（Codex 桌面版
-    /// 提权兜底）显式置 true，其余失败一律照常上报。
+    /// 界面照常拿到失败结果）。已下架的工具也按预检拦截处理。
     #[serde(default)]
     pub precheck_blocked: bool,
 }
@@ -484,7 +483,7 @@ pub fn embedded_tool_ids() -> Result<Vec<String>, String> {
 /// 2026-12-11：`antigravity-cli` 从这份名单移出，重新上架。
 /// 和 claude / codex 一样按「自带账号」处理：客户有订阅就用订阅，没有就自己解决；
 /// U-King 只装、检测、启动，不接管它的登录态。它此前下架的理由（前后端零引用）已不成立。
-pub const RETIRED_TOOL_IDS: &[&str] = &["magpie", "opencode", "muse-code"];
+pub const RETIRED_TOOL_IDS: &[&str] = &["magpie", "opencode", "muse-code", "codex-app"];
 
 fn is_retired_tool(id: &str) -> bool {
     RETIRED_TOOL_IDS.iter().any(|r| r.eq_ignore_ascii_case(id.trim()))
@@ -3162,7 +3161,7 @@ pub fn hermes_browser_status() -> HermesBrowserStatus {
 
     let (message, suggestions) = if !hermes_installed {
         (
-            "Hermes 还没有安装，先点装 AI 里的 Hermes 安装。".to_string(),
+            "还没有安装 Hermes。请在「我的 AI」中选择 Hermes 安装。".to_string(),
             vec!["安装后可使用已有账号，或在「AI 设置」中为 Hermes 选择模型服务。".to_string()],
         )
     } else if agent_browser.found {
@@ -3170,7 +3169,6 @@ pub fn hermes_browser_status() -> HermesBrowserStatus {
             "浏览器接管已就绪：检测到本地 agent-browser。".to_string(),
             vec![
                 "Hermes 可以尝试打开网页、截图、读取页面内容。".to_string(),
-                "需要登录态的网站仍建议用 Codex 专区或 ClawX 接管当前浏览器。".to_string(),
             ],
         )
     } else if cdp_url {
@@ -3188,7 +3186,6 @@ pub fn hermes_browser_status() -> HermesBrowserStatus {
             "Hermes 聊天和模型调用可用；浏览器接管未配置。".to_string(),
             vec![
                 "要让 Hermes 自己打开网页/截图，需要安装 agent-browser 并初始化浏览器，或配置 Browser Use/Browserbase。".to_string(),
-                "抖店、后台、已登录网页这类任务，优先用 Codex 专区或 ClawX。".to_string(),
             ],
         )
     };
@@ -3776,19 +3773,6 @@ pub fn install_tool(
     if tool_id == "claude-app" && sandboxed() {
         return fail(tool_id, 0, "沙箱禁止安装系统桌面应用；请在隔离测试机验证。".into());
     }
-    // Codex 桌面版：微软商店 / MSIX 两条路都只有 Windows 有。
-    //
-    // 不加这道门会是什么样（issue #283，macOS v1.4.13 实测）：清单里 codex-app 的 steps
-    // 全带 `os: windows`，非 Windows 上一律「跳过」；但 `verify_cmd` 是裸 `powershell`，
-    // 平台判断只作用于 steps、管不到它 —— 于是验证必然报
-    // 「退出码 127：sh: powershell: command not found」→ 白跑一轮 repair（还是全跳过）→
-    // 再失败一次 → 还给 bug 仓库上报一条「install_failed」。客户看到的就是「装不上」。
-    //
-    // 这是**设计内拦截**（这台机器的平台就不支持一键装），所以走 `blocked`：不打 issue、
-    // 不进修复循环，直接给能照做的下一步。macOS 的官方 DMG 路径在目录里是 action=url。
-    if tool_id == "codex-app" && !codex_app_installable_on(cfg!(windows)) {
-        return blocked(tool_id, CODEX_APP_NON_WINDOWS.into());
-    }
     // 向导、CLI 和 MCP 的选择与工具卡片相同，不用 CLI 的存在推断桌面版已装。
     if tool_id == "dsh" && crate::dshdesk::desktop_supported() {
         on_log("step", "正在安装 DeepSeek Harness 官方桌面版…");
@@ -3815,18 +3799,6 @@ pub fn install_tool(
     }
 
     let res = install_tool_inner(skill, tool_id, on_log);
-    // Codex 桌面版（Windows）：清单流程（Store → 非提权装 MSIX）走不通时的**提权兜底**——新版 MSIX
-    // 带系统沙箱服务，非提权必败（0x80073D28），得管理员批准才能装。提权逻辑编在程序里、不经清单
-    // run 步骤：清单是热下发的，不该能被服务器远程推一个「弹 UAC 提权」的动作。
-    // 只在：清单已经失败 + 不是预检拦截 + 确实没装上 + 清单 repair 已把 MSIX 下到约定落点 时才走。
-    // 「没装上」只认 Appx 注册（codex_appx_registered），不用 codex_app_installed：后者也看
-    // %LOCALAPPDATA%\OpenAI\Codex 数据目录，卸载后它常残留 →「卸载后重装」会被误判已装、跳过兜底。
-    #[cfg(windows)]
-    if tool_id == "codex-app" && !res.ok && !res.precheck_blocked && !codex_appx_registered() {
-        if let Some(msix) = codex_app_downloaded_msix() {
-            return codex_app_elevated_fallback(skill, tool_id, &msix, on_log);
-        }
-    }
     if res.ok || tool_id != "codex" {
         return res;
     }
@@ -3870,184 +3842,6 @@ pub fn install_tool(
     }
 }
 
-// ============================================================
-// Codex 桌面版：提权安装兜底（Windows）
-// ============================================================
-//
-// 背景（已查实）：Codex 26.915 起 MSIX 带一个 LocalSystem 的打包服务（desktop6:Service），
-// 非提权 `Add-AppxPackage` 必败，退出 0x80073D28（ERROR_PACKAGED_SERVICE_REQUIRES_ADMIN_PRIVILEGES）；
-// OpenAI 官方文档也写明需管理员安装。另一类失败 0x80073CF0 + 0x80070020 = 包文件被占用
-// （%TEMP% 下固定文件名 + 杀软扫描 / 残留句柄）。
-//
-// 分工：**下载**仍由清单的 repair[0] 负责（下载地址只在清单里，热下发可换）；**提权安装**在这里
-// 编进程序——不放清单，见 `install_tool` 里的注释。
-
-/// 与清单的契约：清单 codex-app 的 repair 里「下载官方 MSIX」那步把包落在 `%TEMP%\codex-app.msix`。
-/// 程序这边**只认这个落点**，不再抄一份下载地址（单一真相源）。
-/// `embedded_manifest_codex_app_download_matches_program_contract` 盯着内嵌清单，落点漂了当场变红。
-#[cfg(any(windows, test))]
-const CODEX_APP_MSIX_NAME: &str = "codex-app.msix";
-/// 小于这个大小不算「下好了」（真包约 650MB；同清单下载步骤的 `-gt 100MB` 校验一致）。
-#[cfg(windows)]
-const CODEX_APP_MSIX_MIN_BYTES: u64 = 100 * 1024 * 1024;
-/// Codex 自带的系统沙箱服务名：装/升级前要先停，否则文件被它占着（0x80070020）。
-#[cfg(any(windows, test))]
-const CODEX_SANDBOX_SERVICE: &str = "CodexSandboxService.OpenAI.Codex";
-/// 提权外层脚本收到这个退出码 = 用户在 UAC 弹窗点了「否」/ 系统策略禁止提权
-/// （Win32 ERROR_CANCELLED = 1223，与 `airuntime::run_fix_elevated` 同一约定）。
-#[cfg(windows)]
-const ELEVATION_CANCELLED: i32 = 1223;
-
-/// 清单 repair 下好的 MSIX（存在且 >100MB 才算找到）。
-#[cfg(windows)]
-fn codex_app_downloaded_msix() -> Option<PathBuf> {
-    // 清单里写的是 `$env:TEMP`，这里也读 TEMP（`std::env::temp_dir()` 优先读 TMP，两者偶有不同）。
-    let temp = std::env::var_os("TEMP").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let p = temp.join(CODEX_APP_MSIX_NAME);
-    let len = std::fs::metadata(&p).ok()?.len();
-    (len > CODEX_APP_MSIX_MIN_BYTES).then_some(p)
-}
-
-/// 极小标准 base64 编码（带 padding）。纯 std；本项目约定叶子小工具各留一份、不跨模块耦合
-/// （`dshdesk.rs` / `fs.rs` / `draw.rs` 里同款）。
-#[cfg(any(windows, test))]
-fn b64_encode(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
-    }
-    out
-}
-
-/// 内层（提权后运行的）脚本模板。**纯 ASCII**；路径不直接拼进脚本（中文用户名 / 引号转义会出事），
-/// 而是以 UTF-16LE base64 嵌入、脚本里 `Unicode.GetString(FromBase64String(..))` 还原。
-/// 提权子进程不一定继承环境变量，所以内层需要的路径必须嵌进脚本本身。
-///
-/// 流程：包文件在不在 → 沙箱服务在跑就停（静默）→ `Add-AppxPackage` 最多 3 次，仅当异常信息命中
-/// 「文件被占用」类代码（0x80070020 / 0x80073CF0 / 0x80073D02）才睡 10*i 秒重试，其余错误直接停 →
-/// 结果写结果文件（成功 `OK`、失败 `FAIL <消息>`，UTF-8）→ 退出码 0/1。
-#[cfg(any(windows, test))]
-const CODEX_ELEVATED_INNER_TEMPLATE: &str = "\
-$ErrorActionPreference='Stop'; \
-$p=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('@@MSIX_B64@@')); \
-$r=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('@@RESULT_B64@@')); \
-$msg='FAIL unknown'; \
-try { \
-if(-not (Test-Path -LiteralPath $p)){ throw ('package file not found: '+$p) }; \
-$sv=Get-Service -Name '@@SERVICE@@' -ErrorAction SilentlyContinue; \
-if($sv -and $sv.Status -eq 'Running'){ Stop-Service -Name '@@SERVICE@@' -Force -ErrorAction SilentlyContinue }; \
-for($i=1; $i -le 3; $i++){ \
-try { Add-AppxPackage -Path $p -ForceApplicationShutdown -ErrorAction Stop; $msg='OK'; break } \
-catch { $m=([string]$_.Exception.Message) -replace '\\s+',' '; \
-if($i -lt 3 -and $m -match '0x80070020|0x80073CF0|0x80073D02'){ Start-Sleep -Seconds (10*$i) } else { $msg='FAIL '+$m; break } } \
-} \
-} catch { $msg='FAIL '+(([string]$_.Exception.Message) -replace '\\s+',' ') }; \
-[IO.File]::WriteAllText($r,$msg,(New-Object Text.UTF8Encoding($false))); \
-if($msg -eq 'OK'){ exit 0 } else { exit 1 }";
-
-/// 模板 → 可执行的内层脚本（占位符替换）。
-#[cfg(any(windows, test))]
-fn render_codex_elevated_inner(msix_b64: &str, result_b64: &str, service: &str) -> String {
-    CODEX_ELEVATED_INNER_TEMPLATE
-        .replace("@@MSIX_B64@@", msix_b64)
-        .replace("@@RESULT_B64@@", result_b64)
-        .replace("@@SERVICE@@", service)
-}
-
-/// 路径 → UTF-16LE base64（`encode_wide` 无损，连未配对代理项的怪文件名也不丢）。
-#[cfg(windows)]
-fn path_b64_utf16(p: &Path) -> String {
-    use std::os::windows::ffi::OsStrExt;
-    let bytes: Vec<u8> = p.as_os_str().encode_wide().flat_map(|u| u.to_le_bytes()).collect();
-    b64_encode(&bytes)
-}
-
-/// 外层（**非提权**）脚本：弹一次 UAC 起提权 PowerShell 跑内层脚本，等它结束并原样转出退出码。
-/// 与 `airuntime::run_fix_elevated` 同款写法：用户点「否」/ 策略禁止 → 1223。
-/// 内层脚本经环境变量 `UKING_ELEV_B64` 传入（外层是普通子进程，继承 env）。
-#[cfg(windows)]
-fn elevated_outer_script() -> String {
-    let ps = system_tool("powershell").replace('\'', "''");
-    format!(
-        "try {{ $p = Start-Process -FilePath '{ps}' -Verb RunAs -WindowStyle Hidden -PassThru -Wait -ErrorAction Stop -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',$env:UKING_ELEV_B64; if ($null -eq $p) {{ exit {ELEVATION_CANCELLED} }}; exit $p.ExitCode }} catch {{ exit {ELEVATION_CANCELLED} }}"
-    )
-}
-
-/// 以管理员身份跑一段 PowerShell（会弹一次 UAC），返回提权进程的退出码（用户取消 = 1223）。
-/// 外层走 `base_command("powershell")`（System32 绝对路径 + CREATE_NO_WINDOW）+ `output_with_timeout`：
-/// **必须有超时**——UAC 窗口被遮挡 / 没人点会一直等。超时（或 PowerShell 起不来）返回 Err，
-/// 外层进程留给系统收，提权进程若还在跑也不去杀（别把装了一半的包打断）。
-#[cfg(windows)]
-fn run_powershell_elevated(inner_script: &str, timeout_secs: u64) -> Result<i32, String> {
-    let utf16le: Vec<u8> = inner_script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    let mut c = base_command("powershell");
-    c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &elevated_outer_script()])
-        .env("UKING_ELEV_B64", b64_encode(&utf16le))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let Some(out) = output_with_timeout(c, timeout_secs) else {
-        return Err(format!(
-            "管理员授权/安装步骤在 {} 分钟内没有结束（或 PowerShell 无法启动）",
-            timeout_secs / 60
-        ));
-    };
-    Ok(out.status.code().unwrap_or(-1))
-}
-
-/// 把清单下好的 MSIX 从 `%TEMP%` 挪到 `<uking_home>\downloads\codex-app-<时间戳>.msix`：
-/// 换唯一文件名 + 离开 TEMP，避开固定名下残留句柄 / 杀软扫描造成的「文件被占用」（0x80073CF0）。
-/// rename 失败（被占）按 1/2/4/8s 退避重试，仍失败改 `copy`；都失败给人话。
-#[cfg(windows)]
-fn stage_codex_msix(
-    src: &Path,
-    dir: &Path,
-    on_log: &(dyn Fn(&str, &str) + Send + Sync),
-) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let dst = dir.join(format!("codex-app-{ts}.msix"));
-    const BACKOFF_SECS: [u64; 4] = [1, 2, 4, 8];
-    let mut last = String::new();
-    for attempt in 0..=BACKOFF_SECS.len() {
-        match std::fs::rename(src, &dst) {
-            Ok(()) => return Ok(dst),
-            Err(e) => {
-                last = e.to_string();
-                // 17 = ERROR_NOT_SAME_DEVICE：TEMP 与家目录不在同一个盘，改名必失败，别白等，直接复制
-                if e.raw_os_error() == Some(17) {
-                    break;
-                }
-            }
-        }
-        if let Some(s) = BACKOFF_SECS.get(attempt) {
-            std::thread::sleep(std::time::Duration::from_secs(*s));
-        }
-    }
-    on_log("out", "安装包暂时挪不动（多为杀软正在扫描），改用复制…");
-    match std::fs::copy(src, &dst) {
-        Ok(_) => {
-            let _ = std::fs::remove_file(src);
-            Ok(dst)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&dst); // 半截副本别留
-            Err(format!("安装包被占用（多为杀软正在扫描），请稍后重试：改名失败（{last}），复制也失败（{e}）"))
-        }
-    }
-}
-
 /// 包注册表里能不能看到 Codex 桌面版（只查 Appx，不看数据目录——数据目录卸载后可能残留）。
 #[cfg(windows)]
 fn codex_appx_registered() -> bool {
@@ -4059,122 +3853,6 @@ fn codex_appx_registered() -> bool {
         ),
         Ok((0, _))
     )
-}
-
-/// 提权装完仍看不到包时的最后一搏：非提权按包家族名登记（有超时，失败无所谓）。
-#[cfg(windows)]
-fn codex_try_register_by_family_name() {
-    let mut c = base_command("powershell");
-    c.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "try { Add-AppxPackage -RegisterByFamilyName -MainPackage 'OpenAI.Codex_2p2nqsd0c76g0' -ErrorAction Stop } catch {}; exit 0",
-    ])
-    .stdin(std::process::Stdio::null());
-    let _ = output_with_timeout(c, 60);
-}
-
-/// 提权兜底主流程。返回终局结果（成功 attempts=3，与 codex 二进制兜底一致）。
-/// 无论成败，收尾都删 downloads 里这份 MSIX 与结果文件（约 650MB，不留垃圾）。
-#[cfg(windows)]
-fn codex_app_elevated_fallback(
-    skill: &Skill,
-    tool_id: &str,
-    msix: &Path,
-    on_log: &(dyn Fn(&str, &str) + Send + Sync),
-) -> InstallToolResult {
-    let Some(spec) = skill.tools.get(tool_id) else {
-        return fail(tool_id, 0, format!("skill 清单里没有工具 {tool_id}"));
-    };
-    let downloads = uking_home().join("downloads");
-    let staged = match stage_codex_msix(msix, &downloads, on_log) {
-        Ok(p) => p,
-        Err(e) => {
-            on_log("error", &e);
-            return fail(tool_id, 3, e);
-        }
-    };
-    let result_file = downloads.join("codex-app-install.result");
-    let cleanup = || {
-        let _ = std::fs::remove_file(&staged);
-        let _ = std::fs::remove_file(&result_file);
-    };
-    let _ = std::fs::remove_file(&result_file); // 上次残留的结果不能当这次的
-
-    let inner = render_codex_elevated_inner(&path_b64_utf16(&staged), &path_b64_utf16(&result_file), CODEX_SANDBOX_SERVICE);
-    on_log(
-        "repair",
-        "Codex 桌面版新版自带一个系统沙箱服务，Windows 规定必须管理员批准才能安装。即将弹出管理员授权窗口，请点「是」（没看到弹窗就看任务栏上闪烁的盾牌图标）…",
-    );
-    let elevated = run_powershell_elevated(&inner, 20 * 60);
-    // 用户在 UAC 点了「否」/策略禁止提权：是客户的选择，不是我们的 bug —— 照常返回失败给界面，
-    // 但打 precheck_blocked 让上层不建 issue（否则每次点「否」都是一条噪音上报）。
-    let cancelled = matches!(elevated, Ok(ELEVATION_CANCELLED));
-    let outcome: Result<(), String> = match elevated {
-        Err(e) => Err(e),
-        Ok(ELEVATION_CANCELLED) => Err(
-            "你取消了管理员授权，或系统策略禁止提权。Codex 桌面版必须管理员批准才能装；可以重新点安装并在弹窗里点「是」，或改用 Codex 命令行版（无需管理员）。"
-                .to_string(),
-        ),
-        Ok(0) => Ok(()),
-        Ok(code) => {
-            let detail = std::fs::read(&result_file)
-                .map(|b| decode_console(&b))
-                .unwrap_or_default();
-            let detail = detail.trim().trim_start_matches("FAIL").trim();
-            Err(format!(
-                "以管理员身份安装仍失败：{}",
-                if detail.is_empty() { format!("（没有拿到错误详情，退出码 {code}）") } else { detail.to_string() }
-            ))
-        }
-    };
-    if let Err(e) = outcome {
-        on_log("error", &e);
-        cleanup();
-        return InstallToolResult { precheck_blocked: cancelled, ..fail(tool_id, 3, e) };
-    }
-
-    // 提权进程退出 0 = 包已部署；注册到当前账户可能有点滞后，轮询 12×5s
-    let mut visible = false;
-    for i in 0..12 {
-        if codex_appx_registered() {
-            visible = true;
-            break;
-        }
-        if i < 11 {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-        }
-    }
-    if !visible {
-        codex_try_register_by_family_name();
-        visible = codex_appx_registered();
-    }
-    cleanup();
-    if !visible {
-        let e = "已用管理员身份装好，但当前 Windows 账户下看不到 Codex（标准用户输入了另一个管理员账户的密码时，包会注册给那个账户）。请注销重新登录后再试，或用管理员账户登录使用。".to_string();
-        on_log("error", &e);
-        return fail(tool_id, 3, e);
-    }
-    match verify(tool_id, spec, on_log) {
-        Ok(v) => {
-            on_log("done", &format!("{} 提权安装成功 · {v}", spec.name));
-            post_install(tool_id, on_log);
-            InstallToolResult {
-                ok: true,
-                tool: tool_id.into(),
-                version: Some(v),
-                attempts: 3,
-                error: None,
-                precheck_blocked: false,
-            }
-        }
-        Err(e) => {
-            let msg = format!("已用管理员身份装好，但验证未通过：{e}");
-            on_log("error", &msg);
-            fail(tool_id, 3, msg)
-        }
-    }
 }
 
 fn install_tool_inner(
@@ -4331,7 +4009,7 @@ fn post_install(tool_id: &str, on_log: &(dyn Fn(&str, &str) + Send + Sync)) {
     // 为什么在这里补：客户机已有系统 Node 时 npm 的 prefix 是 `%APPDATA%\npm`，工具就装在那里，
     // 而该目录常不在用户 PATH（zip 版 Node 等）→ 装完在终端敲 `claude` 是「不是内部或外部命令」
     // （历史 7 条上报）。此前这个守卫只有「一键优化」会调，装机流程不经过它。
-    // 只对「会装出 CLI 命令」的工具调：codex-app / dsh 这类桌面版、非 CLI 的安装与转发器无关，
+    // 仅对安装 CLI 命令的工具启用。桌面应用不需要转发器，
     // 不该顺手去改用户 PATH 和 ~/.uking/shims。
     // 失败只记一行日志、**不改安装结果**：工具本身已经装好并验证过了，转发器是锦上添花。
     // 沙箱（`UKING_TEST_HOME`）下 `ensure_cli_command_guard` 自带跳过，不会碰真实 PATH / shims。
@@ -4732,20 +4410,6 @@ fn blocked(tool: &str, err: String) -> InstallToolResult {
     InstallToolResult { precheck_blocked: true, ..fail(tool, 0, err) }
 }
 
-/// Codex 桌面版（微软商店 / MSIX）的一键装**只存在于 Windows**。
-///
-/// 抽成接受 `is_windows` 的纯函数而不是直接 `cfg!(windows)`：CI 只在
-/// windows-latest 上跑 `cargo test`（见 .github/workflows/ci.yml），
-/// 写成 `#[cfg(not(windows))]` 的用例在 CI 里根本不会执行 —— 那等于没测。
-/// 注入平台之后，两条分支在任何机器上都能断言。
-fn codex_app_installable_on(is_windows: bool) -> bool {
-    is_windows
-}
-
-/// 非 Windows 上试图一键装 Codex 桌面版时的提示。**必须说清下一步能照做什么** ——
-/// 客户点的是「安装」，回了句「不支持」等于把人晾在门口。
-const CODEX_APP_NON_WINDOWS: &str = "Codex 桌面版只有 Windows 能一键装（微软商店 / MSIX）。macOS 请到 https://developers.openai.com/codex/app 下载官方 DMG 手动安装——装好后回到「我的 AI」会自动识别，不用再点这里。";
-
 fn run_steps(
     skill: &Skill,
     steps: &[Step],
@@ -4794,10 +4458,6 @@ fn run_steps(
                 }
                 if !installed {
                     return Err(format!("npm 主源与备用源均安装失败：{}", errors.join("；")));
-                }
-                #[cfg(windows)]
-                if npm_bare_name(package) == "opencode-ai" {
-                    ensure_opencode_windows_compatibility(on_log)?;
                 }
             }
             Step::EnsurePython { .. } => ensure_python(skill, on_log)?,
@@ -5233,58 +4893,6 @@ pub(crate) fn http_temp_dir() -> Result<PathBuf, String> {
     let path = user_home_dir().join(".uking").join("tmp").join("http");
     std::fs::create_dir_all(&path).map_err(|e| format!("创建 HTTP 临时目录失败：{e}"))?;
     Ok(path)
-}
-
-#[cfg(windows)]
-fn opencode_help_is_valid(out: &str) -> bool {
-    output_gate(out, Some("opencode"), Some("bun is a fast")).is_ok()
-}
-
-/// npm 可能把异常的普通 x64 Bun 壳复制成 OpenCode 主入口。只在入口验收失败、
-/// 同版本官方 baseline 通过帮助检查后替换；原入口留备份，临时文件原子覆盖。
-#[cfg(windows)]
-fn ensure_opencode_windows_compatibility(on_log: &(dyn Fn(&str, &str) + Send + Sync)) -> Result<(), String> {
-    if std::env::consts::ARCH != "x86_64" { return Ok(()); }
-    let prefix = portable_node_dir()
-        .or_else(|| std::env::var("APPDATA").ok().map(|p| Path::new(&p).join("npm")))
-        .ok_or("找不到 OpenCode 安装目录")?;
-    repair_opencode_binary(&prefix.join("node_modules").join("opencode-ai"), on_log)
-}
-
-#[cfg(windows)]
-fn repair_opencode_binary(root: &Path, on_log: &(dyn Fn(&str, &str) + Send + Sync)) -> Result<(), String> {
-    let target = root.join("bin").join("opencode.exe");
-    let help = |path: &Path| -> bool {
-        let mut command = base_command(&path.display().to_string());
-        command.arg("--help");
-        output_with_timeout(command, 15).is_some_and(|out| {
-            out.status.success() && opencode_help_is_valid(&decode_console_by_line(&out.stdout))
-        })
-    };
-    if help(&target) { return Ok(()); }
-    let baseline_root = root.join("node_modules").join("opencode-windows-x64-baseline");
-    let version = |path: &Path| -> Option<String> {
-        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path.join("package.json")).ok()?).ok()?;
-        value.get("version")?.as_str().map(str::to_string)
-    };
-    let baseline = baseline_root.join("bin").join("opencode.exe");
-    if version(root).is_none() || version(root) != version(&baseline_root) || !help(&baseline) {
-        return Err("OpenCode 主入口启动异常，且没有通过验证的同版本 baseline 兼容包，请重试安装".into());
-    }
-    let suffix = format!("{}-{}", std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-    let backup = target.with_extension(format!("exe.uking-backup-{suffix}"));
-    if target.is_file() {
-        std::fs::copy(&target, &backup).map_err(|e| format!("备份 OpenCode 旧入口失败：{e}"))?;
-    }
-    let staged = target.with_extension(format!("exe.uking-new-{suffix}"));
-    std::fs::copy(&baseline, &staged).map_err(|e| format!("准备 OpenCode 兼容入口失败：{e}"))?;
-    if let Err(e) = std::fs::rename(&staged, &target) {
-        let _ = std::fs::remove_file(&staged);
-        return Err(format!("替换 OpenCode 兼容入口失败（旧入口已保留）：{e}"));
-    }
-    on_log("out", "OpenCode 普通入口验收失败，已切换到通过验证的同版本 baseline 兼容入口（旧入口已备份）");
-    Ok(())
 }
 
 // ============================================================
@@ -9147,22 +8755,17 @@ mod tests {
         );
     }
 
-    /// Codex 桌面版的一键装只在 Windows 成立；非 Windows 必须**在预检阶段就拦下**。
-    ///
-    /// issue #283（macOS v1.4.13）的链路：steps 全带 os=windows 被跳过 → 但 `verify_cmd`
-    /// 是裸 `powershell`，平台标签管不到它 → 必然 `退出码 127: sh: powershell: command not found`
-    /// → 白跑一轮 repair（同样全跳过）→ 再失败 → 还给 bug 仓库报一条 install_failed。
-    ///
-    /// 判据三件事一起钉：① 非 Windows 不支持；② Windows 仍支持（别把好的也拦了）；
-    /// ③ 提示里必须给出**能照做的下一步**（只有网址够不够？不够 —— 得说清装完会自动识别）。
     #[test]
-    fn codex_app_one_click_install_is_windows_only_but_keeps_a_next_step() {
-        assert!(!codex_app_installable_on(false), "非 Windows 不该声称能一键装 Codex 桌面版");
-        assert!(codex_app_installable_on(true), "Windows 必须保留一键装");
-        let msg = CODEX_APP_NON_WINDOWS;
-        assert!(msg.contains("Windows"), "提示得说清是平台限制，否则客户以为是自己电脑坏了");
-        assert!(msg.contains("https://"), "提示里要给可点的下载入口");
-        assert!(msg.contains("自动识别"), "得告诉客户装完回来会发生什么，别让他以为还要再点一次");
+    fn codex_desktop_stays_retired_but_cli_and_queries_remain() {
+        let skill: Skill = serde_json::from_str(EMBEDDED_SKILL).unwrap();
+        for id in ["codex-app", " CODEX-APP "] {
+            let result = install_tool(&skill, id, &|_, _| panic!("退役工具不能执行安装步骤"));
+            assert!(result.precheck_blocked && !result.ok);
+        }
+        assert!(skill.tools.contains_key("codex-app"), "旧客户端保留兼容清单");
+        for cli in ["claude-code", "codex", "antigravity-cli"] {
+            assert!(skill.tools.contains_key(cli) && !is_retired_tool(cli));
+        }
     }
 
     /// 平台标签只认这三个值 —— 写错（比如 "win"）会被当成「和本机不匹配」**静默跳过**，
@@ -10528,50 +10131,6 @@ mod tests {
         assert!(last_npm_r < fix_r, "repair 里补跑必须在强制重装之后");
     }
 
-    // ------------------------------------------------------------------
-    // Codex 桌面版提权兜底（编进程序，不经清单）
-    // ------------------------------------------------------------------
-    // ⚠️ 本区所有测试**严禁执行 `-Verb RunAs`**：只做文本断言 / 语法解析 / 非提权直接跑内层脚本。
-
-    #[test]
-    fn b64_encode_matches_known_vectors() {
-        // RFC 4648 §10 官方测试向量
-        for (raw, enc) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
-            assert_eq!(b64_encode(raw.as_bytes()), enc, "{raw:?}");
-        }
-        // 内层脚本走 UTF-16LE：「ab」→ 61 00 62 00
-        let utf16: Vec<u8> = "ab".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-        assert_eq!(b64_encode(&utf16), "YQBiAA==");
-    }
-
-    /// 内层脚本模板：占位符全部被替换、**纯 ASCII**（中文路径只经 base64 进去）、关键动作都在。
-    #[test]
-    fn codex_elevated_inner_template_renders_clean_ascii_script() {
-        let s = render_codex_elevated_inner("TVNJWFBBVEg=", "UkVTVUxUUEFUSA==", CODEX_SANDBOX_SERVICE);
-        assert!(!s.contains("@@"), "还有没替换的占位符：{s}");
-        assert!(s.is_ascii(), "内层脚本必须纯 ASCII（路径走 base64）");
-        assert!(s.contains("'TVNJWFBBVEg='") && s.contains("'UkVTVUxUUEFUSA=='"));
-        assert_eq!(s.matches(CODEX_SANDBOX_SERVICE).count(), 2, "服务名应出现在 Get-Service 与 Stop-Service 各一次");
-        for must in ["Add-AppxPackage -Path $p -ForceApplicationShutdown -ErrorAction Stop", "0x80070020|0x80073CF0|0x80073D02", "Start-Sleep -Seconds (10*$i)", "-le 3"] {
-            assert!(s.contains(must), "内层脚本缺 `{must}`");
-        }
-        assert!(s.contains("'OK'") && s.contains("'FAIL '+"), "结果文件约定 OK / FAIL <消息>");
-    }
-
-    /// 与清单的契约：清单 codex-app repair 里有「下载」步骤，把包落在 `$env:TEMP` 下的 `codex-app.msix`
-    /// ——程序（`codex_app_downloaded_msix`）只认这个落点。契约漂了（清单改了文件名/目录）当场变红，
-    /// 而不是等到客户机上「兜底永远找不到包」。
-    #[test]
-    fn embedded_manifest_codex_app_download_matches_program_contract() {
-        let skill: Skill = serde_json::from_str(EMBEDDED_SKILL).expect("内嵌清单解析失败");
-        let app = skill.tools.get("codex-app").expect("清单应含 codex-app");
-        let downloads = app.repair.iter().any(|s| {
-            matches!(s, Step::Run { cmd, .. }
-                if cmd.contains(CODEX_APP_MSIX_NAME) && cmd.contains("$env:TEMP") && cmd.contains("curl.exe"))
-        });
-        assert!(downloads, "codex-app 的 repair 里找不到把包下到 $env:TEMP\\{CODEX_APP_MSIX_NAME} 的下载步骤");
-    }
-
     /// I2：清单 codex-app 的非提权安装步骤不再自称「免管理员」，并且遇到 0x80073D28 会给老客户端一句人话。
     /// **清单里不许做任何提权**（提权只在程序里）。
     #[test]
@@ -10611,118 +10170,6 @@ mod tests {
             }
             assert_eq!(n, 1, "openclaw.{bucket} 应恰有一个 npm_install");
         }
-    }
-
-    /// 跑一遍 PowerShell 自带语法解析器，返回错误个数（脚本经环境变量传入，避免引号转义）。
-    #[cfg(all(test, windows))]
-    fn powershell_parse_errors(script: &str) -> usize {
-        let mut c = base_command("powershell");
-        c.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$e=$null;$t=$null;[void][System.Management.Automation.Language.Parser]::ParseInput($env:UKING_PARSE_SRC,[ref]$t,[ref]$e);Write-Output $e.Count",
-        ])
-        .env("UKING_PARSE_SRC", script)
-        .stdin(std::process::Stdio::null());
-        let out = output_with_timeout(c, 60).expect("PowerShell 语法检查超时");
-        String::from_utf8_lossy(&out.stdout).trim().parse().expect("PowerShell 语法检查没有输出个数")
-    }
-
-    /// 外层脚本与内层脚本（替换占位符后）都必须能被 PowerShell 解析（0 errors）。
-    /// 外层只做文本断言 + 语法检查，**不执行**（它会 `-Verb RunAs`）。
-    #[test]
-    #[cfg(windows)]
-    fn codex_elevation_scripts_parse_without_errors() {
-        let outer = elevated_outer_script();
-        for must in ["-Verb RunAs", "-PassThru -Wait", "$env:UKING_ELEV_B64", "-EncodedCommand", "exit 1223", "exit $p.ExitCode", "$null -eq $p"] {
-            assert!(outer.contains(must), "外层脚本缺 `{must}`：{outer}");
-        }
-        assert_eq!(powershell_parse_errors(&outer), 0, "外层脚本语法错误");
-
-        let inner = render_codex_elevated_inner(
-            &path_b64_utf16(Path::new(r"D:\示例目录\.uking\downloads\codex-app-1.msix")),
-            &path_b64_utf16(Path::new(r"D:\示例目录\.uking\downloads\codex-app-install.result")),
-            CODEX_SANDBOX_SERVICE,
-        );
-        assert_eq!(powershell_parse_errors(&inner), 0, "内层脚本语法错误");
-    }
-
-    /// **非提权**直接跑内层脚本（`powershell -EncodedCommand`，绝不 RunAs）：
-    /// ① msix 是个 1KB 假文件 → `Add-AppxPackage` 必败 → 结果文件以 `FAIL` 开头、退出码 1、进程没崩；
-    /// ② msix 路径不存在 → `FAIL package file not found`，且**根本没碰服务/包**。
-    /// 服务名换成不存在的假名：测试机上若真装着 Codex（服务在跑），绝不能被这条测试停掉。
-    #[test]
-    #[cfg(windows)]
-    fn codex_inner_script_writes_fail_result_without_elevation() {
-        let sandbox = std::env::temp_dir().join(format!("uking-codex-inner-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&sandbox);
-        std::fs::create_dir_all(&sandbox).unwrap();
-        let fake = sandbox.join("fake.msix");
-        std::fs::write(&fake, vec![0u8; 1024]).unwrap();
-        let missing = sandbox.join("missing.msix");
-
-        let run = |msix: &Path, tag: &str| -> (Option<i32>, String) {
-            let result = sandbox.join(format!("{tag}.result"));
-            let inner = render_codex_elevated_inner(&path_b64_utf16(msix), &path_b64_utf16(&result), "Uking.NoSuchService.ForTest");
-            let utf16: Vec<u8> = inner.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-            let mut c = base_command("powershell");
-            c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &b64_encode(&utf16)])
-                .stdin(std::process::Stdio::null());
-            let out = output_with_timeout(c, 180).expect("内层脚本超时（不该发生：假包应当立即失败）");
-            let text = std::fs::read(&result).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-            (out.status.code(), text)
-        };
-
-        let (code, text) = run(&fake, "fake");
-        assert_eq!(code, Some(1), "假包应以退出码 1 结束：{text:?}");
-        assert!(text.starts_with("FAIL "), "假包应写出 FAIL 结果，实际：{text:?}");
-        let (code, text) = run(&missing, "missing");
-        assert_eq!(code, Some(1));
-        assert!(text.starts_with("FAIL package file not found"), "{text:?}");
-
-        let _ = std::fs::remove_dir_all(&sandbox);
-    }
-
-    /// 挪包：正常路径——rename 成功，源文件消失，目标名是 `codex-app-<时间戳>.msix`（沙箱目录，不碰真实家目录）。
-    #[test]
-    #[cfg(windows)]
-    fn stage_codex_msix_moves_file_to_unique_name() {
-        let root = std::env::temp_dir().join(format!("uking-stage-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let src = root.join(CODEX_APP_MSIX_NAME);
-        std::fs::write(&src, b"msix-bytes").unwrap();
-        let dst = stage_codex_msix(&src, &root.join("downloads"), &|_, _| {}).expect("应挪成功");
-        let name = dst.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.starts_with("codex-app-") && name.ends_with(".msix"), "{name}");
-        assert!(name["codex-app-".len()..name.len() - ".msix".len()].chars().all(|c| c.is_ascii_digit()), "{name}");
-        assert!(!src.exists(), "源文件应已被挪走");
-        assert_eq!(std::fs::read(&dst).unwrap(), b"msix-bytes");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// 挪包：源文件被别的进程占着（不共享删除）→ rename 一直失败 → 按 1/2/4/8s 退避后改 copy。
-    /// 用 `share_mode(FILE_SHARE_READ)` 打开源文件模拟杀软扫描的持锁；copy 只要读，能成功。约 15s。
-    #[test]
-    #[cfg(windows)]
-    fn stage_codex_msix_falls_back_to_copy_when_source_is_locked() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let root = std::env::temp_dir().join(format!("uking-stage-lock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let src = root.join(CODEX_APP_MSIX_NAME);
-        std::fs::write(&src, b"locked-bytes").unwrap();
-        let held = std::fs::OpenOptions::new().read(true).share_mode(1 /* FILE_SHARE_READ：不许别人删除/改名 */).open(&src).unwrap();
-        let logs = std::sync::Mutex::new(Vec::<String>::new());
-        let started = std::time::Instant::now();
-        let dst = stage_codex_msix(&src, &root.join("downloads"), &|_, m| logs.lock().unwrap().push(m.to_string()))
-            .expect("rename 失败后应当改 copy 成功");
-        assert!(started.elapsed().as_secs() >= 14, "应先按 1+2+4+8s 退避重试 rename，实际只等了 {:?}", started.elapsed());
-        assert_eq!(std::fs::read(&dst).unwrap(), b"locked-bytes");
-        assert!(logs.lock().unwrap().iter().any(|m| m.contains("改用复制")), "{:?}", logs.lock().unwrap());
-        drop(held);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     // ------------------------------------------------------------------

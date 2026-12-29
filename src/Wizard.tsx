@@ -51,7 +51,6 @@ export type StackDetect = {
   codex: CmdProbe;
   git: CmdProbe;
   claude_desktop: boolean;
-  codex_app: boolean;
   portable_node: boolean;
   system_proxy: string | null;
 };
@@ -362,7 +361,6 @@ export function Wizard({
     // 已装的直接记入
     if (detect.claude.found) ctx.current.installed.push("claude-code");
     if (detect.codex.found) ctx.current.installed.push("codex");
-    if (detect.codex_app) ctx.current.installed.push("codex-app");
 
     await pickTools(detect);
   }
@@ -1410,7 +1408,6 @@ export function Wizard({
     const lines: string[] = [];
     if (det?.claude.found) lines.push(t("· Claude Code：{ver}（终端输入 claude 即可用）", { ver: det.claude.version ?? "" }));
     if (det?.codex.found) lines.push(t("· Codex CLI：{ver}（终端输入 codex 即可用）", { ver: det.codex.version ?? "" }));
-    if (det?.codex_app) lines.push(t("· Codex 桌面版：已安装（和 CLI 共用驱动配置，切一次两边生效）"));
     if (det?.portable_node) lines.push(t("· 便携 Node 已装到 ~/.uking/runtime（已写入 PATH，新终端生效）"));
     if (det?.system_proxy)
       lines.push(
@@ -1604,7 +1601,6 @@ function DetectCard({ d }: { d: StackDetect }) {
       <Row name="npm" probe={d.npm} />
       <Row name="Claude Code" probe={d.claude} />
       <Row name="Codex CLI" probe={d.codex} />
-      {d.codex_app && <Row name={t("Codex 桌面版")} extra={d.codex_app} />}
       <Row name="Git" probe={d.git} />
       <Row name={t("Claude 桌面版")} extra={d.claude_desktop} />
     </div>

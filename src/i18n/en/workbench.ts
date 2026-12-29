@@ -207,8 +207,6 @@ export const workbench: Record<string, string> = {
     "Start: go straight into the terminal chat interface (just like Claude Code) and type your task.",
   "网页版聊天：备选入口，喜欢网页界面的可以用它。":
     "Web chat: an alternative entry for those who prefer a web interface.",
-  "浏览器任务：未就绪时优先用 Codex 专区或 ClawX 做网页接管。":
-    "Browser tasks: when not ready, prefer the Codex zone or ClawX for web takeover.",
   "重新体检 Hermes 浏览器能力": "Re-check Hermes browser capabilities",
   "一键启动并打开网页版": "Launch and open the web version in one click",
   "启动 {name}": "Start {name}",

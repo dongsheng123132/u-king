@@ -521,6 +521,7 @@ async function checkBilling() {
   await page.waitForFunction(() => !!window.resumeScan);
   await page.getByRole("button", { name: "7 天", exact: true }).click();
   await page.getByText("¥7.00", { exact: true }).first().waitFor();
+  assert.equal(await page.getByText("晒用量报告", { exact: true }).count(), 0);
   await page.evaluate(() => window.resumeScan());
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.equal(await page.getByText("¥30.00", { exact: true }).count(), 0);

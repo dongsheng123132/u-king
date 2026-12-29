@@ -568,7 +568,6 @@ export function ToolAppView({
                       <div className="mt-2 grid gap-1.5 text-[11px] text-ink-5">
                         <div>{t("启动：直接进终端对话界面（和 Claude Code 一样），输入任务即可。")}</div>
                         <div>{t("网页版聊天：备选入口，喜欢网页界面的可以用它。")}</div>
-                        <div>{t("浏览器任务：未就绪时优先用 Codex 专区或 ClawX 做网页接管。")}</div>
                       </div>
                       {hermesStatus?.suggestions?.length ? (
                         <div className="mt-2 space-y-1 text-[11px] leading-relaxed text-ink-4">

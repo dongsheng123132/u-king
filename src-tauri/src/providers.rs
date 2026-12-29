@@ -1771,7 +1771,7 @@ pub struct ApplyAllResult {
 ///
 /// 探测口径：
 ///  - Claude Code：`claude` 命令在（installer::tool_installed）→ 写 settings.json
-///  - Codex：`codex` 命令在 或 Codex 桌面版装了 → 写 config.toml
+///  - Codex：仅检测到 CLI 时才批量写入共享的 config.toml
 ///  - ClawX：桌面版装了或已有配置目录 → 写 ClawX provider + OpenClaw agent 层
 ///  - Hermes：命令已装或已有配置目录 → 写 .env/config.yaml
 ///
@@ -1837,11 +1837,8 @@ pub fn apply_xiapan_everywhere(
             }
         }
     }
-    // Codex（CLI 或桌面版任一）。
-    // 自动批量这条路要**让着客户已有的东西**：官方 ChatGPT 登录、或他自己写的 config.toml，
-    // 一律跳过并如实报出来（不是静默跳过 —— 那会变成「点了没反应」）。
-    // 在「Codex 工作站」里显式点切换不受这条限制，那是明确授权。
-    if want("codex") && (crate::installer::tool_installed("codex") || crate::installer::codex_app_installed()) {
+    // 仅为已安装的 CLI 批量配置。保护共享文件中的官方登录和用户自定义配置。
+    if want("codex") && crate::installer::tool_installed("codex") {
         match codex_auto_config_blocked() {
             Some(why) => {
                 r.skipped.push(format!("Codex（{why}）"));
@@ -2744,7 +2741,7 @@ mod apply_codex_read_guard_tests {
 ///   ② `config.toml` 是他自己写的（没有我们的标记）—— 那是他调好的配置，不是空地。
 ///
 /// 已经被我们接管过（config.toml 带标记）则放行：那是他上次自己点的，再点一次是幂等重配。
-/// 注意这个门禁**只管自动批量那条路**；在「Codex 工作站」里显式点切换是明确授权，照切不误。
+/// 注意这个门禁**只管自动批量那条路**；在「AI 设置」里显式点切换是明确授权，照切不误。
 fn codex_auto_config_blocked() -> Option<String> {
     let dir = codex_dir();
 
@@ -2766,14 +2763,14 @@ fn codex_auto_config_blocked() -> Option<String> {
                 .map(|t| t.is_object() && t.as_object().map(|o| !o.is_empty()).unwrap_or(false))
                 .unwrap_or(false);
             if has_tokens {
-                return Some("检测到 ChatGPT 官方登录，已跳过（想省钱可在「Codex 工作站」里手动切）".into());
+                return Some("检测到 ChatGPT 官方登录，已跳过。如需切换，请到「AI 设置 → 高级 → Codex 模型路由」。".into());
             }
         }
     }
 
     // ② 客户自己的配置
     if cfg.exists() {
-        return Some("检测到你自己的 config.toml，已跳过（想省钱可在「Codex 工作站」里手动切）".into());
+        return Some("检测到你自己的 config.toml，已跳过。如需切换，请到「AI 设置 → 高级 → Codex 模型路由」。".into());
     }
 
     None

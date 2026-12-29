@@ -119,7 +119,8 @@ try {
   await page.getByRole('button', { name: '在这里打开', exact: true }).click();
   await page.waitForFunction(() => window.testCalls.some(c => c.cmd === 'term_open_external'));
   assert.deepEqual(await page.evaluate(() => window.testCalls.find(c => c.cmd === 'term_open_external').args), { cwd: folder, cmd: 'hermes' });
-  for (const id of ['claude-app', 'codex-app', 'workbuddy', 'uu-remote']) {
+  assert.equal(await tile('codex-app').count(), 0);
+  for (const id of ['claude-app', 'workbuddy', 'uu-remote']) {
     await tile(id).dblclick();
     await page.waitForFunction(tool => window.testCalls.some(c => c.cmd === 'action_parity_call' && c.args.request.action_id === 'runtime.tool.launch' && c.args.request.input.tool_id === tool), id);
     assert.equal(await page.getByTestId('launch-folder-dialog').count(), 0, id + ' should launch directly');

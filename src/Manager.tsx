@@ -46,6 +46,7 @@ import {
 } from "lucide-react";
 import { cn } from "./lib/cn";
 import { ToolIcon } from "./components/ToolIcon";
+import { LocalModels } from "./components/LocalModels";
 import { CodexRouteCard } from "./components/CodexRouteCard";
 import { WalletUsage } from "./components/WalletUsage";
 import { ProviderLogo } from "./components/ProviderLogo";
@@ -54,7 +55,6 @@ import { CustomProviderModal, IPT, TOOL_LABELS, type TestResult } from "./compon
 import type { ProviderPreset } from "./Wizard";
 import { type ModelGroup, priceyModelHint, codexProtocolHint, xiapanModelForTool } from "./lib/models";
 import { useXiapanModels } from "./lib/useXiapanModels";
-import { ShareButton } from "./components/ShareCard";
 import { PROVIDER_TEMPLATES, type ProviderTemplate } from "./lib/providerTemplates";
 import { askConfirm } from "./lib/confirm";
 import { buildProviderRepairPrompt } from "./lib/providerRepairPrompt";
@@ -349,9 +349,8 @@ function toolInstalledOf(driver: DriverStatus | null, target: string): boolean {
   switch (target) {
     case "workbench":
     case "claude":
-      return true;
     case "codex":
-      return !!driver.codex_provider || true; // Codex 也总展示（CLI/桌面版常见）
+      return true;
     case "clawx":
       return !!driver.clawx_installed || !!driver.clawx_model;
     case "hermes":
@@ -1500,7 +1499,7 @@ export function Manager({
           ["providers", t("供应商库"), t("增删改各家 API，所有 AI 共用一份"), KeyRound],
           ["account", t("账号 · 充值"), t("余额 · 充值 · 内置 Key · 一键配好"), Wallet],
           ["usage", t("用量账单"), t("钱花在哪了"), BarChart3],
-          ["advanced", t("高级"), t("工具状态与 Codex 路由"), Settings],
+          ["advanced", t("高级"), t("工具状态、本地模型与 Codex 路由"), Settings],
         ] as const).map(([id, label, hint, Icon]) => (
           <button
             key={id}
@@ -1597,33 +1596,7 @@ export function Manager({
           {breakdown?.items?.length === 0 && <p className="mt-2 text-[11px] text-ink-4">{t("这段时间没有本机用量记录")}</p>}
           {breakdown && breakdown.items?.length > 0 && (
             <div className="mt-2">
-              <div className="flex items-center justify-between gap-2 mb-3">
-                <span className="text-[11px] text-ink-4">{t("按公开报价估算，可能包含钱包已扣的用量，请勿相加。")}</span>
-                {(() => {
-                  const total = breakdown.items.reduce((s, it) => s + it.cny, 0);
-                  const totalCount = breakdown.items.reduce((s, it) => s + it.count, 0);
-                  return (
-                    <ShareButton
-                      onToast={flash}
-                      label={t("晒用量报告")}
-                      className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-lg border border-accent/40 bg-accent/[0.10] text-[11px] font-medium text-accent hover:bg-accent/20"
-                      spec={{
-                        kind: "ai-bill",
-                        badge: t("我的 AI 用量报告"),
-                        title: t("近 {n} 天本机预估花费", { n: breakdown.days }),
-                        heroValue: "¥" + total.toFixed(2),
-                        heroUnit: "",
-                        heroSub: t("{n} 次调用", { n: totalCount }),
-                        stats: [
-                          { label: t("调用次数"), value: String(totalCount) },
-                          { label: t("涉及模型"), value: String(breakdown.items.length) },
-                        ],
-                        footnote: t("最费：{m} · 国产模型更省钱", { m: breakdown.items[0]?.model ?? "-" }),
-                      }}
-                    />
-                  );
-                })()}
-              </div>
+              <p className="mb-3 text-[11px] text-ink-4">{t("按公开报价估算，可能包含钱包已扣的用量，请勿相加。")}</p>
               {/* 总计头：一眼看清最近 N 天总花费 / 调用 / 涉及模型（后端聚合，含 Claude + Codex）*/}
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mb-3 text-[11px]">
                 <span className="text-ink-3">
@@ -1886,19 +1859,9 @@ export function Manager({
           </p>
         )}
 
-        {/* Codex 桌面版：**这里切一次，桌面版一起生效** —— 两者共用 `~/.codex/config.toml`
-            （后端 `providers.rs::apply_provider` 那条 `tool_installed("codex") || codex_app_installed()`
-            就是专门为此写的：只装桌面版没装 CLI 也照写）。
-            🔴 为什么要单独说这一句：这个事实原来只写在**装机向导的总结页**和**工具市场卡片**上，
-            一个「已经装了桌面版、但没走过装机向导」的存量用户，在这一页切完驱动后
-            界面上没有任何信息告诉他桌面版也配好了 —— 不是误导，是一片空白，
-            于是「codex app 没地方配置」成了普遍印象（客户原话）。 */}
-        {activeTab === "codex" && tools?.some((x) => x.id === "codex-app" && x.installed) && (
-          <p className="mb-2 text-[11px] text-ink-3 leading-snug">
-            {t("检测到 Codex 桌面版：它和 CLI 共用同一份配置，这里切一次两边都生效，不用另外配。")}
-          </p>
-        )}
-
+        {activeTab === "codex" && <p className="mb-2 text-[11px] text-ink-3">
+          {t("修改 Codex 配置会影响共用该配置的其他客户端。")}
+        </p>}
         <p className="mb-2 text-[11px] text-ink-3">{t("测试连通会向所选模型发送一次请求，可能计费。")}</p>
         <ToolProviderList
           target={activeTab}
@@ -2443,8 +2406,9 @@ export function Manager({
         </section>
       )}
 
+          <LocalModels codex={!!tools?.some(tool => tool.id === "codex" && tool.installed)} />
           <CodexRouteCard
-            installed={!!tools?.some(tool => (tool.id === "codex-app" || tool.id === "codex") && tool.installed)}
+            installed={!!tools?.some(tool => tool.id === "codex" && tool.installed)}
             onChanged={() => { void refresh(); void refreshEffective("codex"); }}
           />
         </div>

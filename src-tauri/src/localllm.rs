@@ -74,6 +74,15 @@ pub struct OllamaStatus {
     pub blockers: Vec<String>,
 }
 
+/// 应用补充的安装目录不含系统 PATH。只认绝对目录，跳过空项和当前工作目录的相对路径。
+fn engine_exe(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    crate::installer::search_paths(None).into_iter()
+        .chain(std::env::split_paths(&path).filter(|d| d.is_absolute()))
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
 /// Ollama 可执行路径（Windows 安装在 %LOCALAPPDATA%\Programs\Ollama）。
 #[cfg(windows)]
 fn ollama_exe() -> Option<PathBuf> {
@@ -84,10 +93,7 @@ fn ollama_exe() -> Option<PathBuf> {
         }
     }
     // PATH 兜底（用户可能装在别处 / 老版本路径）
-    crate::installer::search_paths(None)
-        .into_iter()
-        .map(|d| d.join("ollama.exe"))
-        .find(|p| p.exists())
+    engine_exe("ollama.exe")
 }
 
 #[cfg(not(windows))]
@@ -98,10 +104,7 @@ fn ollama_exe() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    crate::installer::search_paths(None)
-        .into_iter()
-        .map(|d| d.join("ollama"))
-        .find(|p| p.exists())
+    engine_exe("ollama")
 }
 
 /// 是否已装。
@@ -179,7 +182,7 @@ fn capture_stdout_before(command: &mut Command, timeout: Duration) -> Option<Str
 fn run_ollama(args: &[&str]) -> Option<String> {
     let exe = ollama_exe()?;
     let mut c = Command::new(exe);
-    c.args(args);
+    c.env("OLLAMA_HOST", "http://127.0.0.1:11434").args(args);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -282,12 +285,13 @@ pub fn status() -> OllamaStatus {
             blockers: vec!["还没安装 Ollama 引擎".into()],
         };
     }
-    let version = run_ollama(&["--version"])
+    let listening = port_alive(11434);
+    let version = listening.then(|| run_ollama(&["--version"])).flatten()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     // 过去这里分别给 `serving` 和 `models` 再跑了一次 `ollama list`。复用同一次输出，
     // 避免本机服务迟缓时把只读 inspect 的 15 秒预算叠加耗尽。
-    let list = run_ollama(&["list"]);
+    let list = listening.then(|| run_ollama(&["list"])).flatten();
     let serving = serving_from_list(list.as_deref());
     let models = list.as_deref().map(parse_ollama_models).unwrap_or_default();
     // 「装了」和「能用」是两回事：引擎没在跑、或一个模型都没拉，
@@ -712,10 +716,7 @@ fn llama_server_exe() -> Option<PathBuf> {
     if bundled.exists() {
         return Some(bundled);
     }
-    crate::installer::search_paths(None)
-        .into_iter()
-        .map(|d| d.join(name))
-        .find(|p| p.exists())
+    engine_exe(name)
 }
 
 /// 端口上有没有人在服务（本地 TCP 连一下，最直接）。
@@ -727,16 +728,12 @@ fn port_alive(port: u16) -> bool {
 
 /// 我们启动的那个进程还活着吗？活着返回它的名片。
 ///
-/// 名片里的 exe 名跟 PID 现在的镜像名对不上 = PID 被系统复用了，
-/// 当成「没在跑」并把陈旧名片清掉，绝不把别人的进程认领成自己的。
+/// 只读判断，不在检测期间清理旧进程记录。
 fn live_run(engine: &str) -> Option<RunRecord> {
     let r = load_run(engine)?;
     match image_name_of(r.pid) {
         Some(name) if name.eq_ignore_ascii_case(&r.exe_name) => Some(r),
-        _ => {
-            clear_run(engine);
-            None
-        }
+        _ => None,
     }
 }
 
@@ -791,7 +788,7 @@ pub fn inspect(engine: &str) -> EngineStatus {
                 ready: exe.is_some() && !models.is_empty(),
                 blockers,
                 version: None,
-                endpoint: run.as_ref().map(|r| format!("http://127.0.0.1:{}/v1", r.port)),
+                endpoint: run.as_ref().filter(|r| port_alive(r.port)).map(|r| format!("http://127.0.0.1:{}/v1", r.port)),
                 running_pid: run.as_ref().map(|r| r.pid),
                 running_model: run.map(|r| r.model),
                 models,
@@ -1397,6 +1394,8 @@ pub struct QuantOption {
     pub size_bytes: u64,
     /// 本地已经下全了
     pub local: bool,
+    #[serde(skip)]
+    sizes: std::collections::BTreeMap<String, u64>,
 }
 
 /// 从文件名里剥出量化名：去掉 `-00001-of-00003` 分片后缀、去掉模型名前缀和 `.gguf`。
@@ -1439,6 +1438,10 @@ pub fn catalog_files(model_id: &str) -> Result<Vec<QuantOption>, String> {
         .into_iter()
         .find(|m| m.id == model_id)
         .ok_or_else(|| format!("货架上没有这个模型：{model_id}"))?;
+    repo_quants(&entry)
+}
+
+fn repo_quants(entry: &CatalogModel) -> Result<Vec<QuantOption>, String> {
     let url = format!("{MODELSCOPE_API}/{}/repo/files?Revision=master&Root=", entry.repo);
     let body = crate::installer::curl(&["-sSL", "-m", "30", "-A", "U-King", &url])
         .map_err(|e| format!("连不上魔搭（模型仓库）：{e}"))?;
@@ -1450,14 +1453,25 @@ pub fn catalog_files(model_id: &str) -> Result<Vec<QuantOption>, String> {
             v["Message"].as_str().unwrap_or("未知原因")
         ));
     }
-    let base = repo_base(&entry.repo);
-    let dir = download_dir();
+    quant_options(&v, &repo_base(&entry.repo), &download_dir())
+}
+
+fn valid_gguf(path: &std::path::Path, size: u64) -> bool {
+    if size < 24 || !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == size) {
+        return false;
+    }
+    let mut magic = [0; 4];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"GGUF"
+}
+
+fn quant_options(v: &serde_json::Value, base: &str, dir: &std::path::Path) -> Result<Vec<QuantOption>, String> {
     let mut groups: Vec<QuantOption> = Vec::new();
     for f in v["Data"]["Files"].as_array().cloned().unwrap_or_default() {
         let name = f["Name"].as_str().unwrap_or_default().to_string();
         let path = f["Path"].as_str().unwrap_or(&name).to_string();
         let size = f["Size"].as_u64().unwrap_or(0);
-        if !name.to_ascii_lowercase().ends_with(".gguf") {
+        if name != path || !name.to_ascii_lowercase().ends_with(".gguf")
+            || !name.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)) {
             continue;
         }
         // mmproj = 视觉塔、mtp = 投机解码头：都是**配件**，单独下没法聊天。
@@ -1466,25 +1480,34 @@ pub fn catalog_files(model_id: &str) -> Result<Vec<QuantOption>, String> {
         if low.starts_with("mmproj") || low.starts_with("mtp-") {
             continue;
         }
-        let (quant, _stem) = quant_of(&name, &base);
-        match groups.iter_mut().find(|g| g.quant == quant) {
-            Some(g) => {
-                g.size_bytes += size;
-                g.files.push(path);
+        let (quant, _) = quant_of(&name, base);
+        let group = match groups.iter_mut().find(|g| g.quant == quant) {
+            Some(g) => g,
+            None => {
+                groups.push(QuantOption { quant, files: vec![], sizes: Default::default(), size_bytes: 0, local: false });
+                groups.last_mut().unwrap()
             }
-            None => groups.push(QuantOption { quant, files: vec![path], size_bytes: size, local: false }),
-        }
+        };
+        group.sizes.insert(path.clone(), size);
+        group.size_bytes = group.size_bytes.checked_add(size).ok_or("模型大小异常")?;
+        group.files.push(path);
     }
-    for g in &mut groups {
+    groups.retain_mut(|g| {
         g.files.sort();
-        g.local = g.files.iter().all(|p| {
-            let n = p.rsplit('/').next().unwrap_or(p);
-            dir.join(n).is_file()
-        });
-    }
+        let n = g.files.len();
+        let (_, stem) = quant_of(&g.files[0], base);
+        if !g.files.iter().enumerate().all(|(i, p)| {
+            g.sizes[p] >= 24 && ((n == 1 && p.eq_ignore_ascii_case(&format!("{stem}.gguf")))
+                || p.eq_ignore_ascii_case(&format!("{stem}-{:05}-of-{n:05}.gguf", i + 1)))
+        }) {
+            return false;
+        }
+        g.local = g.files.iter().all(|p| valid_gguf(&dir.join(p), g.sizes[p]));
+        true
+    });
     groups.sort_by_key(|g| g.size_bytes);
     if groups.is_empty() {
-        return Err("这个仓库根目录下没有可直接下载的 GGUF（可能是分目录存放的超大模型）".into());
+        return Err("没有可直接下载的完整 GGUF，请检查仓库根目录、分片和文件大小".into());
     }
     Ok(groups)
 }
@@ -1498,9 +1521,7 @@ pub fn download_dir() -> PathBuf {
             return p;
         }
     }
-    let d = uking_dir().join("models");
-    let _ = std::fs::create_dir_all(&d);
-    d
+    uking_dir().join("models")
 }
 
 /// 改下载落点。顺手把它加进扫描目录 —— 不然下完了「本地」列表里看不见。
@@ -1516,37 +1537,16 @@ pub fn set_download_dir(dir: &str) -> Result<String, String> {
     Ok(p.to_string_lossy().to_string())
 }
 
-/// 正在下的那个 curl 的 pid + 取消位。
-/// **进程内状态**，故意不落盘：U-King 一关，下载本来就断了，落盘只会造出一条
-/// 「上次好像在下东西」的假记忆。断点续传靠磁盘上的半截文件（curl -C -），不靠这个。
-static DOWNLOAD: std::sync::OnceLock<std::sync::Mutex<(bool, Option<u32>)>> = std::sync::OnceLock::new();
+// 只由持有 Child 的下载线程取消进程，避免 PID 复用误杀。
+static DOWNLOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn dl_state() -> &'static std::sync::Mutex<(bool, Option<u32>)> {
-    DOWNLOAD.get_or_init(|| std::sync::Mutex::new((false, None)))
-}
-
-/// 取消正在跑的下载。已经下的那半截**留着**（下次续传接上），不删。
 pub fn download_cancel() -> String {
-    let pid = {
-        let mut g = dl_state().lock().unwrap_or_else(|e| e.into_inner());
-        g.0 = true;
-        g.1
-    };
-    if let Some(pid) = pid {
-        #[cfg(windows)]
-        {
-            let mut c = std::process::Command::new(crate::installer::system_tool("taskkill"));
-            c.args(["/PID", &pid.to_string(), "/T", "/F"]);
-            hidden(&mut c);
-            let _ = c.output();
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = std::process::Command::new("kill").arg(pid.to_string()).output();
-        }
-        return "已取消（下了一半的文件留着，下次接着下）".into();
+    if DOWNLOADING.try_lock().is_ok() {
+        return "当前没有在下载".into();
     }
-    "当前没有在下载".into()
+    CANCEL.store(true, std::sync::atomic::Ordering::Release);
+    "正在取消，保留未完成的下载供续传".into()
 }
 
 /// 下一个模型的某个量化档。分片模型会把所有分片下齐。
@@ -1560,58 +1560,44 @@ pub fn download_model(
     quant: &str,
     on_progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<String, String> {
+    let _guard = DOWNLOADING.try_lock().map_err(|_| "已有模型正在下载")?;
+    CANCEL.store(false, std::sync::atomic::Ordering::Release);
+    let cancelled = || CANCEL.load(std::sync::atomic::Ordering::Acquire);
     let entry = catalog(false)
         .into_iter()
         .find(|m| m.id == model_id)
         .ok_or_else(|| format!("货架上没有这个模型：{model_id}"))?;
-    let opts = catalog_files(model_id)?;
+    let opts = repo_quants(&entry)?;
     let opt = opts
         .iter()
         .find(|o| o.quant.eq_ignore_ascii_case(quant))
         .ok_or_else(|| format!("这个模型没有 {quant} 这一档"))?;
 
-    // 每个分片的真实大小（校验用）
-    let sizes: Vec<u64> = {
-        let url = format!("{MODELSCOPE_API}/{}/repo/files?Revision=master&Root=", entry.repo);
-        let body = crate::installer::curl(&["-sSL", "-m", "30", "-A", "U-King", &url]).unwrap_or_default();
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
-        opt.files
-            .iter()
-            .map(|p| {
-                v["Data"]["Files"]
-                    .as_array()
-                    .and_then(|a| {
-                        a.iter()
-                            .find(|f| f["Path"].as_str() == Some(p.as_str()))
-                            .and_then(|f| f["Size"].as_u64())
-                    })
-                    .unwrap_or(0)
-            })
-            .collect()
-    };
-
     let dir = download_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("建下载目录失败: {e}"))?;
     crate::ulog::section("localllm", &format!("下载模型 {} {}", entry.label, opt.quant));
-    {
-        let mut g = dl_state().lock().unwrap_or_else(|e| e.into_inner());
-        g.0 = false;
-        g.1 = None;
-    }
-
     let total = opt.files.len();
     let mut first: Option<PathBuf> = None;
     for (i, path) in opt.files.iter().enumerate() {
-        let name = path.rsplit('/').next().unwrap_or(path).to_string();
-        let dest = dir.join(&name);
-        let want = sizes.get(i).copied().unwrap_or(0);
+        if cancelled() {
+            return Err("已取消下载".into());
+        }
+        let name = path;
+        let dest = dir.join(name);
+        let want = *opt.sizes.get(name).ok_or("缺少模型大小")?;
         if first.is_none() {
             first = Some(dest.clone());
         }
-        let have = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-        if want > 0 && have == want {
+        if valid_gguf(&dest, want) {
             on_progress(&format!("{name} 已经在本地，跳过"));
             continue;
+        }
+        if dest.symlink_metadata().is_ok() {
+            return Err(format!("已有同名文件 {name} 与仓库不符，已保留。请先移走或改用其他目录"));
+        }
+        let part = dir.join(format!("{name}.part"));
+        if part.symlink_metadata().is_ok_and(|m| !m.is_file() || m.len() >= want) {
+            return Err(format!("请先检查并移走 {name}.part，再重新下载"));
         }
         let url = format!("{MODELSCOPE_FILE}/{}/resolve/master/{}", entry.repo, path);
         let label = if total > 1 {
@@ -1623,7 +1609,7 @@ pub fn download_model(
 
         let mut c = std::process::Command::new(crate::installer::system_tool("curl"));
         c.args([
-            "-sSL",
+            "-q", "-fsSL", "--globoff", "--speed-limit", "1", "--speed-time", "120",
             "-C",
             "-", // 断点续传
             "--connect-timeout",
@@ -1633,59 +1619,44 @@ pub fn download_model(
             "-A",
             "U-King",
             "-o",
-            &dest.to_string_lossy(),
+            &part.to_string_lossy(),
             &url,
         ])
         .stdin(std::process::Stdio::null());
         hidden(&mut c);
         let mut child = c.spawn().map_err(|e| format!("起 curl 失败: {e}"))?;
-        {
-            let mut g = dl_state().lock().unwrap_or_else(|e| e.into_inner());
-            g.1 = Some(child.id());
-        }
         let mut last = String::new();
-        loop {
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
+                Ok(Some(exit)) => break exit,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("无法获取下载状态: {e}"));
+                }
                 Ok(None) => {}
             }
-            if dl_state().lock().map(|g| g.0).unwrap_or(false) {
+            if cancelled() {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err("已取消下载（下了一半的留着，下次接着下）".into());
             }
             std::thread::sleep(std::time::Duration::from_millis(800));
-            let got = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-            let msg = if want > 0 {
-                format!(
-                    "正在下载 {label} … {} / {} MB（{}%）",
-                    got / 1_000_000,
-                    want / 1_000_000,
-                    (got.saturating_mul(100) / want.max(1)).min(99)
-                )
-            } else {
-                format!("正在下载 {label} … {} MB", got / 1_000_000)
-            };
+            let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            let msg = format!("正在下载 {label} … {} / {} MB（{}%）",
+                got / 1_000_000, want / 1_000_000, (got.saturating_mul(100) / want).min(99));
             if msg != last {
                 on_progress(&msg);
                 last = msg;
             }
+        };
+        if cancelled() || !status.success() || !valid_gguf(&part, want) {
+            return Err(format!("{name} 未下载完成或校验失败，已保留 .part 文件"));
         }
-        {
-            let mut g = dl_state().lock().unwrap_or_else(|e| e.into_inner());
-            g.1 = None;
-        }
-        let got = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-        if want > 0 && got != want {
-            return Err(format!(
-                "{name} 没下完（{} / {} MB）。网断了或者盘满了；再点一次会接着下，不用从头来。",
-                got / 1_000_000,
-                want / 1_000_000
-            ));
-        }
-        if got == 0 {
-            return Err(format!("{name} 一个字节都没下到（魔搭没通）"));
-        }
+        // 无覆盖发布。若目标盘不支持硬链接，保留已验证的文件供手工改名。
+        std::fs::hard_link(&part, &dest)
+            .map_err(|e| format!("下载已校验，请检查同名文件并手动将 {name}.part 改名为 {name}（{e}）"))?;
+        let _ = std::fs::remove_file(&part);
     }
 
     let p = first.ok_or("没有要下的文件")?;
@@ -1703,22 +1674,17 @@ pub struct LocalModel {
     pub engine: String,
 }
 
-/// 「本地」页签：磁盘上真有的模型，带体积。
-///
-/// （跟上面那个私有的 `local_models()` 不是一回事：那个是问 Ollama 要它自己仓库里的
-/// 模型 id，这个是扫我们的模型目录看磁盘上真躺着什么文件。）
-pub fn local_model_files() -> Vec<LocalModel> {
-    let mut out: Vec<LocalModel> = Vec::new();
-    for p in scan_gguf() {
-        let pb = PathBuf::from(&p);
-        out.push(LocalModel {
-            name: pb.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            size_bytes: std::fs::metadata(&pb).map(|m| m.len()).unwrap_or(0),
-            path: p,
+/// 复用本次检测的文件清单，避免重复遍历大模型目录。
+pub fn local_model_files(engines: &[EngineStatus]) -> Vec<LocalModel> {
+    engines.iter().filter(|e| e.id == "llamacpp").flat_map(|e| &e.models).map(|p| {
+        let file = std::path::Path::new(p);
+        LocalModel {
+            name: file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            size_bytes: file.metadata().map(|m| m.len()).unwrap_or(0),
+            path: p.clone(),
             engine: "llamacpp".into(),
-        });
-    }
-    out
+        }
+    }).collect()
 }
 
 /// 日志尾巴（前端「看日志」）。模型加载慢/失败时，客户唯一能看的就是这个。
@@ -1742,6 +1708,39 @@ pub fn logs(engine: &str, lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_gguf_sets_are_local() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("uking-gguf-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let a = "New-Q4-00001-of-00002.gguf";
+        let b = "New-Q4-00002-of-00002.gguf";
+        let files = json!({"Data":{"Files":[{"Name":b,"Size":30},{"Name":a,"Size":24}]}});
+        let check = || quant_options(&files, "New", &dir).unwrap().remove(0);
+        let make = |n| [b"GGUF".to_vec(), vec![0; n]].concat();
+        std::fs::write(dir.join(a), make(20)).unwrap();
+        assert!(!check().local);
+        std::fs::write(dir.join(b), make(20)).unwrap();
+        assert!(!check().local);
+        std::fs::write(dir.join(b), vec![0;30]).unwrap();
+        assert!(!check().local);
+        std::fs::write(dir.join(b), make(26)).unwrap();
+        assert!(check().local);
+        assert_eq!(check().size_bytes, 54);
+        assert_eq!(check().files, [a,b]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reject_incomplete_or_unsafe_catalog_entries() {
+        use serde_json::json;
+        for entry in [json!({"Name":"M-Q4-00002-of-00002.gguf", "Size":100}),
+                      json!({"Name":"M-Q4.gguf"}), json!({"Name":"../M.gguf","Size":24}),
+                      json!({"Name":"M.gguf","Path":"../M.gguf","Size":24})] {
+            assert!(quant_options(&json!({"Data":{"Files":[entry]}}), "M", std::path::Path::new(".")).is_err());
+        }
+    }
 
     #[test]
     fn parses_ollama_list_once_output() {

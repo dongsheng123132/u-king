@@ -392,13 +392,7 @@ async fn pin_to_desktop() -> Result<String, String> {
     Ok(action_field(v, "message", serde_json::Value::Null).as_str().unwrap_or("").to_string())
 }
 
-/// 打开「Codex 桌面版手动安装教程」网页（自动装不上时的兜底引导）。
-///
-/// 为什么不直接开线上 URL：国内裸网 Vercel(u-king.org) 经常打不开，线上副本又可能没同步。
-/// 所以把教程 HTML **内嵌进 exe**（与 website/codex-install.html 同源），运行时写到临时文件、
-/// 用默认浏览器打开 —— 离线可用，且页面里的 ms-windows-store:// 链接在真浏览器里才能拉起商店。
-const CODEX_GUIDE_HTML: &str = include_str!("../../website/codex-install.html");
-/// Codex CLI（命令行版）手动安装教程 —— npm 装不上时的兜底（与桌面版那份独立）。
+/// Codex CLI 手动安装教程（npm）。
 const CODEX_CLI_GUIDE_HTML: &str = include_str!("../../website/codex-cli-install.html");
 /// Claude Code 手动安装教程（npm）。
 const CLAUDE_GUIDE_HTML: &str = include_str!("../../website/claude-code-install.html");
@@ -467,15 +461,6 @@ fn open_embedded_html_with_slug(file_name: &str, slug: &str, html: &str) -> Resu
             .map_err(|e| format!("打开教程失败: {e}"))?;
     }
     Ok(())
-}
-
-/// 打开「Codex 桌面版手动安装教程」网页（自动装不上时的兜底引导）。
-///
-/// 为什么不直接开线上 URL：国内裸网 Vercel(u-king.org) 经常打不开，线上副本又可能没同步。
-/// 所以把教程 HTML **内嵌进 exe**（与 website/codex-install.html 同源），离线可用。
-#[tauri::command]
-fn open_codex_guide() -> Result<(), String> {
-    open_embedded_html_with_slug("uking-codex-install.html", "codex-install.html", CODEX_GUIDE_HTML)
 }
 
 /// 打开「Codex CLI 手动安装教程」网页（npm 装不上时的兜底，含可复制的命令 + 国内/官方源链接）。
@@ -636,7 +621,6 @@ fn open_install_guide(tool: String) -> Result<(), String> {
     match tool.as_str() {
         "claude-code" => open_claude_guide(),
         "codex" => open_codex_cli_guide(),
-        "codex-app" => open_codex_guide(),
         "openclaw" | "clawx" => open_openclaw_guide(),
         "hermes" => open_hermes_guide(),
         // 未知工具或泛指 → 通用补救总页
@@ -681,7 +665,7 @@ async fn term_open(
     r
 }
 
-/// 启动一个 GUI 应用（Codex 桌面版 / ClawX），不进终端。
+/// 启动已支持的 GUI 应用。
 #[tauri::command]
 fn launch_app(app: String) -> Result<(), String> {
     let r = tools::launch_app(&app);
@@ -1027,7 +1011,7 @@ fn run_footprint_removal(
     let has_destructive_tool = ids.iter().any(|id| {
         matches!(
             id.as_str(),
-            "uking-home" | "tool-openclaw" | "tool-clawx" | "tool-hermes" | "tool-codex-app"
+            "uking-home" | "tool-openclaw" | "tool-clawx" | "tool-hermes"
         )
     });
     if preserve_user_data && has_destructive_tool {
@@ -1766,14 +1750,15 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
             15_000,
             &["engines"],
             |_, _, _| {
+                let engines = localllm::inspect_all();
                 Ok(serde_json::json!({
-                    "engines": localllm::inspect_all(),
+                    "engines": engines,
                     "model_dirs": localllm::model_dirs()
                         .iter()
                         .map(|p| p.to_string_lossy().to_string())
                         .collect::<Vec<_>>(),
                     "download_dir": localllm::download_dir().to_string_lossy().to_string(),
-                    "local_models": localllm::local_model_files(),
+                    "local_models": localllm::local_model_files(&engines),
                     "settings": localllm::ENGINE_IDS
                         .iter()
                         .map(|e| (e.to_string(), localllm::settings(e)))
@@ -7145,7 +7130,7 @@ fn artifact_protocol(path: &str) -> tauri::http::Response<Vec<u8>> {
 #[tauri::command]
 async fn open_terminal_window(app: AppHandle, cwd: Option<String>, cmd: Option<String>, lesson_id: Option<String>) -> Result<&'static str, String> {
     let dir = if let Some(id) = lesson_id.clone() {
-        if !matches!(cmd.as_deref(), Some("claude" | "codex")) {
+        if !matches!(cmd.as_deref(), Some("claude" | "codex" | "agy")) {
             return Err("不支持的练习工具".into());
         }
         let state = tauri::async_runtime::spawn_blocking(move ||
@@ -8004,7 +7989,7 @@ pub fn run() {
         println!("{}", serde_json::json!({ "installed": ok }));
         std::process::exit(if ok { 0 } else { 1 });
     }
-    // GUI 应用启动验证：U-King.exe --launch-test <codex-app|clawx>（走真实 launch_app 代码路径）
+    // GUI 应用启动验证：U-King.exe --launch-test <clawx>（走真实 launch_app 代码路径）
     if let Some(i) = args.iter().position(|a| a == "--launch-test") {
         let app = args.get(i + 1).cloned().unwrap_or_default();
         match tools::launch_app(&app) {
@@ -8812,7 +8797,6 @@ pub fn run() {
             journal_set_enabled,
             install_dsh_desktop,
             pin_to_desktop,
-            open_codex_guide,
             open_codex_cli_guide,
             open_claude_guide,
             open_openclaw_guide,
