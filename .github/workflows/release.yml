@@ -92,8 +92,7 @@ jobs:
       #  - src-tauri/tauri.conf.json: bundle.active=true，bundle.targets=["nsis"] → Windows 只出
       #    NSIS 安装包（bundle/nsis/U-King_<version>_x64-setup.exe），**不产 .msi**（要 msi 得另加 target）。
       #  - bundle.windows.nsis.installMode="currentUser" → 装到当前用户，不需要管理员权限。
-      #  - bundle.windows.webviewInstallMode.type="downloadBootstrapper" → 用户机没 WebView2 时
-      #    安装器自己去下，所以不需要在这里预装/内嵌 WebView2。
+      #  - WebView2 由 NSIS 预安装钩子和绿色版共用的运行库检查处理。
       #  - 没有 bundle.windows.certificateThumbprint / signCommand / timestampUrl，仓库也没存任何
       #    Windows 签名 secret → 本 workflow 不需要配置签名凭据（未签名包会有 SmartScreen 提示，见 PR 遗留）。
       - name: Tauri 打包（NSIS 安装包）

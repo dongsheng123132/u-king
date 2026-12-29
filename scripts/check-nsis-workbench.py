@@ -30,9 +30,11 @@ def check_control_stream(setup):
         raise ValueError("Invalid NSIS control stream")
     if "KillProcess".encode("utf-16le") in raw:
         raise ValueError("Installer still references KillProcess")
-    for marker in ("FindProcessCurrentUser", "Save your work and exit U-King"):
+    if "MicrosoftEdgeWebview2Setup.exe".lower().encode("utf-16le") in raw.lower():
+        raise ValueError("Installer still references the online WebView2 bootstrapper")
+    for marker in ("FindProcessCurrentUser", "Save your work and exit U-King", "--webview2-install", "--yes"):
         if marker.encode("utf-16le") not in raw:
-            raise ValueError(f"Missing process guard: {marker}")
+            raise ValueError(f"Missing installer check: {marker}")
 
 
 def inventory(root):
@@ -59,9 +61,12 @@ def main():
             exe = exe.replace(tag, b"__TAURI_BUNDLE_TYPE_VAR_NSS", 1)
         if not exe.startswith(b"MZ") or exe != payload:
             raise ValueError("Main executable mismatch")
+        preflight = Path(tmp) / "$PLUGINSDIR" / "uking-runtime-check.exe"
+        if preflight.read_bytes() != payload:
+            raise ValueError("WebView2 preflight helper does not match the app")
         if not expected or expected != inventory(Path(tmp) / "skills"):
             raise ValueError("Bundled skill files differ from source")
-    print(f"PASS NSIS process guard, executable and {len(expected)} skill files")
+    print(f"PASS NSIS process guard, WebView2 preflight, executable and {len(expected)} skill files")
 
 
 if __name__ == "__main__":

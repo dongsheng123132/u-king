@@ -3,7 +3,7 @@
 # 为什么用命令行：个别客户的运营商线路会对某个下载域名做 SNI 阻断
 # （TCP 通、443 通、ping 通，但一发 HTTPS 就「连接已重置」ERR_CONNECTION_RESET）。
 # 不同客户被封的域名不一样，所以这条脚本依次尝试多条线路，哪条通用哪条；
-# 顺手检测并补上 WebView2 运行时（Tauri 应用必需，Win10 老机/精简系统常缺，缺了会白屏）。
+# WebView2 由安装包检测，已安装时跳过。
 #
 # 用法（PowerShell 粘贴回车）：
 #   irm https://www.u-claw.org.cn/uking/dl.ps1 | iex
@@ -162,47 +162,7 @@ if (-not $ok) {
 $sizeMB = [math]::Round((Get-Item $Dst).Length / 1MB, 2)
 Write-Host ("  下载完成：{0}（{1} MB）" -f $Dst, $sizeMB) -ForegroundColor Green
 
-# ── 4. 检测 WebView2（Tauri 必需）。注册表里查不到就装微软在线引导包。────
-function Test-WebView2 {
-  $keys = @(
-    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
-    'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
-    'HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
-  )
-  foreach ($k in $keys) {
-    $v = (Get-ItemProperty -Path $k -Name pv -ErrorAction SilentlyContinue).pv
-    if ($v -and $v -ne '0.0.0.0') { return $true }
-  }
-  return $false
-}
-
-if (Test-WebView2) {
-  Write-Host '  WebView2 运行时：已就位 ✓' -ForegroundColor Green
-} else {
-  Write-Host '  WebView2 运行时：缺失，正在自动安装（U-King 必需，否则会白屏）…' -ForegroundColor Yellow
-  $wv = Join-Path $env:TEMP 'MicrosoftEdgeWebview2Setup.exe'
-  $wvOk = $false
-  # 微软官方源 + 国内镜像兜底。
-  # 🔴 u-claw.org.cn 上这个文件在 /uking/ 下，不在站点根 —— 根路径是 404，
-  # 已用 HEAD 实测：/uking/ 与 u-king.org 根下的是同一个文件（均 1,688,832 字节）。
-  foreach ($wvUrl in @('https://go.microsoft.com/fwlink/p/?LinkId=2124703',
-                       'https://u-claw.org.cn/uking/MicrosoftEdgeWebview2Setup.exe',
-                       'https://u-king.org/MicrosoftEdgeWebview2Setup.exe')) {
-    try {
-      & curl.exe -fL -sS --connect-timeout 10 -m 300 -o $wv $wvUrl 2>$null
-      if ($LASTEXITCODE -eq 0 -and (Test-Path $wv)) { $wvOk = $true; break }
-    } catch {}
-  }
-  if ($wvOk) {
-    Start-Process -FilePath $wv -ArgumentList '/silent','/install' -Wait
-    Write-Host '  WebView2 安装完成 ✓' -ForegroundColor Green
-  } else {
-    Write-Host '  WebView2 自动安装失败，安装 U-King 后若白屏，请手动装：' -ForegroundColor Yellow
-    Write-Host '  https://developer.microsoft.com/microsoft-edge/webview2/' -ForegroundColor Yellow
-  }
-}
-
-# ── 5. 拉起安装包 ───────────────────────────────────────────────────────
+# ── 4. 由安装包统一检查 WebView2，避免重复下载和误报成功。 ──
 Write-Host ''
 Write-Host '  正在打开安装包，按提示下一步即可…' -ForegroundColor Cyan
 Start-Process -FilePath $Dst

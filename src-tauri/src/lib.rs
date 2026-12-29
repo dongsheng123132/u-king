@@ -7965,6 +7965,16 @@ pub fn run() {
         agent::chat::chat_test_headless(&prompt, None, system.as_deref(), true);
         std::process::exit(0);
     }
+    // NSIS runs this from its private plugin directory, before changing the app.
+    #[cfg(windows)]
+    if args.get(1).map(String::as_str) == Some("--webview2-install") {
+        let dir = args.get(2).map(std::path::Path::new).filter(|p| p.is_absolute());
+        let silent = args.get(3).map(String::as_str) == Some("--yes");
+        let result = webview2::ensure_at(dir, silent);
+        let ok = matches!(result, webview2::Outcome::Ready | webview2::Outcome::Installed);
+        println!("{}", serde_json::json!({"ok": ok, "status": format!("{result:?}")}));
+        std::process::exit(if ok { 0 } else { 2 });
+    }
     // WebView2 探测的无头验证：U-King.exe --webview2-check
     //
     // 为什么单开一条：**反向在开发机上永远验不到** —— 开发机必然装了 WebView2，否则这个

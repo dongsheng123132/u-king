@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const [mode, file, root, digest] = process.argv.slice(2);
 assert.equal(process.platform, "win32");
-assert.ok(["seed","verify","restart"].includes(mode));
+assert.ok(["smoke","seed","verify","restart"].includes(mode));
 assert.ok(path.isAbsolute(root) && path.isAbsolute(file));
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 assert.equal(hash(fs.readFileSync(file)), digest.toLowerCase());
@@ -20,20 +20,20 @@ const home = path.join(envDir,".uking");
 const profile = path.join(root,"webview");
 const marker = path.join(root,"test-only.json");
 const key = "uking.chatpanel.demo-claude";
-const seed = JSON.stringify(Array.from({length:5000}, (_,i) => i%4 === 0
+const seed = mode==="smoke" ? "" : JSON.stringify(Array.from({length:5000}, (_,i) => i%4 === 0
   ? {kind:"tool",id:String(i),name:"Write",input:{content:"文".repeat(3700)},output:"ok"+i,done:true}
   : i%4 === 1 ? {kind:"usage",inTok:i,outTok:i+1}
   : {kind:"text",role:i%2 ? "assistant":"user",text:"demo-"+i,unknown:i}));
 const native = '{"type":"text","role":"assistant","content":"native original"}\n';
 const nativePath = path.join(home,"chats","demo.jsonl");
 const data = JSON.stringify({root,key,seed:hash(seed)});
-if (mode==="seed") {
+if (mode==="seed" || mode==="smoke") {
   fs.mkdirSync(root);
   fs.writeFileSync(marker,data,{flag:"wx"});
   for(const dir of [profile,path.join(home,"chats"),path.join(root,"temp"),path.join(envDir,"AppData","Local"),path.join(envDir,"AppData","Roaming")]) {
     fs.mkdirSync(dir,{recursive:true});
   }
-  fs.writeFileSync(nativePath,native,{flag:"wx"});
+  if (mode==="seed") fs.writeFileSync(nativePath,native,{flag:"wx"});
 }
 assert.equal(fs.readFileSync(marker,"utf8"),data);
 const read = f => fs.readFileSync(f,"utf8");
@@ -64,18 +64,20 @@ async function launch() {
     if(!info) return;
     const [port, browserPath] = read(info).trim().split(/\r?\n/);
     if(!/^\d+$/.test(port) || !browserPath) return;
-    const get = async route => (await fetch("http://127.0.0.1:"+port+"/json/"+route,{signal:AbortSignal.timeout(1500)})).json();
+    const get = async route => (await fetch("http://127.0.0.1:"+port+"/json/"+route,{signal:AbortSignal.timeout(9000)})).json();
     const version = await get("version").catch(()=>null);
     if(!version || new URL(version.webSocketDebuggerUrl).pathname!==browserPath) return;
-    return (await get("list")).find(t=>new URL(t.webSocketDebuggerUrl).port===port && t.type==="page" && /^https?:\/\/tauri\.localhost\//.test(t.url));
-  },"isolated WebView2");
+    // On a first boot the per-user runtime can expose /version before /list.
+    const targets = await get("list").catch(()=>[]);
+    return targets.find(t=>new URL(t.webSocketDebuggerUrl).port===port && t.type==="page" && /^https?:\/\/tauri\.localhost\//.test(t.url));
+  },"isolated WebView2",97000);
   assert.match(page.webSocketDebuggerUrl,/^ws:\/\/(127\.0\.0\.1|localhost):\d+\/devtools\/page\//);
   const ws = socket = new WebSocket(page.webSocketDebuggerUrl);
-  await Promise.race([once(ws,"open"),delay(5000,null,{ref:false}).then(()=>{throw Error("socket timeout")})]);
+  await Promise.race([once(ws,"open"),delay(14000,null,{ref:false}).then(()=>{throw Error("socket timeout")})]);
   let id=0;
   const evaluate = expression => new Promise((resolve,reject)=>{
     const seq=++id;
-    const timer=setTimeout(()=>{ws.removeEventListener("message",receive);reject(Error("evaluation timeout"));},35000);
+    const timer=setTimeout(()=>{ws.removeEventListener("message",receive);reject(Error("evaluation timeout"));},70000);
     function receive(e) {
       const r=JSON.parse(e.data);
       if (r.id!==seq) return;
@@ -106,7 +108,16 @@ async function stop() {
 const getKey="localStorage.getItem("+JSON.stringify(key)+")";
 try {
   const evaluate=await launch();
-  if(mode==="seed") {
+  if(mode==="smoke") {
+    const view=await waitFor(()=>evaluate(`(() => {
+      const root = document.getElementById("root");
+      const nav = root?.querySelector("nav");
+      if (!nav || !/优化大师|Optimizer/i.test(nav.innerText)) return null;
+      return {buttons: root.querySelectorAll("button").length, content: root.innerText.length};
+    })()`),"mounted workbench",90000);
+    assert.ok(view.buttons >= 5 && view.content > 50);
+    console.log(JSON.stringify({ok:true,mode,view}));
+  } else if(mode==="seed") {
     await evaluate("localStorage.setItem("+JSON.stringify(key)+","+JSON.stringify(seed)+")");
     assert.equal(hash(await evaluate(getKey)),hash(seed));
     await delay(2500);
@@ -152,5 +163,5 @@ try {
       assert.equal(hash(read(snapshot)),hash(more));
     }
   }
-  console.log(JSON.stringify({ok:true,mode,rows:5000,bytes:Buffer.byteLength(seed),sha256:hash(seed)}));
+  if(mode!=="smoke") console.log(JSON.stringify({ok:true,mode,rows:5000,bytes:Buffer.byteLength(seed),sha256:hash(seed)}));
 } finally { await stop(); }

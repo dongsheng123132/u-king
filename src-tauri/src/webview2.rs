@@ -1,196 +1,197 @@
-//! WebView2 运行库自检 —— **没有它，U-King 是一具活着的空壳**。
-//!
-//! ## 为什么这段代码必须跑在 `tauri::Builder` 之前
-//!
-//! 2026-08-04 在一台干净的 Windows Server 2022 上实测：没装 WebView2 时，U-King
-//! **不是崩溃，是静默假死** —— 进程起得来、`Responding=True`、任务栏有它，但
-//! `Builder::setup` 过不去创建窗口那步，于是 setup 里排的一长串 `thread::spawn`
-//! （防火墙放行 / 设备 Key 激活 / **定时任务调度线程** / codex 代理自愈 / metrics 快照）
-//! **一个都没执行**。`crash.log` 是空的，日志里一个字都没有。
-//!
-//! 客户看到的是「双击了没反应」「定时任务到点不跑」，而我们这边查无实据。
-//! 认它的硬指标：进程**线程数 5**（正常 10+）、6 分钟只烧 0.2s CPU。
-//!
-//! 所以自检**不能放进 setup** —— 那时候已经晚了，setup 根本轮不到执行。必须在
-//! `run()` 里、`Builder::default()` 之前，用不依赖 WebView 的原生 MessageBox 说话。
-//!
-//! ## 边界
-//! - Windows 11 / 新 Win10 大多自带，本模块对它们是**零成本**（一次目录 stat 就返回）。
-//! - 非 Windows 平台恒为「已装」——WebView2 是 Windows 专属概念，Mac 用系统 WKWebView。
-//! - **绝不静默替客户装东西**：先弹框说清楚是什么、为什么，点了「是」才下载。
-//!   （宪法第 10 条：不碰用户真实状态；装运行库是改机器，得他点头。）
-//!
-//! 纯 std，零新依赖。
-
+//! WebView2 is required before Tauri can create a window. NSIS and the
+//! portable app share this check, download policy and installation path.
 #![allow(dead_code)]
 
-/// 微软官方 evergreen bootstrapper 短链（长期有效，不随版本变）。
-pub const BOOTSTRAPPER_URL: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
-/// 装不上时让客户自己去的页面。
 pub const DOWNLOAD_PAGE: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
+const RUNTIME_URL: &str = "https://go.microsoft.com/fwlink/?linkid=2124701";
+const OFFLINE_NAME: &str = "MicrosoftEdgeWebView2RuntimeInstallerX64.exe";
 
-// ───────────────────────── 探测 ─────────────────────────
-
-/// WebView2 运行库装没装。
-///
-/// 先查安装目录（纯文件系统，零子进程，启动路径上不能拖时间），再用 `reg query` 兜底
-/// （只在文件系统没查到时才付这个 ~50ms 的代价）。
 #[cfg(windows)]
 pub fn installed() -> bool {
-    if app_dir_has_version() {
-        return true;
-    }
-    reg_has_version()
+    // Same loader as the app. A leftover directory or registry value is not enough.
+    tauri::webview_version().is_ok_and(|v| valid_version(&v))
 }
 
 #[cfg(not(windows))]
 pub fn installed() -> bool {
-    true // 非 Windows 没有 WebView2 这个概念
+    true
 }
 
-/// `…\Microsoft\EdgeWebView\Application\<版本号>\` 存在即已装。
-/// 三处都查：系统级 x86（绝大多数）、系统级 x64、用户级（per-user 安装）。
-#[cfg(windows)]
-fn app_dir_has_version() -> bool {
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    for var in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
-        if let Ok(base) = std::env::var(var) {
-            if !base.is_empty() {
-                roots.push(std::path::PathBuf::from(base).join("Microsoft\\EdgeWebView\\Application"));
-            }
-        }
-    }
-    roots.iter().any(|dir| {
-        std::fs::read_dir(dir)
-            .map(|it| {
-                it.filter_map(|e| e.ok())
-                    // 版本目录形如 151.0.4129.59 —— 要求首字符是数字，
-                    // 免得把同目录下的 Installer 之类当成「已装」
-                    .any(|e| {
-                        e.file_name()
-                            .to_string_lossy()
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_digit())
-                            && e.path().is_dir()
-                    })
-            })
-            .unwrap_or(false)
-    })
+fn valid_version(v: &str) -> bool {
+    v.split('.')
+        .next()
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_some_and(|n| n > 0)
 }
 
-/// 注册表兜底。`pv` 非空且不是全 0 才算装了（卸载残留会留下 `pv=0.0.0.0`）。
-#[cfg(windows)]
-fn reg_has_version() -> bool {
-    const CLIENT: &str = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
-    let keys = [
-        format!("HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{CLIENT}"),
-        format!("HKLM\\SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\{CLIENT}"),
-        format!("HKCU\\SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\{CLIENT}"),
-    ];
-    keys.iter().any(|k| {
-        let out = no_window(std::process::Command::new("reg").args(["query", k, "/v", "pv"]))
-            .output()
-            .ok();
-        match out {
-            Some(o) if o.status.success() => {
-                let s = String::from_utf8_lossy(&o.stdout);
-                s.lines()
-                    .find(|l| l.trim_start().starts_with("pv"))
-                    .and_then(|l| l.split_whitespace().last())
-                    .is_some_and(|v| !v.is_empty() && v.chars().any(|c| c.is_ascii_digit() && c != '0'))
-            }
-            _ => false,
-        }
-    })
-}
-
-/// 子进程不弹黑窗（对齐项目里所有 Command 的用法）。
-#[cfg(windows)]
-fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
-    use std::os::windows::process::CommandExt;
-    cmd.creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-}
-
-// ───────────────────────── 交互 + 安装 ─────────────────────────
-
-/// 自检结果。给 `lib.rs` 决定是继续启动还是退出。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// 已装（或非 Windows）——照常启动
     Ready,
-    /// 刚装好 —— 照常启动
     Installed,
-    /// 没装且客户不让装 —— 已经给他开了下载页，本进程该退出
     Declined,
-    /// 想装但装失败 —— 已经告知并开了下载页，本进程该退出
     Failed,
 }
 
-/// 启动前自检。**已装时零开销**（一次目录 stat 就返回 `Ready`）。
-///
-/// 没装时弹原生 MessageBox（不经过 WebView —— 那正是坏掉的东西）问客户是否自动安装。
 pub fn ensure() -> Outcome {
-    if installed() {
-        return Outcome::Ready;
-    }
     #[cfg(windows)]
     {
-        let yes = ask_yes_no(
-            "U-King 需要「Microsoft Edge WebView2 运行库」才能显示界面。\n\
-             这台电脑上还没有它。\n\n\
-             缺了它，U-King 会启动成一个看不见的空壳：进程在、任务栏也有，\n\
-             但界面出不来，定时任务之类的后台功能也不会运行。\n\n\
-             现在自动安装吗？（微软官方组件，约 1 分钟）",
-            "U-King · 缺少运行库",
-        );
-        if !yes {
-            open_url(DOWNLOAD_PAGE);
-            return Outcome::Declined;
-        }
-        if install_runtime() && installed() {
-            return Outcome::Installed;
-        }
-        alert(
-            "WebView2 自动安装没成功。\n\n\
-             已经帮你打开微软官方下载页，装好后重新打开 U-King 就行。",
-            "U-King · 安装未完成",
-        );
-        open_url(DOWNLOAD_PAGE);
-        Outcome::Failed
+        let exe = std::env::current_exe().ok();
+        ensure_at(exe.as_deref().and_then(std::path::Path::parent), false)
     }
     #[cfg(not(windows))]
     Outcome::Ready
 }
 
-/// 下载 evergreen bootstrapper 并静默安装。用系统 curl.exe（Win10+ 内置，
-/// 与项目里其它 HTTP 调用同一条路），不引 HTTP crate。
 #[cfg(windows)]
-fn install_runtime() -> bool {
-    let tmp = std::env::temp_dir().join("uking-webview2-setup.exe");
-    let _ = std::fs::remove_file(&tmp);
-    let ok = no_window(std::process::Command::new("curl.exe").args([
-        "-L",
-        "--connect-timeout",
-        "20",
-        "--max-time",
-        "300",
-        "-o",
-        &tmp.to_string_lossy(),
-        BOOTSTRAPPER_URL,
-    ]))
-    .status()
-    .map(|s| s.success())
-    .unwrap_or(false);
-    if !ok || !tmp.exists() {
-        return false;
+pub fn ensure_at(dir: Option<&std::path::Path>, silent: bool) -> Outcome {
+    if installed() {
+        return Outcome::Ready;
     }
-    let installed_ok = no_window(std::process::Command::new(&tmp).args(["/silent", "/install"]))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    let _ = std::fs::remove_file(&tmp);
-    installed_ok
+    let local = dir.map(|p| p.join(OFFLINE_NAME)).filter(|p| p.is_file());
+    if !silent {
+        let source = if local.is_some() {
+            "将验证并使用同一目录下的微软独立安装包。"
+        } else {
+            "将从微软下载独立安装包（约 300 MB）。网速较慢时可能需要十几分钟。"
+        };
+        if !ask_yes_no(
+            &format!(
+                "U-King 需要 Microsoft Edge WebView2 才能显示界面。\n\n{source}\n\n现在安装吗？"
+            ),
+            "U-King · 安装运行库",
+        ) {
+            return Outcome::Declined;
+        }
+    }
+    match setup(local.as_deref()) {
+        Ok(()) => Outcome::Installed,
+        Err(reason) => {
+            eprintln!("WebView2: {reason}");
+            if !silent {
+                alert(&format!("{reason}\n\n请在微软官网下载 Evergreen 独立安装程序（x64），装好后重新运行 U-King。也可以将 {OFFLINE_NAME} 放到 U-King 安装包旁边再试。"), "U-King · WebView2 未就绪");
+                open_url(DOWNLOAD_PAGE);
+            }
+            Outcome::Failed
+        }
+    }
+}
+
+// Resume only a partial file created by this attempt. A server that no longer
+// accepts the requested range needs a fresh download, never an appended copy.
+fn download(mut attempt: impl FnMut(bool) -> Option<i32>) -> bool {
+    let mut resume = false;
+    for _ in 0..5 {
+        match attempt(resume) {
+            Some(0) => return true,
+            Some(33 | 36 | 22) if resume => resume = false,
+            Some(18 | 28 | 56 | 92) => resume = true,
+            Some(6 | 7 | 35) => continue,
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn run(cmd: &mut std::process::Command, seconds: u64, installing: bool) -> Option<i32> {
+    use std::os::windows::process::CommandExt;
+    use std::time::{Duration, Instant};
+    let mut child = cmd.creation_flags(0x0800_0000).spawn().ok()?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().ok()? {
+            return status.code();
+        }
+        if start.elapsed() >= Duration::from_secs(seconds) {
+            if !installing {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[cfg(windows)]
+fn setup(local: Option<&std::path::Path>) -> Result<(), &'static str> {
+    use crate::installer::system_tool;
+    use std::{fs, process::Command};
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| "无法创建临时目录。")?;
+    let dir = std::env::temp_dir().join(format!("uking-wv2-{:032x}", u128::from_ne_bytes(nonce)));
+    fs::create_dir(&dir).map_err(|_| "无法创建运行库临时目录。")?;
+    let file = dir.join(OFFLINE_NAME);
+    let result = (|| {
+        if let Some(src) = local {
+            fs::copy(src, &file).map_err(|_| "无法读取同目录下的 WebView2 独立安装包。")?;
+        } else if !download(|resume| {
+            let mut curl = Command::new(system_tool("curl"));
+            curl.args([
+                "-q",
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--connect-timeout",
+                "12",
+                "--max-time",
+                "300",
+                "--speed-limit",
+                "1024",
+                "--speed-time",
+                "30",
+            ]);
+            if resume && file.is_file() {
+                curl.args(["--continue-at", "-"]);
+            }
+            run(curl.arg("-o").arg(&file).arg(RUNTIME_URL), 315, false)
+        }) {
+            return Err("运行库下载中断，请检查网络或改用离线安装。");
+        }
+
+        // Keep the verified file open without write/delete sharing until launch.
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&file)
+            .map_err(|_| "无法读取下载的运行库。")?;
+        let mut verify = Command::new(system_tool("powershell"));
+        // The bootstrapper and standalone package share a publisher. Reject
+        // small bootstrapper files and unrelated Microsoft-signed executables.
+        verify.env("UKING_WV2_PACKAGE", &file).args([
+            "-NoProfile", "-NonInteractive", "-Command", r#"
+            $ErrorActionPreference = 'Stop'
+            $file = Get-Item -LiteralPath $env:UKING_WV2_PACKAGE
+            if ($file.Length -lt 10MB) { exit 1 }
+            $s = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch '(^|,\s*)CN=Microsoft Corporation(,|$)') { exit 1 }
+            if ($file.VersionInfo.OriginalFilename -ne 'MicrosoftEdgeUpdateSetup.exe') { exit 1 }
+            exit 0
+            "#,
+        ]);
+        if run(&mut verify, 60, false) != Some(0) {
+            return Err("无法验证微软独立安装包或数字签名，已停止安装。");
+        }
+        if installed() {
+            return Ok(());
+        }
+        let code = run(Command::new(&file).args(["/silent", "/install"]), 360, true);
+        for _ in 0..20 {
+            if installed() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        if code.is_none() {
+            Err("等待微软安装程序超时。请检查运行库是否仍在安装。")
+        } else {
+            Err("微软安装程序已退出，但 U-King 仍无法加载 WebView2。")
+        }
+    })();
+    let _ = fs::remove_file(file);
+    let _ = fs::remove_dir(dir);
+    result
 }
 
 // ───────────────────────── 原生对话框（不依赖 WebView）─────────────────────────
@@ -277,20 +278,56 @@ fn open_url(url: &str) {
 mod tests {
     use super::*;
 
-    /// 探测不能 panic、不能挂 —— 它跑在启动路径最前面，挂了就是「双击没反应」本身。
     #[test]
-    fn probe_is_safe_and_fast() {
-        let t = std::time::Instant::now();
-        let _ = installed();
-        assert!(t.elapsed().as_secs() < 5, "WebView2 探测太慢，会拖慢启动");
+    fn missing_or_stale_version_is_not_ready() {
+        for v in ["", "0.0.0.0", "broken.1"] {
+            assert!(!valid_version(v));
+        }
+        assert!(valid_version("159.0.4402.78"));
     }
 
-    /// 开发机（本机）必然装了 WebView2，否则这个项目自己都跑不起来。
-    /// 这条断言的价值：**探测逻辑写错时会当场红**（比如目录拼错、条件写反），
-    /// 而不是等到干净机上才发现「所有人都被当成没装、全都弹框」。
-    #[cfg(windows)]
     #[test]
-    fn dev_machine_is_detected_as_installed() {
-        assert!(installed(), "本机明明能跑 GUI 却被判成没装 WebView2 —— 探测逻辑反了");
+    fn partial_transfer_resumes_and_unsupported_range_restarts() {
+        let mut calls = Vec::new();
+        let mut results = [28, 56, 33, 0].into_iter();
+        assert!(download(|r| {
+            calls.push(r);
+            results.next()
+        }));
+        assert_eq!(calls, [false, true, true, false]);
+    }
+
+    #[test]
+    fn persistent_timeout_and_bad_https_fail_closed() {
+        for (code, limit) in [(Some(28), 5), (Some(60), 1), (Some(22), 1), (None, 1)] {
+            let mut count = 0;
+            assert!(!download(|_| {
+                count += 1;
+                code
+            }));
+            assert_eq!(count, limit);
+        }
+    }
+
+    #[test]
+    fn installer_and_website_use_the_shared_preflight() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(
+            config["bundle"]["windows"]["webviewInstallMode"]["type"],
+            "skip"
+        );
+        let hooks = include_str!("../installer-hooks.nsh");
+        assert!(hooks.contains("!macro NSIS_HOOK_PREINSTALL"));
+        assert!(hooks.contains("--webview2-install"));
+        assert!(hooks.contains("SetErrorLevel 2"));
+        assert!(!include_str!("../../website/dl.ps1").contains("MicrosoftEdgeWebview2Setup.exe"));
+    }
+
+    #[test]
+    fn probe_is_safe_and_fast() {
+        let start = std::time::Instant::now();
+        let _ = installed();
+        assert!(start.elapsed().as_secs() < 5);
     }
 }
