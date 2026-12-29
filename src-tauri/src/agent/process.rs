@@ -189,7 +189,14 @@ mod tests {
     fn host_exit_and_stop() {
         if let Ok(role) = std::env::var("UKING_TEST_PROCESS_ROLE") {
             let root = std::path::PathBuf::from(std::env::var_os("UKING_TEST_HOME").unwrap());
-            assert!(root.starts_with(std::env::temp_dir().join("uking-test-process")));
+            let sandbox = root.parent().unwrap();
+            assert_eq!(sandbox.parent(), Some(std::env::temp_dir().as_path()));
+            let run = sandbox.file_name().unwrap().to_str().unwrap()
+                .strip_prefix("uking-test-process-").unwrap();
+            let (pid, sequence) = run.split_once('-').unwrap();
+            assert!(pid.parse::<u32>().is_ok() && sequence.parse::<u64>().is_ok());
+            assert!(matches!(root.file_name().unwrap().to_str(),
+                Some("host" | "stop" | "stall" | "success")));
             match role.as_str() {
                 "host" => {
                     let (mut child, _stop) = spawn(&mut fixture(&root, "command")).unwrap();
