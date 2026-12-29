@@ -147,7 +147,15 @@ fn write_file(f: &TasksFile) -> Result<(), String> {
     let home = uking_home();
     std::fs::create_dir_all(&home)
         .and_then(|_| Directory::root(&home))
-        .and_then(|dir| dir.write_file(OsStr::new("tasks.json"), &data, false, || Ok(())))
+        .and_then(|dir| {
+            #[cfg(windows)]
+            return dir.write_file_with_flush(OsStr::new("tasks.json"), &data, false, true, || Ok(()));
+            #[cfg(unix)]
+            {
+                dir.write_file(OsStr::new("tasks.json"), &data, false, || Ok(()))?;
+                dir.sync()
+            }
+        })
         .map_err(|e| format!("写入 tasks.json 失败: {e}"))
 }
 
@@ -212,6 +220,30 @@ pub fn upsert_task(mut task: Task) -> Result<Task, String> {
         f.version = 1;
         Ok(task)
     })
+}
+
+/// Reuse a surviving card after an interrupted archive. An unindexed
+/// history can be restored without assigning a directory or startup command.
+pub(crate) fn ensure_restored(id: &str, name: &str, dir: Option<&str>) -> Result<Task, String> {
+    if READONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("请在主窗口恢复会话".into());
+    }
+    let _guard = TASK_WRITER.lock().map_err(|_| "会话列表暂不可写")?;
+    let mut file = read_file()?;
+    if let Some(found) = file.tasks.iter().find(|t| t.id == id) {
+        return Ok(found.clone());
+    }
+    let now = now_ms();
+    let task = Task {
+        id: id.into(), name: if name.trim().is_empty() { id.into() } else { name.into() },
+        dir: dir.unwrap_or_default().into(), status: default_status(), source: default_source(),
+        assignee: None, external_ref: None, created_at: now, last_opened_at: now,
+        tool: id.starts_with("sess-tool-uking-").then(|| "uking".into()),
+        startup_cmd: None, kind: default_kind(), order: 0, expert: None,
+    };
+    file.tasks.push(task.clone());
+    write_file(&file)?;
+    Ok(task)
 }
 
 /// 只改显示名，**不刷新 `last_opened_at`** —— 改名/迁移改名都不该把会话顶到最前。
@@ -298,6 +330,23 @@ mod tests {
         std::env::set_var("USERPROFILE", sb.root());
         std::env::set_var("HOME", sb.root());
         sb
+    }
+
+    #[test]
+    fn restoration_reuses_surviving_cards_and_never_invents_a_workspace() {
+        let _sb = sandboxed("restore-card");
+        let id = "sess-tool-uking-demo";
+        let task = ensure_restored(id, "demo", None).unwrap();
+        assert!(task.dir.is_empty());
+        assert_eq!(task.tool.as_deref(), Some("uking"));
+        assert_eq!(task.startup_cmd, None);
+        let before = std::fs::read(tasks_path()).unwrap();
+        ensure_restored(id, "stale", Some("other")).unwrap();
+        assert_eq!(std::fs::read(tasks_path()).unwrap(), before);
+        assert_eq!(load_tasks().unwrap().len(), 1);
+        std::fs::write(tasks_path(), b"{").unwrap();
+        assert!(ensure_restored("other", "other", None).is_err());
+        assert_eq!(std::fs::read(tasks_path()).unwrap(), b"{");
     }
 
     /// 一条「对话会话」：前端 `addSession` 建的那种（kind=tool，绑 claude）。

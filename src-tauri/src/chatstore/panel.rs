@@ -263,6 +263,49 @@ mod tests {
     }
 
     #[test]
+    fn abrupt_exit_during_restore_keeps_the_last_committed_reply() {
+        use std::{process::Command, time::{Duration, Instant}};
+        const CHILD: &str = "UKING_TEST_RESTORE_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            assert_eq!(std::env::var_os("UKING_TEST_HOME"), Some(root.clone()));
+            assert!(PathBuf::from(root).join("restore-fixture").is_file());
+            let version = commit(TASK, OLD, None, true).unwrap();
+            save_snapshot(TASK, NEW, Some(&version)).unwrap();
+            chat_session_archive("demo".into(), "demo".into(), None).unwrap();
+            // Terminate with open file and lock handles, before the move back.
+            restore_with_task::<()>("demo".into(), |_| std::process::exit(86)).unwrap();
+            panic!("restore did not reach the interruption point");
+        }
+        crate::testsandbox::with_sandbox("abrupt-restore", &[], |root| {
+            std::fs::write(root.join("restore-fixture"), b"").unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "chatstore::panel::tests::abrupt_exit_during_restore_keeps_the_last_committed_reply"])
+                .env(CHILD, root)
+                .spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert_eq!(status.code(), Some(86));
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("test child timed out");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(chat_archived_list().len(), 1);
+            chat_session_restore("demo".into()).unwrap();
+            assert!(chat_archived_list().is_empty());
+            assert!(commit(TASK, OLD, None, true).is_err());
+            assert_eq!(load(TASK).unwrap().unwrap().raw, NEW);
+            let file = root.join("chats/panels").join(identity(TASK).unwrap().1);
+            assert_eq!(std::fs::read_to_string(file.with_extension("json.legacy")).unwrap(), OLD);
+        });
+    }
+
+    #[test]
     fn racing_windows_cannot_overwrite_one_another() {
         crate::testsandbox::with_sandbox("panel-concurrent", &[], |_| {
             let rev = save_snapshot(TASK, OLD, None).unwrap();

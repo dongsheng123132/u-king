@@ -273,18 +273,16 @@ export function SessionList({ onToast, visible = true }: {
     }
   };
 
-  /** 从归档区恢复：挪回活跃区 → 用原 id 原样重建任务卡片（历史自动接上）→ 刷新清单。
-   *  恢复失败绝不装成功：不建卡、不切页，归档条目原样留着。 */
+  /** 后端先保存任务卡再挪回记录。两步成功后才解锁会话。 */
   const onRestoreClick = async (a: ArchivedItem) => {
     try {
-      await invoke("chat_session_restore", { sessionId: a.session_id });
+      await restoreTask(a.session_id);
     } catch (e) {
       console.error("[archive] 恢复失败:", e);
       refreshArchived();
       return;
     }
     releaseSessionArchiveLock(a.session_id);
-    await restoreTask({ id: a.session_id, name: a.name, dir: a.dir });
     refreshArchived();
   };
 

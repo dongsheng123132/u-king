@@ -120,6 +120,15 @@ struct InstallProgress {
 // ============================================================
 
 #[tauri::command]
+async fn chat_session_restore(session_id: String) -> Result<tasks::Task, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        chatstore::restore_with_task(session_id, |entry| {
+            tasks::ensure_restored(&entry.session_id, &entry.name, entry.dir.as_deref())
+        })
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn chat_session_purge(session_id: String) -> Result<(), String> {
     chatstore::purge_archived_session(session_id, agent::turn_store::clear_archived_session)
 }
@@ -8830,7 +8839,7 @@ pub fn run() {
             chatstore::chat_archive_delete,
             chatstore::chat_archive_list,
             chatstore::chat_session_archive,
-            chatstore::chat_session_restore,
+            chat_session_restore,
             chatstore::chat_archived_list,
             chat_session_purge,
             tasks::reorder_tasks,

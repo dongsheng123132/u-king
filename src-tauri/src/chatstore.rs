@@ -344,9 +344,14 @@ fn read_archived_manifest(dir: &Directory) -> io::Result<ArchivedManifest> {
 
 fn write_archived_manifest(dir: &Directory, manifest: &ArchivedManifest) -> io::Result<()> {
     let data = serde_json::to_vec_pretty(manifest)?;
-    dir.write_file(OsStr::new(MANIFEST), &data, false, || {
-        open_file(dir, MANIFEST).map(|_| ())
-    })
+    let check = || open_file(dir, MANIFEST).map(|_| ());
+    #[cfg(windows)]
+    return dir.write_file_with_flush(OsStr::new(MANIFEST), &data, false, true, check);
+    #[cfg(unix)]
+    {
+        dir.write_file(OsStr::new(MANIFEST), &data, false, check)?;
+        dir.sync()
+    }
 }
 
 // Move the history and update the index under one lock. Keep the original history
@@ -362,9 +367,9 @@ fn move_history(
         return Err(io::Error::other("目标位置已有同名会话，请先处理现有记录"));
     }
     let name = OsStr::new(name);
-    from.rename(name, to, name)?;
+    from.move_history_to(name, to)?;
     if let Err(error) = write_archived_manifest(manifest, index) {
-        if let Err(revert) = to.rename(name, from, name) {
+        if let Err(revert) = to.move_history_to(name, from) {
             return Err(io::Error::other(format!(
                 "更新归档清单失败：{error}。移动会话回原位置失败：{revert}"
             )));
@@ -406,6 +411,7 @@ pub fn chat_session_archive(
                     write_archived_manifest(&archived, &manifest)?;
                     return Ok(info);
                 }
+                return Err(io::Error::other("归档记录缺少索引，请先打开归档列表核对"));
             }
             return Err(io::Error::other("这个会话还没有聊天记录，不用归档"));
         };
@@ -425,15 +431,28 @@ pub fn chat_session_archive(
             .sessions
             .retain(|s| s.session_id != info.session_id);
         manifest.sessions.insert(0, info.clone());
-        move_history(&chats, &archived, &filename, &archived, &manifest)?;
+        // Publish the index first. A crash before rename leaves the active file
+        // untouched. Listing already filters index entries with no archived file.
+        if open_file(&archived, &filename)?.is_some() {
+            return Err(io::Error::other("目标位置已有同名会话，请先处理现有记录"));
+        }
+        write_archived_manifest(&archived, &manifest)?;
+        chats.move_history_to(OsStr::new(&filename), &archived)?;
         Ok(info)
     };
     archive().map_err(|e| format!("归档会话失败：{e}"))
 }
 
-#[tauri::command]
+#[cfg(test)]
 pub fn chat_session_restore(session_id: String) -> Result<(), String> {
-    let restore = || -> io::Result<()> {
+    restore_with_task(session_id, |_| Ok(()))
+}
+
+pub(crate) fn restore_with_task<T>(
+    session_id: String,
+    register: impl FnOnce(&ArchivedSessionInfo) -> Result<T, String>,
+) -> Result<T, String> {
+    let restore = || -> io::Result<T> {
         let name = filename(&session_id)?;
         let Some((_guard, chats)) = lock_chats_existing()? else {
             return Err(io::Error::other("归档区里没有这个会话"));
@@ -443,8 +462,16 @@ pub fn chat_session_restore(session_id: String) -> Result<(), String> {
             return Err(io::Error::other("归档区里没有这个会话"));
         }
         let mut manifest = read_archived_manifest(&archived)?;
+        if open_file(&chats, &name)?.is_some() {
+            return Err(io::Error::other("已有同名活跃记录，已保留两份"));
+        }
+        let entry = manifest.sessions.iter().find(|s| s.session_id == session_id)
+            .ok_or_else(|| io::Error::other("请先刷新归档列表"))?;
+        // If the app exits after moving the file, its task must already exist.
+        let task = register(entry).map_err(io::Error::other)?;
         manifest.sessions.retain(|s| s.session_id != session_id);
-        move_history(&archived, &chats, &name, &archived, &manifest)
+        move_history(&archived, &chats, &name, &archived, &manifest)?;
+        Ok(task)
     };
     restore().map_err(|e| format!("恢复会话失败：{e}"))
 }
@@ -472,9 +499,26 @@ pub fn chat_archived_list() -> Vec<ArchivedSessionInfo> {
             }
         }
     });
-    if manifest.sessions.len() != before {
-        let _ = write_archived_manifest(&dir, &manifest);
+    let mut changed = manifest.sessions.len() != before;
+    // Older builds renamed history before committing the manifest. Only
+    // reconcile vetted regular files. Never infer a workspace or run a tool.
+    let mut known: std::collections::HashSet<_> = manifest.sessions.iter()
+        .map(|row| row.session_id.clone()).collect();
+    for name in dir.entries().unwrap_or_default() {
+        let Some(id) = name.strip_suffix(".jsonl") else { continue };
+        if archive_path(id).is_none() || !known.insert(id.to_owned()) { continue; }
+        let Ok(Some(mut file)) = open_file(&dir, &name) else { continue };
+        let mut text = String::new();
+        if file.read_to_string(&mut text).is_err() { continue; }
+        let (rows, bytes) = panel::stats(&chats, id).unwrap_or_default();
+        manifest.sessions.push(ArchivedSessionInfo {
+            session_id: id.to_owned(), name: id.to_owned(), dir: None,
+            message_count: rows + text.lines().filter(|l| !l.trim().is_empty()).count() as u64,
+            size_bytes: bytes + text.len() as u64, archived_at_ms: 0,
+        });
+        changed = true;
     }
+    if changed { let _ = write_archived_manifest(&dir, &manifest); }
     manifest
         .sessions
         .retain(|entry| !rejected.contains(&entry.session_id));
@@ -648,6 +692,58 @@ mod tests {
                 vec![serde_json::json!(1)]
             );
             assert_eq!(std::fs::read(sentinel).unwrap(), b"null\n");
+        });
+    }
+
+    #[test]
+    fn interrupted_index_first_archive_preserves_subsequent_replies() {
+        crate::testsandbox::with_sandbox("archive-intent", &[], |_| {
+            let first = serde_json::json!({"type":"text","role":"user","content":"first"});
+            let reply = serde_json::json!({"type":"text","role":"assistant","content":"reply"});
+            chat_archive_replace("demo".into(), vec![first.clone()]).unwrap();
+            {
+                let (_guard, chats) = lock_chats_create().unwrap();
+                let archived = archived_dir(&chats, true).unwrap();
+                let pending = ArchivedSessionInfo {
+                    session_id: "demo".into(), name: "before".into(), dir: None,
+                    size_bytes: 0, message_count: 1, archived_at_ms: 1,
+                };
+                write_archived_manifest(&archived, &ArchivedManifest {
+                    version: 1, sessions: vec![pending],
+                }).unwrap();
+                // Process death before the active file is renamed.
+            }
+            chat_archive_append("demo".into(), vec![reply.clone()]).unwrap();
+            assert!(chat_session_restore("demo".into()).is_err());
+            assert!(chat_archived_list().is_empty());
+            let info = chat_session_archive("demo".into(), "after".into(), None).unwrap();
+            assert_eq!(info.message_count, 2);
+            chat_session_restore("demo".into()).unwrap();
+            assert_eq!(chat_archive_load("demo".into()).unwrap(), vec![first, reply]);
+        });
+    }
+
+    #[test]
+    fn interrupted_archive_keeps_history_discoverable() {
+        crate::testsandbox::with_sandbox("interrupted-archive", &[], |root| {
+            let rows = vec![serde_json::json!({"type":"text","role":"assistant","content":"original"})];
+            chat_archive_replace("demo".into(), rows.clone()).unwrap();
+            let chats = root.join("chats");
+            let archived = chats.join("archived");
+            std::fs::create_dir_all(&archived).unwrap();
+            // Old releases moved the file first. Simulate termination before the index commit.
+            std::fs::rename(chats.join("demo.jsonl"), archived.join("demo.jsonl")).unwrap();
+            let list = chat_archived_list();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].session_id, "demo");
+            assert_eq!(list[0].message_count, 1);
+            assert_eq!(chat_archived_list().len(), 1);
+            let failed = restore_with_task::<()>("demo".into(), |_| Err("disk full".into()));
+            assert!(failed.is_err());
+            assert!(archived.join("demo.jsonl").exists());
+            assert_eq!(chat_archived_list().len(), 1);
+            chat_session_restore("demo".into()).unwrap();
+            assert_eq!(chat_archive_load("demo".into()).unwrap(), rows);
         });
     }
 

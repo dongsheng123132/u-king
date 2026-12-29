@@ -160,7 +160,7 @@ type Ctx = {
   removeProject: (ids: string[]) => Promise<void>;
   /** 从归档区恢复一个会话：用**原 id** 原样重建任务卡片。历史档 <id>.jsonl 已被后端
    *  挪回活跃区，同 id 挂载的 Chat 一水合就接上全部对话 —— 是「恢复」，不是「新建」。 */
-  restoreTask: (a: { id: string; name: string; dir: string | null }) => Promise<void>;
+  restoreTask: (sessionId: string) => Promise<void>;
   /** 按给定 id 顺序重排左侧列表，并把任务型会话的顺序落盘。 */
   reorderTasks: (ids: string[]) => void;
   /** 改会话显示名（测试报告 #016：召唤同一个专家多次会得到一串同名会话，没法分辨谁是谁）。
@@ -371,34 +371,10 @@ export function WorkbenchProvider({ children, onSaveError }: {
     await invoke("remove_task", { id }).catch(() => {});
   }, []);
 
-  // 归档恢复（2026-08-25）：按归档清单里记下的原目录/原名重建任务。dir 为空（旧清单
-  // 或未绑定文件夹的会话）只挪文件不建卡——前端归档区此时不显示恢复按钮。
-  const restoreTask = useCallback(async (a: { id: string; name: string; dir: string | null }) => {
-    // 沿用历史 id。新会话的 id 带时间戳+随机后缀（session.ts），不会跟它撞，无需再推进什么计数器。
-    const dir = a.dir ?? "";
-    const now = Date.now();
-    const task: Task = {
-      id: a.id,
-      name: a.name || dirBasename(dir),
-      dir,
-      status: "idle",
-      source: "manual",
-      assignee: null,
-      external_ref: null,
-      last_opened_at: now,
-      created_at: now,
-      // Home was only a grouping key for repair/cloud chats. A restore
-      // must not turn it into an authorised workspace.
-      tool: a.id.startsWith("sess-tool-uking-") ? "uking" : undefined,
-      kind: "task",
-      project: dir ? normDir(dir) : null,
-    };
-    try {
-      const saved = await invoke<Task>("upsert_task", { task });
-      dispatch({ type: "upsert", task: { ...saved, project: task.project, kind: "task" } });
-    } catch {
-      dispatch({ type: "upsert", task }); // 落盘失败也先进内存
-    }
+  // 后端在挪回历史前先持久化卡片，前端只接收已经提交的结果。
+  const restoreTask = useCallback(async (sessionId: string) => {
+    const task = await invoke<Task>("chat_session_restore", { sessionId });
+    dispatch({ type: "upsert", task: { ...task, project: task.dir ? normDir(task.dir) : null } });
   }, []);
 
   // 整组删除：先一次性更新内存（避免逐条重渲染），再逐条落盘删除。
