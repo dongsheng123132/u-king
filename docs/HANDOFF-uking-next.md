@@ -4,7 +4,7 @@
 
 ## T3 Code 接手检查 · 2026-12-29
 
-**当前可供本地评审，尚未发布。** 公开仓候选分支是 `candidate/uking-next`，代码检查点 `4d2708f`。先在正确工作树核对 `git status -sb`、`git log -4 --oneline` 和 `git worktree list`。本地另有主分支的未提交修改，包括设置和反馈相关文件。不要用该目录覆盖候选分支，也不要清理其他工作树。评审阶段不推送、不打标签、不执行发布工作流。
+**当前可供本地评审，尚未发布。** 公开仓候选分支是 `candidate/uking-next`，代码检查点 `1020739`。先在正确工作树核对 `git status -sb`、`git log -4 --oneline` 和 `git worktree list`。本地另有主分支的未提交修改，包括设置和反馈相关文件。不要用该目录覆盖候选分支，也不要清理其他工作树。评审阶段不推送、不打标签、不执行发布工作流。
 
 ### 先检查两个入口
 
@@ -13,10 +13,20 @@
 
 `src/components/SettingsTabs.tsx` 提供同一组设置按钮，状态在 `src/App.tsx`。保留独立的反馈加载路径，设置面板故障时仍可求助。联系方式由 `src/Feedback.tsx` 维护，沿用本地 `src/assets/wechat-qr.jpg`。缩略图只露出名片中的二维码，更换原图后要重验切图与解码结果。此次未改上报接口、聊天存储和配置迁移。
 
+### 长对话合并已完成
+
+`1020739` 的两个父提交为 `44a2439` 和 `d162e46`。后者包含 `32e8070`。运行 `git merge-base --is-ancestor d162e46 HEAD` 应返回 0，`git ls-files -u` 应无输出。无需再次合并。三处冲突的处理如下。
+
+| 文件 | 保留的行为 |
+| --- | --- |
+| `src/opencodex/panels/ChatPanel.tsx` | 沿用 `panelHistory.ts` 文件存档与版本冲突保护。旧浏览器键只用于兼容迁移，没有恢复截短工具输出的旧写入逻辑。增加压缩进度和本机交接草稿。 |
+| `src/i18n/en/workbench.ts` | 同时保留已有终端、存档提示与新压缩、超限、上传和模型超时提示。 |
+| `scripts/check-chat-interruption.mjs` | 同时记录审批模式、工作区与 `freshContext`，覆盖保留原件、重载、草稿保护、手动续聊和后续轮次。 |
+
 ### 评审顺序
 
-1. 先看 `git diff a883172..4d2708f`，再看 `git diff --stat v1.6.5..4d2708f`。反馈入口、设置跳转和老用户数据保护优先。首轮只给问题、复现步骤和优先级。评审结论要区分已验证与未验证。
-2. 本地 `fix/context-guard-20261229` 上的 `32e8070`、`d162e46` 属于另一路长对话压缩与中断恢复改动，尚未并入。只读预演 `git merge-tree --write-tree --name-only 4d2708f d162e46` 有三处冲突，分别在 `scripts/check-chat-interruption.mjs`、`src/i18n/en/workbench.ts`、`src/opencodex/panels/ChatPanel.tsx`。这是可选集成的冲突，当前工作树没有未合并文件。评估是否纳入本版，避免整文件选边。压缩只影响发送上下文，不能截断用户原档、重复发送或自动重放未确认任务。
+1. 先看 `git diff 44a2439..1020739`，再看 `git diff --stat v1.6.5..1020739`。优先复核老用户存档、续聊首轮、断线和重复发送。先给问题、复现步骤和优先级，区分已验证与未验证。
+2. 用合成资料重现 Claude 已续接会话的上下文超限。核对工作台只显示一条恢复栏。点「起草交接说明（不发送）」只填入可编辑的短草稿，已有输入或附图时隐藏该入口。点击前后文件存档应一致。用户手动发送才开启新上下文，下一轮续接新编号。确认不清空同一任务下的 Codex 历史。另试首轮超长、切换目录或模型、配置过小、请求体过大、超时和不确定回执，不能误删旧记录或自动重发。
 3. 核对 Windows 预安装检查 `a883172`。缺少 WebView2 时改用可续传的微软独立包，先验签再安装，安装后用真实加载器复查。核对原有终端和安装器保护，详见[安装验收方法](workbench-lifecycle.md)。本次低配机的微软安装阶段已接近 360 秒上限，注意更慢机器的提示与重试。
 4. 版本号仍是 1.6.5。确定最终范围后再统一版本号，核对 `src/version.ts`、`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 与 `Cargo.lock` 中主包版本。用同一提交构建并记录安装包和包内程序的摘要。验证签名、全新安装、从公开版覆盖升级、会话与配置保留，再做发布决定。推送版本标签会触发发布。
 
@@ -27,6 +37,13 @@
 | `a42d169` | Windows 从公开版迁移 7,000 条合成消息，核对配置和终端保护。Mac 本地升级后核对历史及配置 | 不含后面的安装修复与支持页 |
 | `a883172` | 杭州 Windows Server 2022 普通账号，拒绝无效包，联网续传后静默新装，真实 WebView2 挂载，同包覆盖成功 | 没有在本次新界面包上重跑。Win10/11 交互安装、有效离线包和绿色版独立首启待验 |
 | `4d2708f` | 前端构建、设置入口和中英文反馈离线用例。缩略图及放大图从渲染像素解码一致。Rust 库测试 778 通过、4 忽略 | 未向真实反馈服务发工单，未用微信添加联系人，未生成签名发行包 |
+| `1020739` | Rust 库 784 通过、0 失败、5 忽略。另跑本机转发进程生命周期检查通过。8 组工作台回归通过，含 5,000 条完整回读。Mac 本地子进程用合成 CLI 检查三轮参数和旧原件 | 未向线上模型发送对话，未真实计费。未用此提交在 Windows 真机回归。 |
+
+### 界面复核与边界
+
+Neon 按 Stringers 的现有界面微调原则复核了脱敏场景。保留原工作台、左侧导航和「AI 设置 → 技术支持」，将超限续聊说明和草稿按钮放进原恢复条，用「在新对话中继续」区分下一步和历史报错。已用本地模拟界面看过中文亮色和英文暗色。复查时留意窄窗口、字号放大、长文件名、键盘焦点和草稿切换。不要用真实用户对话制造超限。
+
+上传压缩与模型的上下文压缩各自独立。符合条件的托管 DeepSeek 路由可在本机对大请求做无损传输压缩。核对 `src-tauri/src/agent/claude_upload.rs`、`src-tauri/resources/claude-upload.cjs` 与 `scripts/check-claude-upload.mjs`。检查旧版系统 curl 不支持参数时的原路径、取消后的进程退出、超时与断流不重放。不要把模拟压缩率作为线上性能或费用承诺。
 
 ## 按任务走一遍
 
@@ -82,6 +99,9 @@ export UKING_PARITY_EXE="$PWD/src-tauri/target/debug/u-king-mini"
 pnpm run action-parity:verify
 env HOME="$UKING_TEST_HOME" USERPROFILE="$UKING_TEST_HOME" "$UKING_PARITY_EXE" --term-session-test
 node --test scripts/check-studio-cli.mjs scripts/test-reel.mjs scripts/check-xiapan-media.mjs scripts/check-xiapan-music.mjs scripts/check-creator-cli.mjs
+node scripts/check-claude-upload.mjs
+# 需要本地 Node 及支持变量展开的系统 curl，只监听环回地址
+(cd src-tauri && cargo test --lib --locked --offline agent::claude_upload::tests::local_transport_lifetime -- --ignored --exact)
 node scripts/test-feedback-health.mjs
 node scripts/check-codex-astra.mjs support support-en
 node scripts/check-workbench-lifecycle.mjs
