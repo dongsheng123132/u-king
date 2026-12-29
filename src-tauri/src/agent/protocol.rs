@@ -105,6 +105,12 @@ impl ProtocolState {
             // 就是负担。真要排查，`chat.log` 里有全量原文和 attempt 计数。
             return vec![json!({ "kind": "notice", "text": "上游没接住，正在自动重试…" })];
         }
+        if subtype == "status" && v["status"] == "compacting" {
+            return vec![json!({"kind":"notice","compact":"begin"})];
+        }
+        if subtype == "compact_boundary" {
+            return vec![json!({"kind":"notice","compact":"end"})];
+        }
         if subtype != "init" {
             return vec![];
         }
@@ -312,6 +318,17 @@ impl ProtocolState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_notices_do_not_complete_a_turn() {
+        let mut stream = ProtocolState::new(true);
+        let start = stream.map_event(&serde_json::json!({"type":"system","subtype":"status","status":"compacting"}));
+        assert_eq!(start[0]["compact"], "begin");
+        assert!(!stream.completed());
+        let end = stream.map_event(&serde_json::json!({"type":"system","subtype":"compact_boundary"}));
+        assert_eq!(end[0]["compact"], "end");
+        assert!(!stream.completed());
+    }
 
     #[test]
     fn parses_init_text_tool_result() {

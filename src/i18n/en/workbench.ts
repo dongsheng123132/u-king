@@ -1,5 +1,16 @@
 /** 英文覆盖字典 · OpenCodex / U-Workspace 工作台（opencodex/*）。 */
 export const workbench: Record<string, string> = {
+  "本轮输入超过上下文上限": "This input exceeded the model’s context window",
+  "正在压缩对话历史…": "Compacting conversation history…",
+  "历史已压缩，正在等待回复…": "History compacted. Waiting for a reply…",
+  "记录保留在这里。下次发送会开启新会话，旧对话不会自动带入。": "Your history stays here. Your next message will start a new conversation without the previous transcript.",
+  "在本机起草交接说明，暂不发送": "Draft a handoff locally without sending it",
+  "请先核对任务进度，只指出待确认事项，不执行操作。": "Please review progress and identify only what still needs confirmation. Take no action.",
+  "上一轮回复节选（仅供核对）": "Excerpt from an earlier reply for review only",
+  "待补充的目标和文件范围": "Goal and files to include",
+  "上游未返回有效回复": "The provider returned no usable reply",
+  "请先核对已有文件和执行进度，避免重复操作。": "Check existing files and progress first to avoid repeating work.",
+  "请缩短输入，按页或章节读取大文件。已有记录仍可查看。": "Shorten the input and read large files by page or section. Your history is still available.",
   "创作与技能": "Create & skills",
   "收起核对结果": "Hide results",
   "查看本轮结果": "Review this turn",

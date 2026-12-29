@@ -103,13 +103,14 @@ pub async fn claude_send(
     cwd: Option<String>,
     model: Option<String>,
     system: Option<String>,
+    fresh_context: Option<bool>,
     on_event: Channel<Value>,
 ) -> Result<Value, String> {
     // 在阻塞线程里跑，避免卡 async runtime
     let delivery = super::delivery::TurnDelivery::tracked(on_event, AGENT, &task_id, turn_id.as_deref());
     let slot = super::try_begin_turn(AGENT, &task_id, turn_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        run_turn(slot, task_id, prompt, cwd, model, system, &delivery)?;
+        run_turn(slot, task_id, prompt, cwd, model, system, fresh_context == Some(true), &delivery)?;
         Ok(delivery.receipt())
     })
         .await
@@ -277,6 +278,7 @@ fn claude_progress(raw: &Value, events: &[Value], current: Duration) -> Option<D
     for ev in events {
         limit = match ev["kind"].as_str() {
             Some("session" | "tool_end") => CLAUDE_LONG_WAIT,
+            Some("notice") if ev["compact"].is_string() => CLAUDE_LONG_WAIT,
             Some("tool_input") if ev["name"] == "Bash" => CLAUDE_LONG_WAIT,
             Some("text" | "text_done" | "tool_start" | "tool_input") => normal,
             _ => limit,
@@ -327,11 +329,17 @@ struct TurnSession {
     stored: Option<(String, Option<String>)>,
 }
 
-fn turn_session(task_id: &str, _slot: &super::TurnSlotGuard) -> TurnSession {
-    TurnSession {
-        epoch: super::threads::reset_epoch(task_id),
-        stored: super::threads::recall_with_model(AGENT, task_id),
+fn turn_session(task_id: &str, _slot: &super::TurnSlotGuard, fresh: bool) -> TurnSession {
+    let epoch = super::threads::reset_epoch(task_id);
+    let mut stored = super::threads::recall_with_model(AGENT, task_id);
+    // The previous context cannot be resumed. Drop only that mapping on the
+    // next manual send, without invalidating this turn's receipt or transcript.
+    if fresh {
+        if let Some((id, _)) = stored.take() {
+            super::threads::discard_missing(AGENT, task_id, &id);
+        }
     }
+    TurnSession { epoch, stored }
 }
 
 fn run_turn(
@@ -341,11 +349,12 @@ fn run_turn(
     cwd: Option<String>,
     model: Option<String>,
     system: Option<String>,
+    fresh_context: bool,
     on_event: &super::delivery::TurnDelivery,
 ) -> Result<(), String> {
     // 持槽后再读会话账本。上一轮持槽直到写完 sid，因此本轮只能看到已经提交的快照。
     crate::installer::check_claude_runtime("claude")?;
-    let session = turn_session(&task_id, &slot);
+    let session = turn_session(&task_id, &slot, fresh_context);
     let resume = session.stored.as_ref().map(|(sid, _)| sid.clone());
     let stored_model = session.stored.as_ref().and_then(|(_, model)| model.clone());
     // 本轮顶栏"换模型"的值 —— **归一化一次，argv、账本、比对三处同源**
@@ -531,7 +540,11 @@ fn run_turn(
             for ev in events {
                 reply.observe(&ev);
                 tlog.on_event(
-                    ev.get("kind").and_then(|k| k.as_str()).unwrap_or(""),
+                    match ev["compact"].as_str() {
+                        Some("begin") => "compacting",
+                        Some("end") => "compact_boundary",
+                        _ => ev.get("kind").and_then(|k| k.as_str()).unwrap_or(""),
+                    },
                     ev.get("name").and_then(|n| n.as_str()),
                 );
                 // 记住 session_id 供下轮 --resume（落盘，见 threads.rs）——
@@ -601,7 +614,8 @@ fn run_turn(
     // 只在这条错误上探针：`Prompt is too long` 有真有假 —— 真聊太长时配置是正常的，
     // 探针返回 None，界面保持原来的报错。探针**只读**用户的 `~/.claude/settings.json`，
     // 不改它（那可能是客户自己写的小窗口，改配置这种事必须人点头）。
-    let ctx_hint = if err_text.to_ascii_lowercase().contains("prompt is too long") {
+    let overflow = context_rejected(&err_text) || state.result_error().is_some_and(context_rejected);
+    let ctx_hint = if overflow {
         crate::providers::claude_context_limit_probe()
     } else {
         None
@@ -611,6 +625,9 @@ fn run_turn(
     let mut done = settle_event(
         wd.stalled().then(|| wd.idle_secs()), interrupted, effective_code, err_text, ctx_hint,
     );
+    // A failed first turn in another folder/model must not evict the
+    // previous model's usable thread. Detach only if this turn used it.
+    mark_context_rejection(&mut done, overflow && resume.is_some());
     if wd.stalled() && retrying {
         done["api_retry"] = Value::Bool(true);
     }
@@ -634,6 +651,20 @@ fn run_turn(
 ///   走虾盘云网关换成 deepseek / glm 这类非 Anthropic 模型名就必然出现，**跟请求成不成功无关**
 ///   （纯文字轮次它照打、照样成功）。
 const STDERR_NOISE_TAGS: &[&str] = &["unrecognized_model"];
+
+pub(super) fn context_rejected(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "prompt is too long", "context_length_exceeded", "input exceeds the context window",
+        "maximum context length", "context window exceeded", "输入超过模型上下文上限",
+    ].iter().any(|marker| lower.contains(marker))
+}
+
+fn mark_context_rejection(done: &mut Value, rejected: bool) {
+    if rejected && done["status"] == "error" && done.get("hint").is_none() {
+        done["context_full"] = Value::Bool(true);
+    }
+}
 
 /// 这一行是不是上面那类已知噪声。只认行首（容忍前导空白）的 `[claude-code:<tag>]`。
 fn is_stderr_noise(line: &str) -> bool {
@@ -1049,13 +1080,33 @@ mod thread_identity_tests {
             let task = "demo-claude-task";
             let acquire = || super::super::try_begin_turn(AGENT, task, None);
             let slot = acquire().unwrap();
-            let old = turn_session(task, &slot);
+            let old = turn_session(task, &slot, false);
             assert!(acquire().is_err());
             super::super::threads::remember_with_model_at_epoch(
                 AGENT, task, "sid-demo-new", Some("deepseek-flash"), Some(old.epoch),
             );
             drop(slot);
-            assert_eq!(turn_session(task, &acquire().unwrap()).stored.unwrap().0, "sid-demo-new");
+            assert_eq!(turn_session(task, &acquire().unwrap(), false).stored.unwrap().0, "sid-demo-new");
+        });
+    }
+
+    #[test]
+    fn context_handoff_detaches_only_the_overfull_thread_and_preserves_receipts() {
+        crate::testsandbox::with_sandbox("demo-context-handoff", &[], |_| {
+            let task = "demo-handoff";
+            let slot = super::super::try_begin_turn(AGENT, task, None).unwrap();
+            let epoch = super::super::threads::reset_epoch(task);
+            super::super::threads::remember(AGENT, task, "demo-oversized");
+            super::super::threads::remember("codex", task, "demo-other");
+            let fresh = turn_session(task, &slot, true);
+            assert!(fresh.stored.is_none());
+            assert_eq!(super::super::threads::reset_epoch(task), epoch);
+            assert!(super::super::threads::recall(AGENT, task).is_none());
+            assert_eq!(super::super::threads::recall("codex", task).as_deref(), Some("demo-other"));
+            let (args, _, _) = build_args("demo", None, None, None, None);
+            assert!(!args.iter().any(|arg| arg == "--resume"));
+            super::super::threads::remember_with_model_at_epoch(AGENT, task, "demo-next", None, Some(epoch));
+            assert_eq!(turn_session(task, &slot, false).stored.unwrap().0, "demo-next");
         });
     }
 
@@ -1138,6 +1189,9 @@ mod settle_event_tests {
             claude_progress(&raw, &state.map_event(&raw), current)
         };
         assert_eq!(step(json!({"type":"system","subtype":"init"}), normal), Some(long));
+        let compact = json!({"type":"system","subtype":"status","status":"compacting"});
+        assert_eq!(step(compact, normal), Some(long));
+        assert_eq!(step(json!({"type":"system","subtype":"compact_boundary"}), normal), Some(long));
         let retry = json!({"type":"system","subtype":"api_retry"});
         assert_eq!(step(retry.clone(), long), None);
         assert_eq!(step(json!({"type":"stream_event","event":retry}), long), None);
@@ -1162,6 +1216,26 @@ mod settle_event_tests {
 
     /// ★ 客户现场那条：报错 + 探针命中本机的小上限 ⇒ 必须带结构化 hint，
     /// 界面才有依据说「不是聊天记录太长」。
+    #[test]
+    fn confirmed_overflow_only_on_error_not_tiny_config_or_timeout() {
+        for message in ["Your input exceeds the context window of this model.", "Prompt is too long", "context_length_exceeded"] {
+            assert!(context_rejected(message));
+        }
+        for other in ["context canceled", "quota exceeded", "tool context is missing", "network timed out", "[empty_stream]"] {
+            assert!(!context_rejected(other));
+        }
+        for (mut done, expected) in [
+            (settle_event(None, false, Some(1), "demo".into(), None), true),
+            (settle_event(None, false, Some(1), "demo".into(), hint()), false),
+            (settle_event(Some(300), false, None, String::new(), None), false),
+            (settle_event(None, true, None, String::new(), None), false),
+            (settle_event(None, false, Some(0), String::new(), None), false),
+        ] {
+            mark_context_rejection(&mut done, true);
+            assert_eq!(done["context_full"] == true, expected);
+        }
+    }
+
     #[test]
     fn context_limit_hint_rides_along_with_the_error() {
         let ev = settle_event(None, false, Some(1), "Prompt is too long".into(), hint());

@@ -73,7 +73,7 @@ async function open(engine, options = {}, page) {
           case "chat_send": case "claude_send": case "codex_send":
             await window.recordSend?.(args.messages);
             return new Promise((resolve) => window.turns.push({
-              cmd, task: args.taskId, id: args.turnId, text: args.prompt ?? args.messages.at(-1).content,
+              cmd, task: args.taskId, id: args.turnId, fresh: args.freshContext, text: args.prompt ?? args.messages.at(-1).content,
               push: (event) => args.onEvent.onmessage(event), release: resolve,
             }));
           case "chat_interrupt": case "claude_interrupt": case "codex_interrupt":
@@ -598,6 +598,34 @@ try {
   console.log("passed React input bursts, 3 x 130");
   await checkPanelRecovery();
   await checkDoneOrdering();
+  const long = await open("claude");
+  await send(long, "demo first");
+  await finish(long, [{ kind: "text_done", text: "demo earlier report" }], "ok");
+  await send(long, "demo too much context");
+  await long.evaluate(() => window.turns.at(-1).push({kind: "notice", compact: "begin"}));
+  await long.getByText("正在压缩对话历史…", {exact:true}).waitFor();
+  await finish(long, [
+    {kind:"tool_start", id:"demo", name:"Read"},
+    {kind:"tool_end", id:"demo", name:"Read", output:"demo-private-tool"},
+    {kind:"done", status:"error", context_full:true, message:"Your input exceeds the context window of this model."},
+  ], null);
+  await long.getByTestId("compact-recovery").waitFor();
+  await reload(long);
+  await long.getByTestId("compact-recovery").getByRole("button").click();
+  const draft = await editor(long).inputValue();
+  assert.match(draft, /demo earlier report/);
+  assert.doesNotMatch(draft, /demo-private-tool|too much context|input exceeds/);
+  assert.equal(await long.evaluate(() => window.turns.length), 0);
+  await long.getByText("demo earlier report", {exact:true}).first().waitFor();
+  await send(long, "demo check progress only");
+  assert.equal(await long.evaluate(() => window.turns.at(-1).fresh), true);
+  await finish(long, [{kind:"text_done",text:"demo saved"}], "ok");
+  await send(long, "demo next");
+  assert.equal(await long.evaluate(() => window.turns.at(-1).fresh), undefined);
+  await finish(long, [{kind:"done",status:"error",message:"context canceled"}], null);
+  assert.equal(await long.getByTestId("compact-recovery").count(), 0);
+  await long.close();
+  console.log("passed local compaction handoff and fresh manual send");
   const slow = await open("claude");
   await send(slow, "demo slow reply");
   await finish(slow, [{ kind: "session" }, { kind: "done", status: "timeout", stall_secs: 630 }], null);

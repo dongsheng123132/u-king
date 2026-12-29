@@ -41,7 +41,8 @@ pub(crate) const GUARD_PROMPT: &str = "\
 1. 该干的活照常干：装依赖、构建、跑脚本、处理数据都可以，预计超过两分钟的先说一句「这个要几分钟」再做。
 2. 唯一要避开的是「永远不返回」的进程：dev / serve / watch / tail -f / ping -t 这类，用后台方式启动、立刻返回，并告诉用户怎么停掉它。
 3. 说人话：少贴命令和路径，多说「我在做什么 / 做完了什么 / 你现在能拿到什么」。
-4. 做完了要给出成品文件的完整路径，别只说「已生成」。";
+4. 做完了要给出成品文件的完整路径，别只说「已生成」。
+5. 大文件先查目录、页数或大小，再分段读取需要的内容。长工具输出落到文件后只取摘要，避免把整段日志、二进制或 Base64 塞进对话。";
 
 /// 默认静默上限。Claude 等待模型和执行长命令时另给内层超时留出收尾时间。
 pub(crate) const STALL_SECS: u64 = 300;
@@ -336,7 +337,7 @@ const LIVE_FILE: &str = ".chat-live.json";
 fn known_turn_error(code: &str) -> Option<&'static str> {
     const KINDS: &[&str] = &[
         "insufficient_balance", "forbidden", "unauthorized", "rate_limited",
-        "network", "timeout", "upstream_transient", "other",
+        "network", "timeout", "context_overflow", "empty_stream", "upstream_transient", "other",
     ];
     KINDS.iter().copied().find(|&kind| kind == code)
 }
@@ -353,6 +354,12 @@ fn classify_turn_error(message: &str) -> &'static str {
         "credit balance is too low", "quota exceeded", "余额不足", "额度不足",
     ]) {
         return "insufficient_balance";
+    }
+    if claude::context_rejected(message) {
+        return "context_overflow";
+    }
+    if has(&["[empty_stream]"]) {
+        return "empty_stream";
     }
     if has_code("403") || has(&["forbidden", "permission_error", "request not allowed"]) {
         return "forbidden";
@@ -466,7 +473,8 @@ impl TurnLog {
                 format!("工具执行:{}", tool.unwrap_or("?"))
             }
             // 工具回来了 —— 接下来这段是**等模型下一步**（pc-*** 最后那 17 分钟就在这儿）
-            "session" | "tool_end" => "等模型回话".into(),
+            "session" | "tool_end" | "compact_boundary" => "等模型回话".into(),
+            "compacting" => "压缩对话历史".into(),
             // 消息正在流 —— 这段静默是**流中断档**（pc-*** 那 21 分钟就在这儿）
             "text" | "text_done" => "消息流中".into(),
             _ => self.phase.clone(),
@@ -491,7 +499,11 @@ impl TurnLog {
     fn finish_done(&mut self, done: &serde_json::Value, code: Option<i32>) {
         let status = done["status"].as_str().unwrap_or("?");
         if status == "error" {
-            self.note_error(done["message"].as_str().unwrap_or_default());
+            if done["context_full"] == true {
+                self.error_kind = Some("context_overflow");
+            } else {
+                self.note_error(done["message"].as_str().unwrap_or_default());
+            }
         }
         self.finish(status, code);
     }
@@ -535,7 +547,7 @@ impl TurnLog {
         if gap.as_secs() * 2 >= STALL_SECS {
             ulog::write(
                 self.module,
-                &format!("静默 {}s（阶段：{}）—— 死线 {STALL_SECS}s", gap.as_secs(), self.phase),
+                &format!("静默 {}s（阶段：{}）", gap.as_secs(), self.phase),
             );
         }
         self.last = Instant::now();
@@ -580,6 +592,8 @@ mod turnlog_tests {
             ("invalid API key", "unauthorized"),
             ("curl: (6) Could not resolve host", "network"),
             ("connection timed out", "timeout"),
+            ("Your input exceeds the context window of this model.", "context_overflow"),
+            ("HTTP 502 [empty_stream]", "empty_stream"),
             ("unknown demo problem", "other"),
         ] {
             assert_eq!(classify_turn_error(message), kind, "{message}");
