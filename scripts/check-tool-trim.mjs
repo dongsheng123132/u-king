@@ -11,7 +11,7 @@ assert(!chunks.some(name => /^(DemoUninstaller|LocalLLM|CodexZone|MaintenanceAss
 const browser = await chromium.launch({ channel: process.env.UKING_TEST_CHANNEL });
 const errors = [];
 
-async function fixture(platform, installed, existingRoute = false) {
+async function fixture(platform, installed, existingRoute = false, delayed = false) {
   const page = await browser.newPage({ viewport: { width: 1000, height: 730 }, serviceWorkers: "block" });
   page.setDefaultTimeout(6000);
   page.on("pageerror", e => errors.push(e.message));
@@ -21,7 +21,7 @@ async function fixture(platform, installed, existingRoute = false) {
     if (u.origin !== "https://fixture.invalid" || !file.startsWith(dist + path.sep)) return route.abort();
     return route.fulfill({ path: file });
   });
-  await page.addInitScript(({ platform, installed, existingRoute }) => {
+  await page.addInitScript(({ platform, installed, existingRoute, delayed }) => {
     localStorage.setItem("uking.lang", "zh");
     const writes = window.writes = [];
     window.inspections = 0;
@@ -63,7 +63,12 @@ async function fixture(platform, installed, existingRoute = false) {
             if (!window.site) throw Error("offline");
             return window.site;
           case "plugin:opener|open_url": window.library = args.url; return;
-          case "list_providers": return ["one","two"].map(id => ({
+          case "list_providers":
+            if (delayed && args?.tool === "claude") {
+              await new Promise(resolve => {window.releaseClaude = resolve;});
+              return [{id:"legacy",name:"outdated demo source",model:"demo",api_key:"demo"}];
+            }
+            return ["one","two"].map(id => ({
             id, name:id, openai_base:"https://example.invalid", model:id, api_key:"demo", anthropic_base:"",
           }));
           case "test_provider": case "probe_endpoint":
@@ -109,7 +114,7 @@ async function fixture(platform, installed, existingRoute = false) {
         }
       },
     };
-  }, { platform, installed, existingRoute });
+  }, { platform, installed, existingRoute, delayed });
   await page.goto("https://fixture.invalid/");
   await page.getByTestId("toolhub-tile").first().waitFor();
   return page;
@@ -236,6 +241,32 @@ try {
     await p.close();
     console.log("PASS offline diagnostics, cancel, optimize, undo and support", platform);
   }
+
+  const first = await fixture("windows", true, false, true);
+  await first.setViewportSize({width:900, height:600});
+  await nav(first, "AI 设置");
+  const tool = id => first.getByTestId("manager-tool-" + id);
+  await tool("codex").waitFor();
+  assert.equal(await tool("codex").getAttribute("aria-pressed"), "true");
+  assert.equal(await first.getByText("充值开通",{exact:true}).count(),0);
+  await tool("claude").click();
+  await first.waitForFunction(() => typeof window.releaseClaude === "function");
+  await tool("codex").click();
+  await first.getByText("one", {exact:true}).first().waitFor();
+  await first.evaluate(() => window.releaseClaude());
+  await first.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await first.getByText("outdated demo source").count(),0);
+  assert.equal(await tool("codex").getAttribute("aria-pressed"), "true");
+  await first.getByText("one",{exact:true}).first().click();
+  await button(first,"测试连通").first().waitFor();
+  await first.getByTestId("manager-subtab-account").click();
+  await first.getByText("充值开通", {exact:true}).first().waitFor();
+  await first.getByTestId("manager-subtab-local").click();
+  await first.getByTestId("local-models").waitFor();
+  assert.equal(await first.getByText("充值开通",{exact:true}).count(),0);
+  assert.deepEqual(await writes(first), []);
+  await first.close();
+  console.log("PASS settings selects installed Codex, ignores late Claude results, no writes or paid tests");
 
   const previous = await fixture("windows", false, true);
   await nav(previous, "AI 设置");

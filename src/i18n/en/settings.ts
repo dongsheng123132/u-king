@@ -1,5 +1,14 @@
 /** 英文覆盖字典 · AI 设置 / 驱动 UI（Manager + components/*）。key = 中文原文，value = English。 */
 export const settings: Record<string, string> = {
+  "要在工作台使用 Claude 引擎，请先安装 Claude Code。": "Install Claude Code to use the Claude engine in the workbench.",
+  "工作台已内置。这里只设置其中的 Claude 引擎，与 Claude Code 共用配置。": "The workbench is built in. These settings apply to its Claude engine and are shared with Claude Code.",
+  "选模型": "Choose model",
+  "先选工具，再点服务名称选择模型。切换查看不会修改配置。": "Pick a tool, then a provider to choose a model. Browsing does not change your settings.",
+  "已配置": "Configured",
+  "未指定": "Not set",
+  "加回虾盘云": "Restore Xiapan Cloud",
+  "{tool} 还没安装。可以先选模型，也可以先去安装。": "{tool} is not installed. Choose a model now or install it first.",
+  "{tool} 还没安装。请先去安装，再回来选模型。": "Install {tool} first, then return to choose a model.",
   "试连会请求模型回复，可能计费。": "Testing requests a model reply and may incur charges.",
   "工具状态与 Codex 路由": "Tool status and Codex routing",
   "使用本机的 Ollama 或 llama.cpp": "Use Ollama or llama.cpp on this computer",

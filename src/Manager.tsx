@@ -461,7 +461,10 @@ export function Manager({
     vendor: false,
     platform: false,
   });
-  const initialSnapshot = managerSnapshots.get("claude");
+  // 只在打开设置时选一次，后台检测和列表刷新不能抢走用户选中的工具。
+  const [activeTab, setActiveTab] = useState(() =>
+    TOOL_TABS.find(tab => tab.target !== "workbench" && realInstalled(tools, tab.target))?.target ?? "claude");
+  const initialSnapshot = managerSnapshots.get(activeTab);
   const [providers, setProviders] = useState<ProviderPreset[]>(() => initialSnapshot?.providers ?? []);
   /** 被用户移出列表的内置驱动 id（决定底部「添加虾盘云」出不出现）。 */
   const [hidden, setHidden] = useState<string[]>(() => initialSnapshot?.hidden ?? []);
@@ -531,7 +534,6 @@ export function Manager({
   // Keep existing ClawX configurations accessible even if the app is off this machine.
   const showClawx = realInstalled(tools, "clawx") === true || toolInstalledOf(driver, "clawx") || !!driver?.active?.clawx;
   const visibleToolTabs = TOOL_TABS.filter(tab => tab.target !== "clawx" || showClawx);
-  const [activeTab, setActiveTab] = useState<string>("claude");
   // cc-switch 式：点行=选中(高亮)，点「启用」才真切。null=未选中任何
   const [selected, setSelected] = useState<string | null>(null);
   // 自定义 provider 编辑弹窗（null=关闭，对象=新增/编辑）
@@ -686,12 +688,14 @@ export function Manager({
 
   /** 当前在配哪个 AI —— 列表是 per-tool 的，拉列表要带上它。用 ref 让 refresh 保持稳定引用。 */
   const activeTabRef = useRef(activeTab);
+  const refreshSeq = useRef(0);
   activeTabRef.current = activeTab;
 
   const refresh = useCallback(async (force = true) => {
     // ★ 列表 / 已移除 / 可添加三者都是**这个 AI 自己的**（后端 per-tool 偏好）：
     // 在 Claude Code 那页删掉一个供应商，Hermes 那页照样留着。
     const tool = activeTabRef.current;
+    const seq = ++refreshSeq.current;
     if (!force) {
       const cached = managerSnapshots.get(tool);
       if (cached) {
@@ -719,13 +723,23 @@ export function Manager({
       hidden: h ?? [],
       addable: a ?? [],
     };
+    if (activeTabRef.current !== tool || seq !== refreshSeq.current) return;
     managerSnapshots.set(tool, snapshot);
     setProviders(snapshot.providers);
     setDriver(snapshot.driver);
     setHidden(snapshot.hidden);
     setAddable(snapshot.addable);
   }, []);
-  // 切到另一个 AI = 换一份列表，重拉（含它自己的「已移除 / 可添加」）
+  // 切换工具时立即清掉旧列表，不能让用户在新工具下点到旧工具的供应商。
+  function selectTool(target: string) {
+    if (target === activeTab) return;
+    const snapshot = managerSnapshots.get(target);
+    setProviders(snapshot?.providers ?? []);
+    setAddable(snapshot?.addable ?? []);
+    setHidden(snapshot?.hidden ?? []);
+    setSelected(null);
+    setActiveTab(target);
+  }
   useEffect(() => {
     void refresh(false);
   }, [activeTab, refresh]);
@@ -999,7 +1013,8 @@ export function Manager({
       // 测当前 Tab 这个工具选中的模型（per-tool key）；没选过则用预设默认（传 null）
       const model = modelSel[`${activeTab}:${p.id}`]?.trim() || null;
       const r = await invoke<TestResult>("test_provider", { providerId: p.id, apiKey: key, model, api });
-      setTestResult((m) => ({ ...m, [p.id]: r }));
+      setTestResult((m) => ({ ...m, [`${activeTab}:${p.id}`]: r }));
+      if (activeTabRef.current !== activeTab) return;
       flash(
         r.ok ? t("{name} 连通 ✓ {ms}ms", { name: p.name, ms: r.latency_ms }) : t("{name} 测试失败", { name: p.name }),
         r.ok ? "success" : "error",
@@ -1335,7 +1350,7 @@ export function Manager({
   const toolSummary = (target: string): { managed: boolean; sub: string } => {
     const actId = toolActiveOf(driver, target);
     const model = toolModelOf(driver, target);
-    if (!actId) return { managed: false, sub: t("未配置 · 点此设置") };
+    if (!actId) return { managed: false, sub: "" };
     if (actId === "official") return { managed: true, sub: t("官方直连") + (model ? ` · ${model}` : "") };
     const p = providers.find((x) => x.id === actId);
     const name = p?.name ?? actId;
@@ -1345,7 +1360,7 @@ export function Manager({
   /**
    * A2：官方渠道（虾盘云）顶置模块要用到的三个派生量 —— 全部只读，不改任何 invoke/余额逻辑：
    *  - xiapanProvider：这家供应商的完整定义（可能在 providers 里，也可能被移除了只留在 addable 里）；
-   *  - xiapanInList：是不是**当前工具**的列表里还留着它（决定显示「钱包管理」还是「加回」）；
+   *  - xiapanInList：决定是否在当前工具下显示「加回虾盘云」；
    *  - xiapanUsedBy：反查 driver.active，跟网格卡原来那行「已在 N 个工具启用」同一个算法。
    */
   const xiapanProvider = providers.find((p) => p.builtin_recharge) ?? addable.find((p) => p.builtin_recharge) ?? null;
@@ -1358,9 +1373,8 @@ export function Manager({
 
   return (
     <div className="space-y-6 pb-2">
-      {/* A2：官方渠道置顶模块 —— 原「余额紧凑条」+ 网格里 builtin_recharge 那张官方卡合并成一个，
-          网格不再重复渲染这张卡（见下面「统一供应商库」的 filter）。纯重排/重样式，
-          不碰 invoke、不碰余额/测速/充值逻辑。 */}
+      {settingsTab === "account" && (
+      <>
       <section className="rounded-card border border-accent/30 bg-bg-1 p-4 shadow-card space-y-3">
         {/* 第一行：身份 + 余额 + 充值/刷新 */}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
@@ -1440,42 +1454,17 @@ export function Manager({
                 })}
               </span>
             )}
-            {!xiapanInList && (
-              <button
-                onClick={() => restoreProvider(xiapanProvider.id, xiapanProvider.name)}
-                className="ml-auto inline-flex items-center gap-1 text-accent hover:underline"
-              >
-                <Plus size={12} /> {t("加回")}
-              </button>
-            )}
           </div>
         )}
 
-        {/* 钱包管理 —— 2026-10-03 收敛方案 §5 第 2c 步：原来这里是个折叠块（今日/近 7 天 + 一份 WalletCard），
-            而「账号 · 充值」子 tab 里的 `Guide` 已经有同一份 WalletCard——同一页不能出现两份钱包卡（§3.6：
-            钱包只住一处）。折叠块撤掉，今日/近 7 天统计挪进「账号 · 充值」子 tab，这里只留一行指路。
-            仍只在虾盘云还在当前工具列表里才露出；已经在「账号 · 充值」里时不用再指一遍。 */}
-        {xiapanInList && settingsTab !== "account" && (
-          <div className="pt-3 border-t border-white/[0.06]">
-            <button
-              data-testid="manager-wallet-link"
-              onClick={() => setSettingsTab("account")}
-              className="flex items-center gap-1.5 text-[11.5px] text-ink-3 hover:text-ink-1"
-            >
-              <Wallet size={12} className="text-accent" />
-              {t("钱包管理 → 账号 · 充值")}
-            </button>
-          </div>
-        )}
       </section>
-
-      {settingsTab === "account" && (
         <div className="space-y-4">
           <WalletUsage wallet={deviceKey} failed={deviceKeyFailed} />
           <Suspense fallback={<div className="py-10 text-center text-[12px] text-ink-4">{t("加载中…")}</div>}>
             {renderAccount?.(setSettingsTab)}
           </Suspense>
         </div>
+      </>
       )}
 
       {/* 服务端实扣、本机观测到的额度变化、各工具按公开报价估算的花费分别展示。 */}
@@ -1702,15 +1691,12 @@ export function Manager({
       </details>
       )}
 
-      {/* 「几个 AI」选择器 —— cc-switch 式：每个 AI 一张状态卡，直接显示各自当前接管的供应商/模型，
-          一眼看清 4 个 AI 各在用什么、当前在配哪个（客户两次反馈「切换不明显」→ 从细文字 Tab
-          升级成状态卡：强描边选中态 + 已接管/未接管彩色徽章 + 当前供应商·模型副标题）。 */}
       {settingsTab === "tools" && (
       <section>
         <div className="flex items-baseline gap-2 mb-3.5 flex-wrap">
           <h3 className="text-[14px] font-semibold text-ink-0">{t("选择要配置的 AI")}</h3>
-          <span className="text-[11px] text-ink-4">
-            {t("每个 AI 各自独立 —— 驱动、模型、连这份供应商列表都是分开的（在这里删掉，别的 AI 照旧留着）")}
+          <span className="text-[12px] text-ink-2">
+            {t("先选工具，再点服务名称选择模型。切换查看不会修改配置。")}
           </span>
         </div>
         {/* 🔴 「左装右选」（2026-08-20，借鉴 EchoBird）。
@@ -1730,10 +1716,9 @@ export function Manager({
             return (
               <button
                 key={tab.target}
-                onClick={() => {
-                  setActiveTab(tab.target);
-                  setSelected(null);
-                }}
+                data-testid={`manager-tool-${tab.target}`}
+                aria-pressed={on}
+                onClick={() => selectTool(tab.target)}
                 className={cn(
                   "relative flex items-center gap-2.5 px-3 py-3 rounded-xl border text-left transition-all",
                   on
@@ -1756,23 +1741,25 @@ export function Manager({
                         **未接管** = 装了但还没被我们配驱动（该在右栏选一个）。
                         以前只有后者，于是没装的工具显示「未接管」，客户会去右栏找驱动，
                         选完还是用不了 —— 指错了地方比不指更费时间。 */}
-                    {realInstalled(tools, tab.target) === false ? (
+                    {tab.target === "workbench" && realInstalled(tools, tab.target) !== true ? (
+                      <span className="text-[11px] text-ink-3 shrink-0">{t("内置")}</span>
+                    ) : realInstalled(tools, tab.target) === false ? (
                       <span className="inline-flex items-center px-1.5 h-[16px] rounded-full text-[9px] font-semibold bg-warning-500/12 text-warning-600 border border-warning-500/30 shrink-0">
                         {t("未安装")}
                       </span>
                     ) : sm.managed ? (
                       <span className="inline-flex items-center gap-0.5 pl-0.5 pr-1.5 h-[16px] rounded-full text-[9px] font-bold bg-success-500/12 text-success-400 border border-success-500/25 shrink-0">
-                        <CheckCircle2 size={9} /> {t("已接管")}
+                        <CheckCircle2 size={9} /> {t("已配置")}
                       </span>
                     ) : (
                       <span className="inline-flex items-center px-1.5 h-[16px] rounded-full text-[9px] font-semibold bg-white/[0.04] text-ink-4 border border-white/[0.06] shrink-0">
-                        {t("未接管")}
+                        {t("未指定")}
                       </span>
                     )}
                   </div>
-                  <div className={cn("text-[10.5px] font-mono truncate mt-1", sm.managed ? "text-success-400" : "text-ink-4")}>
-                    {sm.sub}
-                  </div>
+                  {sm.managed && (
+                    <div className="text-[11px] text-ink-2 truncate mt-1" title={sm.sub}>{sm.sub}</div>
+                  )}
                   {/* ★ 回验行：**这一行说的是「那个工具会跑什么」，上面那行说的是「我们写了什么」。**
                       两行不一致就是本次要修的那类 bug 的现场 —— pi 那次这里会显示
                       `openrouter · moonshotai/kimi-k2.6`，而上面写着「虾盘云 · deepseek」。
@@ -1789,10 +1776,14 @@ export function Manager({
         <div className="mb-4 flex items-center justify-between gap-2 flex-wrap">
           <button
             onClick={() => setProviderPickerOpen(true)}
-            className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-accent text-white text-[12px] font-semibold hover:bg-accent-600 shadow-sm"
+            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-accent/30 text-accent text-[12px] font-medium hover:bg-accent/10"
           >
             <Plus size={14} /> {t("从供应商库添加")}
           </button>
+          {xiapanProvider && !xiapanInList && (
+            <button onClick={() => restoreProvider(xiapanProvider.id, xiapanProvider.name)}
+              className="text-[12px] text-accent hover:underline">{t("加回虾盘云")}</button>
+          )}
           <div className="flex items-center gap-3">
             <button
               onClick={() => invoke("open_apikey_guide").catch(() => {})}
@@ -1805,7 +1796,7 @@ export function Manager({
 
         {activeTab === "workbench" && (
           <p className="mb-2 text-[11px] text-ink-3 leading-snug">
-            {t("这是工作台里的 U-Chat 对话框，与 Claude Code 共用驱动。这里保存后，对话框的模型覆盖会同步更新；U-CLI 里的其它 AI 仍在各自页签配置。")}
+            {t("工作台已内置。这里只设置其中的 Claude 引擎，与 Claude Code 共用配置。")}
           </p>
         )}
 
@@ -2344,7 +2335,7 @@ export function Manager({
                     // ClawX：设置页里就能切（上方 Tab），别再把人送去教程页绕路
                     if (app.goTab) {
                       setSettingsTab("tools");
-                      setActiveTab(app.goTab);
+                      selectTool(app.goTab);
                       setSelected(null);
                       window.scrollTo({ top: 0, behavior: "smooth" });
                     }
@@ -2646,9 +2637,11 @@ function ToolProviderList({
       {showInstallBanner && (
         <div className="px-4 py-3 text-[12px] text-warning-700 dark:text-warning-400 bg-warning-500/[0.10] border-b border-warning-500/25 flex items-center justify-between gap-3">
           <span>
-            {canConfigure
-              ? t("{tool} 还没安装，可以先配好驱动，或到「我的 AI」安装。", { tool: TOOL_LABELS[target] ?? target })
-              : t("{tool} 还没安装，请先到「我的 AI」安装后再回来配驱动。", { tool: TOOL_LABELS[target] ?? target })}
+            {target === "workbench"
+              ? t("要在工作台使用 Claude 引擎，请先安装 Claude Code。")
+              : canConfigure
+              ? t("{tool} 还没安装。可以先选模型，也可以先去安装。", { tool: TOOL_LABELS[target] ?? target })
+              : t("{tool} 还没安装。请先去安装，再回来选模型。", { tool: TOOL_LABELS[target] ?? target })}
           </span>
           {onGoInstall && (
             <button
@@ -2674,7 +2667,7 @@ function ToolProviderList({
         const active = activeId === p.id;
         const isSel = selected === p.id;
         const rowBusy = busy === `${target}:${p.id}`;
-        const tr = testResult[p.id];
+        const tr = testResult[`${target}:${p.id}`];
         // cc-switch 式：选中即展开细节（生效行也默认展开，方便看/换模型）
         const expanded = isSel || (active && selected === null);
         // 每个工具记住自己选的模型（per-tool key）；Codex 链路默认走 codex_model（如 gpt-5.3-codex）
@@ -2730,6 +2723,7 @@ function ToolProviderList({
             <div
               role="button"
               tabIndex={0}
+              aria-expanded={expanded}
               onClick={onRow}
               onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onRow()}
               className={cn(
@@ -2751,6 +2745,9 @@ function ToolProviderList({
               <div className="min-w-0 flex-1">
                 <div className={cn("text-[13px] flex items-center gap-1.5", active ? "font-semibold text-ink-0" : "font-medium text-ink-1")}>
                   <span className="truncate">{p.name}</span>
+                  {canConfigure && !expanded && p.id !== "official" && (
+                    <span className="shrink-0 text-[11px] text-accent">{t("选模型")}</span>
+                  )}
                   {p.recommended && <span className="text-[10px] text-ink-4 shrink-0" title={t("推荐")}>★</span>}
                   {active && (
                     <span className="inline-flex items-center gap-0.5 pl-1 pr-1.5 h-[18px] rounded-full text-[9.5px] font-bold bg-success-500 text-white shrink-0">
