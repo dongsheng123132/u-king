@@ -1,8 +1,3 @@
-/**
- * 左侧边栏导航 —— 主流商务风（参考 Linear / cc-switch）。
- * 管家功能区（我的 AI / 装机向导 / Codex 专区 / AI 设置）+ 底部 OpenCodex 工作台入口
- * + 终端抽屉开关。「我的 AI」快捷启动 Dock 已删除（2026-09-06，见下方注释）。
- */
 import { useState } from "react";
 import { ArrowUpCircle, Globe, History, LayoutGrid, MessageSquare, Moon, Palette, PanelLeftClose, PanelLeftOpen, PanelTopClose, RefreshCw, Settings, SlidersHorizontal, Sun, Terminal as TerminalIcon, Wand2 } from "lucide-react";
 import { Logo } from "./Logo";
@@ -12,10 +7,6 @@ import { useI18n } from "../i18n";
 
 import type { TuiAppId } from "../opencodex/apps";
 
-// TUI 应用（claude/codex-cli/openclaw/hermes）+ 维护助手 + 终端页 + 管家页面
-// 2026-10-19 轻量维护助手批次：chat/termwb 由 maintenance 接替；create/draw/qrmerge/video/
-// advanced/usbgenie 产品线入口已摘。这些旧 id **仍留在联合类型里**，好让残留深链/route_tab
-// 能编译通过并在 App.tsx 的 LEGACY_TAB_FALLBACK 里安全回退 —— 不再挂载已删页面。
 export type TabId =
   | TuiAppId
   | "workbench"
@@ -33,7 +24,6 @@ export type TabId =
   | "guide"
   | "airuntime"
   | "localllm"
-  // ── 旧 id（只作安全回退，无导航项、无渲染分支）──
   | "chat"
   | "termwb"
   | "create"
@@ -46,17 +36,7 @@ export type TabId =
 
 type NavItem = { id: TabId; label: string; sub: string; icon: typeof Wand2 };
 
-/**
- * 侧栏高亮别名：这些 tab 已经**没有自己的侧栏项**（入口撤了或并进别的项），
- * 激活它们时高亮它们所属的那一项——否则深链跳进去后侧栏一个高亮都没有，像迷路。
- * 页面渲染分支一个没删，这里只管「谁亮」。
- *
- * 2026-10-03 收敛方案 §5 第 2 步按子步骤逐条加入，恢复某个入口时把对应行删掉即可。
- */
 const NAV_ALIAS: Partial<Record<TabId, TabId>> = {
-  // 2026-10-19：chat/termwb/create/draw/qrmerge/video 全部落「维护助手」高亮；
-  // advanced/usbgenie 落「我的 AI」。App.tsx 的 LEGACY_TAB_FALLBACK 会先把旧 id 换成
-  // 新 id，这里再兜一层（Sidebar 可能被传入未归一的 active）。
   termwb: "workbench",
   chat: "workbench",
   maintenance: "workbench",
@@ -71,8 +51,8 @@ const NAV_ALIAS: Partial<Record<TabId, TabId>> = {
   // 「我的 AI」点安装后进的流程页——它们激活时都高亮「我的 AI」(toolhub)。
   myai: "toolhub",
   setup: "toolhub",
-  // 2c：「虾盘云 · 充值」(xiapan) 并成「AI 设置 → 账号 · 充值」子 tab——旧页面渲染分支保留
-  // （深链仍可达），激活时高亮「AI 设置」。（「Token 水电表」(meter) 那一条 2026-10-04 随水电表删除。）
+  guide: "manage",
+  codex: "manage",
   xiapan: "manage",
 };
 
@@ -120,9 +100,6 @@ export function Sidebar({
   onToggleTheme?: () => void;
   /** 点底部「官网」打开官网（方便联系/找下载/充值）。 */
   onOpenSite?: () => void;
-  /** 打开公开源码仓库和 PR 创建页。 */
-  onOpenGithub?: () => void;
-  onOpenPullRequest?: () => void;
   /** 有新版可升级——侧栏常驻升级入口。因为升级横幅只在「管家页」的 StatusLine 露出，
    *  用户长期待在 U-Workspace / 终端 / TUI 页时永远看不到升级（客户实锤）。侧栏在所有页
    *  都在，把升级入口放这里保证「随时点得到」。 */

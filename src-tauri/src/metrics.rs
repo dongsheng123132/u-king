@@ -844,17 +844,6 @@ fn build_advice(models: &[ModelRow], errors: &[ErrorRow], env: &Value) -> Vec<Ad
                 action: None,
             });
         }
-        // Defender 实时防护
-        if env_bool(env, "defender_rt") == Some(true) {
-            out.push(Advice {
-                id: "defender_rt",
-                severity: "low",
-                title: "Defender 实时防护开着，装包会明显变慢".into(),
-                detail: "npm 装几万个小文件时每个都要过一次扫描。「一键优化」可以给 AI 工具目录加排除项（只加目录白名单，不关防护）。".into(),
-                evidence: "实时防护已启用".into(),
-                action: Some("defender"),
-            });
-        }
         // ★ PowerShell 5.1 —— AI 在 Windows 上最大的隐形时间黑洞
         //
         // 客户不会报「转义有问题」，他只会觉得「AI 好笨，同一条命令试三次」。
@@ -1215,6 +1204,7 @@ mod tests {
             last_msg: "系统盘空间不足".into(),
         }];
         let a = build_advice(&[], &errs, &env);
+        assert!(!a.iter().any(|item| item.id == "defender_rt" || item.action == Some("defender")));
         assert!(a.len() >= 6, "这套环境该触发多条建议，实际 {}", a.len());
         for x in &a {
             assert!(!x.evidence.trim().is_empty(), "建议 {} 没带证据", x.id);

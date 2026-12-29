@@ -242,7 +242,6 @@ export const misc: Record<string, string> = {
   "标题": "Headlines",
 
   // ── AI 优化大师：每轮 Token 底座体检与紧凑仪表盘 ──
-  "超过 {n}% 的电脑": "Ahead of {n}% of machines",
   "省 Token 空间：{n} 处": "{n} token-saving opportunity(ies)",
   "翻车隐患：{n} 项": "{n} reliability risk(s)",
   "每轮 Token 底座体检": "Per-turn Token Base Audit",

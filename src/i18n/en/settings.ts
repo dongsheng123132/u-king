@@ -1,8 +1,11 @@
 /** 英文覆盖字典 · AI 设置 / 驱动 UI（Manager + components/*）。key = 中文原文，value = English。 */
 export const settings: Record<string, string> = {
+  "试连会请求模型回复，可能计费。": "Testing requests a model reply and may incur charges.",
+  "工具状态与 Codex 路由": "Tool status and Codex routing",
+  "试连（可能计费）": "Test (may incur charges)",
+  "测试连通会向所选模型发送一次请求，可能计费。": "A connection test sends one request to the selected model. Charges may apply.",
   // ---- Manager：设置页底部技术支持行（2026-10-21 从侧栏页脚搬来）----
   "技术支持 · 报告问题": "Support · Report an issue",
-  "官网 · 充值说明": "Website · Top-up guide",
   "商用与版权说明": "Content rights & commercial terms",
   // AI 设置的分区（2026-11-21：免费额度/免费算力已随产品减法整体移除，只剩五个分区）
   "工具分配": "Tools",
@@ -39,7 +42,6 @@ export const settings: Record<string, string> = {
   "用量账单": "Usage",
   "钱花在哪了": "Where the money went",
   "高级": "Advanced",
-  "桌面 App / Codex 专区": "Desktop apps / Codex zone",
   "统一供应商库": "Shared provider library",
   "供应商只登记一次，Claude Code / Codex / ClawX / Hermes 都从这里引用。改一处，用到它的 AI 全都跟着变。":
     "Register a provider once — Claude Code, Codex, ClawX and Hermes all reference it from here. Edit it in one place and every AI using it follows.",
@@ -49,7 +51,6 @@ export const settings: Record<string, string> = {
   "已在 {n}/{total} 个工具启用:{tools}": "Enabled in {n}/{total} tools: {tools}",
 
   // 供应商库卡片：协议标签 + 一键测速（2026-09-06，对标 EchoBird 模型中心）
-  "测试速度": "Test speed",
   "测速中…": "Testing…",
   "延迟": "Latency",
   "未测试": "Not tested",
@@ -298,13 +299,6 @@ export const settings: Record<string, string> = {
   "申请 Key": "Apply for key",
   官网介绍: "Official site",
 
-  // Codex 专区入口
-  "Codex 专区": "Codex Zone",
-  "Codex 桌面版装机 · 驱动接管 · computer use 教程":
-    "Codex desktop install · provider takeover · computer use guide",
-  "进入 →": "Enter →",
-  // 「我的 AI」页顶部那张「AI 设置」入口卡（2026-08-25）
-
   // ToolProviderList
   "{tool} 还没安装，可以先配好驱动，或到「我的 AI」安装。":
     "{tool} is not installed yet — you can pre-configure its driver now, or install it in “My AI”.",
@@ -458,19 +452,11 @@ export const settings: Record<string, string> = {
   "未回读 · {f} 挡住了视线（带注释，读不了）":
     "Not verified · {f} blocks the view (has comments, cannot parse)",
 
-  // 供应商行的延迟徽标 + 全部测速（2026-08-24）。
+  // 供应商行的延迟徽标。
   // 「未测」同理不能翻成任何听起来像「没问题」的词。
   "未测": "not tested",
   "还没测过这一家": "This one has not been tested yet",
   "不通": "unreachable",
-  "全部测速": "Test all",
-  "测速中 {done}/{total}": "Testing {done}/{total}",
-  "依次让每一家真回一句话 —— 会消耗少量额度":
-    "Ask each one for a real reply, one at a time — uses a small amount of credit",
-  "没有可测的供应商 —— 先填一个 Key": "Nothing to test — enter an API key first",
-  "测速完成 —— 绿色 <200ms、黄色 <500ms、红色更慢或不通":
-    "Done — green <200ms, amber <500ms, red is slower or unreachable",
-
   "验证失败，尚未启用到任何 AI；不会扣虾盘余额": "Verification failed; no AI was changed and no Xiapan wallet credit was used",
   "已启用到 {tool}；真实请求验证成功，不使用虾盘钱包": "Enabled for {tool}; a real request succeeded and no Xiapan wallet is used",
   "国内稳定额度": "Domestic stable credit",

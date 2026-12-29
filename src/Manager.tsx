@@ -17,7 +17,6 @@ import { openRecharge } from "./lib/recharge";
 import {
   BarChart3,
   BookOpen,
-  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -47,6 +46,7 @@ import {
 } from "lucide-react";
 import { cn } from "./lib/cn";
 import { ToolIcon } from "./components/ToolIcon";
+import { CodexRouteCard } from "./components/CodexRouteCard";
 import { WalletUsage } from "./components/WalletUsage";
 import { ProviderLogo } from "./components/ProviderLogo";
 import { resolveProviderPresentation } from "./lib/providerPresentation";
@@ -413,7 +413,6 @@ function modelOptionsFor(
 }
 
 export function Manager({
-  onGoCodex,
   onGoPage,
   onDeviceKeyChange,
   onRecharge,
@@ -427,19 +426,13 @@ export function Manager({
   onRecheckUpdate,
   checkingUpdate,
 }: {
-  onGoCodex?: () => void;
-  /** 跳到某个全屏页（工具中心等）。App 那边照 tab id 渲染，这里只负责跳
-   *  （同 Codex 专区那条的手法）。 */
-  onGoPage?: (tab: string) => void;
+  onGoPage?: (tab: "toolhub" | "feedback") => void;
   onDeviceKeyChange?: (dk: DeviceKey) => void;
   onRecharge?: (url?: string) => void;
   /**
    * 「我的 AI」那份工具清单 —— 只为读**真实**安装态（`realInstalled`，见 L1788 那处
    * 「未安装」徽章）。
    *
-   * 🔴 故意只声明用得到的两个字段，**不再抄一份 `ToolInfo`**：那个类型在 App / Advanced /
-   * CodexZone 里已经各有一份本地定义（三份），再加第四份就是第四处会漂的地方（宪法 8）。
-   * 本页只关心「装没装」，结构类型足够。
    */
   tools?: { id: string; installed: boolean }[];
   /** 将已脱敏的供应商故障交给 U-Chat；页面本身不读取或转交 API Key。 */
@@ -539,12 +532,11 @@ export function Manager({
   const [busy, setBusy] = useState<string | null>(null); // provider id 正在切换/测试
   /** 每个配置目标「真正会跑什么」的回读结果。键 = target。缺键 = 还没回读过。 */
   const [effective, setEffective] = useState<Record<string, EffectiveConfig>>({});
-  const [pingingAll, setPingingAll] = useState(false);
-  const [pingProgress, setPingProgress] = useState({ done: 0, total: 0 });
   const [testResult, setTestResult] = useState<Record<string, TestResult>>({});
   /** 「统一供应商库」网格里每家的测速结果（会话内有效，不落盘）。"testing" = 正在测这一家。 */
+  // 工具分配和供应商库共用同一家在途锁，避免跨分区重复请求。
+  const testingProviders = useRef(new Set<string>());
   const [providerLatency, setProviderLatency] = useState<Record<string, TestResult | "testing">>({});
-  const [testingAllProviders, setTestingAllProviders] = useState(false);
   /** A3：测速失败时「查看原因」按供应商 id 各自展开/收起，不占额外全局状态。 */
   const [latencyErrOpen, setLatencyErrOpen] = useState<Record<string, boolean>>({});
   /** D3：toast 按语义配色/配图标 —— 不再固定绿色成功图标（失败也套绿勾会误导）。 */
@@ -1005,13 +997,14 @@ export function Manager({
   }
 
   async function testProvider(p: ProviderPreset) {
-    if (busy) return;
+    if (busy || testingProviders.current.has(p.id)) return;
     const key = resolveKey(p);
     if (!key && p.id !== "ollama") {
       setSelected(p.id);
       flash(t("请先填入 Key 再测试"), "info");
       return;
     }
+    testingProviders.current.add(p.id);
     setBusy(p.id);
     try {
       // 测当前工具实际会走的协议，不能因为供应商“也有 Anthropic 端点”就拿它替 Codex/
@@ -1032,102 +1025,37 @@ export function Manager({
     } catch (e) {
       flash(t("测试异常：{e}", { e: String(e) }), "error");
     } finally {
+      testingProviders.current.delete(p.id);
       setBusy(null);
     }
   }
 
-  /**
-   * 依次测每一家（EchoBird 的 ping-all）。
-   *
-   * 🔴 **串行，不并发。** 每一次测试都是真的让模型回一句话 —— 是**要花钱的**。
-   * 并发打过去等于让客户在一次点击里同时烧掉列表上所有家的额度，而且失败时
-   * 分不清是哪家慢还是我们把自己打限流了。串行还有个好处：结果一条条出来，
-   * 用户看到想要的那条就可以走了。
-   *
-   * 跳过没填 Key 的和「官方直连」那条 —— 它们不是「测不通」，是**没有可测的东西**，
-   * 拿它们凑一条红色结果只会让列表看起来更糟而没有增加任何信息。
-   */
-  async function pingAll() {
-    if (busy || pingingAll) return;
-    const list = providers.filter(
-      (p) => !HIDDEN_PRESETS.has(p.id) && p.id !== "official" && (!!resolveKey(p) || p.id === "ollama"),
-    );
-    if (!list.length) {
-      flash(t("没有可测的供应商 —— 先填一个 Key"), "info");
-      return;
-    }
-    setPingingAll(true);
-    setPingProgress({ done: 0, total: list.length });
-    try {
-      for (const [i, p] of list.entries()) {
-        const key = resolveKey(p) || "-";
-        const api = activeTab === "claude" && p.anthropic_base
-          ? "anthropic"
-          : activeTab === "codex"
-            ? "openai"
-            : "openai-chat";
-        const model = modelSel[`${activeTab}:${p.id}`]?.trim() || null;
-        try {
-          const r = await invoke<TestResult>("test_provider", { providerId: p.id, apiKey: key, model, api });
-          setTestResult((m) => ({ ...m, [p.id]: r }));
-        } catch (e) {
-          // 单家炸了不许中断整轮 —— 但也**不许静默跳过**：如实记一条失败，
-          // 否则那一家会停在「未测」，看起来像我们没测，而其实是测了没通。
-          setTestResult((m) => ({
-            ...m,
-            [p.id]: { ok: false, api, latency_ms: 0, reply: null, error: String(e) },
-          }));
-        }
-        setPingProgress({ done: i + 1, total: list.length });
-      }
-      flash(t("测速完成 —— 绿色 <200ms、黄色 <500ms、红色更慢或不通"));
-    } finally {
-      setPingingAll(false);
-    }
-  }
-
-  /**
-   * 「统一供应商库」卡片网格的测速 —— 跟上面 `pingAll`（工具分配 Tab，真回话、按工具算
-   * 协议）是两件事：这里测的是**这家端点本身**，跟具体挂在哪个工具无关，所以用更轻的
-   * `probe_endpoint`（对齐 CustomProviderModal 的「测试连通」），且允许并发。
-   *
-   * 🔴 延迟是本机到端点的真实往返，只在用户主动点（单卡或「测试速度」）时测 ——
-   * 不自动测：每次进页面就把全部端点打一遍，等于拿用户的 Key 去刷别人家的接口。
-   *
-   * 能测 = 有 openai_base 且拿得到 Key（probe_endpoint 只打 OpenAI 端点，纯 Anthropic
-   * 供应商测不了）；Key 解析口径跟 `resolveKey` 一致（手填 > 虾盘云内置设备 Key > 自带 api_key）。
-   */
+  // 仅应用户操作测试一家供应商。端点试连也会请求模型回复。
   const canProbeProvider = (p: ProviderPreset) => !!p.openai_base?.trim();
 
   const probeProviderLatency = useCallback(
     async (p: ProviderPreset) => {
-      if (!canProbeProvider(p)) return;
+      if (!canProbeProvider(p) || testingProviders.current.has(p.id)) return;
       const key = resolveKey(p);
-      if (!key) return;
-      setProviderLatency((m) => ({ ...m, [p.id]: "testing" }));
-      const r = await invoke<TestResult>("probe_endpoint", {
-        baseUrl: p.openai_base.trim(),
-        apiKey: key,
-        model: p.model.trim(),
-      }).catch((e) => ({ ok: false, api: "openai", latency_ms: 0, reply: null, error: String(e) }) as TestResult);
-      setProviderLatency((m) => ({ ...m, [p.id]: r }));
+      if (!key && p.id !== "ollama") return;
+      testingProviders.current.add(p.id);
+      setProviderLatency(m => ({ ...m, [p.id]: "testing" }));
+      try {
+        const r = await invoke<TestResult>("probe_endpoint", {
+          baseUrl: p.openai_base.trim(),
+          apiKey: key,
+          model: p.model.trim(),
+        });
+        setProviderLatency(m => ({ ...m, [p.id]: r }));
+      } catch (e) {
+        const error = { ok: false, api: "openai", latency_ms: 0, reply: null, error: String(e) };
+        setProviderLatency(m => ({ ...m, [p.id]: error }));
+      } finally {
+        testingProviders.current.delete(p.id);
+      }
     },
     [resolveKey],
   );
-
-  async function testAllProviderLatency() {
-    if (testingAllProviders) return;
-    const list = [...providers, ...addable.filter((a) => !providers.some((p) => p.id === a.id))]
-      .filter((p) => p.id !== "official")
-      .filter((p) => canProbeProvider(p) && !!resolveKey(p));
-    if (!list.length) return;
-    setTestingAllProviders(true);
-    try {
-      await Promise.allSettled(list.map((p) => probeProviderLatency(p)));
-    } finally {
-      setTestingAllProviders(false);
-    }
-  }
 
   /**
    * A3：延迟单元格的 6 态渲染，「统一供应商库」网格卡和顶部官方渠道模块共用同一份，
@@ -1144,7 +1072,7 @@ export function Manager({
       return <span className="text-ink-5">—</span>;
     }
     const key = resolveKey(p);
-    if (!key) {
+    if (!key && p.id !== "ollama") {
       return <span className="text-ink-3">{t("待填密钥")}</span>;
     }
     const state = providerLatency[p.id];
@@ -1155,10 +1083,10 @@ export function Manager({
       return (
         <button
           onClick={() => void probeProviderLatency(p)}
-          disabled={testingAllProviders}
+          title={t("试连会请求模型回复，可能计费。")}
           className="text-ink-3 hover:text-accent underline decoration-dotted underline-offset-2 disabled:opacity-50"
         >
-          {t("未测试")}
+          {t("试连（可能计费）")}
         </button>
       );
     }
@@ -1166,7 +1094,7 @@ export function Manager({
       return (
         <button
           onClick={() => void probeProviderLatency(p)}
-          disabled={testingAllProviders}
+          title={t("试连会请求模型回复，可能计费。")}
           className="font-mono text-success-400 hover:opacity-80 disabled:opacity-50"
         >
           {t("{ms} ms · 重测", { ms: state.latency_ms })}
@@ -1179,7 +1107,7 @@ export function Manager({
         <span className="inline-flex items-center gap-1.5">
           <button
             onClick={() => void probeProviderLatency(p)}
-            disabled={testingAllProviders}
+            title={t("试连会请求模型回复，可能计费。")}
             className="text-danger-400 hover:opacity-80 disabled:opacity-50"
           >
             {t("测试失败 · 重测")}
@@ -1572,7 +1500,7 @@ export function Manager({
           ["providers", t("供应商库"), t("增删改各家 API，所有 AI 共用一份"), KeyRound],
           ["account", t("账号 · 充值"), t("余额 · 充值 · 内置 Key · 一键配好"), Wallet],
           ["usage", t("用量账单"), t("钱花在哪了"), BarChart3],
-          ["advanced", t("高级"), onGoCodex ? t("桌面 App / Codex 专区") : t("工具状态"), Settings],
+          ["advanced", t("高级"), t("工具状态与 Codex 路由"), Settings],
         ] as const).map(([id, label, hint, Icon]) => (
           <button
             key={id}
@@ -1971,23 +1899,7 @@ export function Manager({
           </p>
         )}
 
-        {/* ★ 全部测速（2026-08-24）。以前只有每行 hover 出来的单条「测试连通」——
-            要比较六七家谁快，得一条条 hover→点→等→记，实际上没人会做。
-            EchoBird 的 ping-all 是把「哪家能用、哪家快」从一次调查变成一次点击。
-            🔴 串行不并行：这些请求真的会花钱（每次让模型回一句话），
-            并发打过去只会让客户在不知情的情况下同时烧七家的额度；串行还能中途看结果。 */}
-        <div className="flex items-center justify-end mb-1.5">
-          <button
-            onClick={pingAll}
-            disabled={!!busy || pingingAll}
-            className="inline-flex items-center gap-1 text-[11px] text-ink-3 hover:text-ink-1 disabled:opacity-40 rounded-md px-2 h-7 hover:bg-white/[0.05]"
-            title={t("依次让每一家真回一句话 —— 会消耗少量额度")}
-          >
-            {pingingAll ? <Loader2 size={12} className="animate-spin" /> : <Plug size={12} />}
-            {pingingAll ? t("测速中 {done}/{total}", { done: pingProgress.done, total: pingProgress.total }) : t("全部测速")}
-          </button>
-        </div>
-
+        <p className="mb-2 text-[11px] text-ink-3">{t("测试连通会向所选模型发送一次请求，可能计费。")}</p>
         <ToolProviderList
           target={activeTab}
           driver={driver}
@@ -2358,16 +2270,6 @@ export function Manager({
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              {/* 次级按钮 —— 视觉上不抢右边「添加供应商」这颗主按钮。并发探测网格里
-                  「能测」的每一家（见 testAllProviderLatency 上的注释：只在这里点了才测）。 */}
-              <button
-                onClick={() => void testAllProviderLatency()}
-                disabled={testingAllProviders}
-                className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg border border-white/[0.12] text-ink-2 text-[12px] font-medium hover:bg-white/[0.06] disabled:opacity-50 transition-colors"
-              >
-                {testingAllProviders ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-                {testingAllProviders ? t("测速中…") : t("测试速度")}
-              </button>
               <button
                 onClick={() => openNewCustomProvider()}
                 className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-accent text-white text-[12px] font-semibold hover:bg-accent-600 shadow-sm shrink-0"
@@ -2478,16 +2380,11 @@ export function Manager({
         );
       })()}
 
-      {/* 高级 —— 桌面 App 状态 / Codex 专区，都是低频。「用自己的 Key」那块网格
-          已在 P3a 合并进「工具分配」Tab 的画廊（见上面 2026-08-22 删的注释），
-          这里的文案别再指着一个已经搬走的东西。
-          同「用量账单」：自己占一个分区后 `open` 常开，不再让人多点一下。 */}
       {settingsTab === "advanced" && (
       <details open className="group rounded-card border border-white/[0.08] bg-bg-1/70 shadow-card overflow-hidden">
         <summary className="flex items-center gap-2 px-4 py-3 cursor-pointer select-none list-none text-[13px] font-medium text-ink-1 hover:bg-white/[0.02]">
           <Settings size={14} className="text-accent" />
           {t("更多设置")}
-          <span className="text-[10.5px] text-ink-4 font-normal">{onGoCodex ? t("桌面 App · Codex 专区") : t("工具状态")}</span>
           <ChevronDown size={15} className="ml-auto text-ink-4 transition-transform group-open:rotate-180" />
         </summary>
         <div className="px-4 pb-4 pt-1 space-y-5">
@@ -2530,6 +2427,7 @@ export function Manager({
                   onClick={() => {
                     // ClawX：设置页里就能切（上方 Tab），别再把人送去教程页绕路
                     if (app.goTab) {
+                      setSettingsTab("tools");
                       setActiveTab(app.goTab);
                       setSelected(null);
                       window.scrollTo({ top: 0, behavior: "smooth" });
@@ -2545,30 +2443,10 @@ export function Manager({
         </section>
       )}
 
-      {/* 🔴 2026-08-22 删：「用自己的 Key？各模型官网与申请地址」这个独立网格（P3a）——
-          它和「工具分配」Tab 里「已移除可加回」的 chips 是两套并列的添加入口，观感混乱
-          （客户原话「右侧支持的还不够多、不够全」，而这里点了并不会真的把供应商加进列表，
-          只给「申请 Key」/官网链接，添加还得回上面手动开弹窗选模板）。已合并成一个画廊，
-          见 `settingsTab === "tools"` 里 `PROVIDER_TEMPLATES.filter(...)` 那块，点「+」
-          就是 `openAddTemplate`——直接带着预填字段开弹窗，不用来回跳两个地方。 */}
-
-      {/* Codex 专区入口（专区已并入 AI 设置，这里给个入口） */}
-      {onGoCodex && (
-        <section
-          onClick={onGoCodex}
-          className="flex items-center gap-3 rounded-card border border-white/[0.08] bg-bg-1/60 px-4 py-3.5 cursor-pointer hover:border-white/[0.14] hover:bg-white/[0.02] transition-colors shadow-sm"
-        >
-          <span className="grid place-items-center w-10 h-10 rounded-xl bg-accent/[0.12] shrink-0">
-            <Bot size={18} className="text-accent" />
-          </span>
-          <div className="flex-1 min-w-0">
-            <div className="text-[13px] font-semibold text-ink-0">{t("Codex 专区")}</div>
-            <div className="text-[11px] text-ink-3">{t("Codex 桌面版装机 · 驱动接管 · computer use 教程")}</div>
-          </div>
-          <span className="text-[12px] font-medium text-accent shrink-0">{t("进入 →")}</span>
-        </section>
-      )}
-
+          <CodexRouteCard
+            installed={!!tools?.some(tool => (tool.id === "codex-app" || tool.id === "codex") && tool.installed)}
+            onChanged={() => { void refresh(); void refreshEffective("codex"); }}
+          />
         </div>
       </details>
       )}
@@ -2650,10 +2528,6 @@ export function Manager({
         <span className="text-ink-4">·</span>
         <button onClick={() => onGoPage?.("feedback")} className="inline-flex items-center gap-1.5 hover:text-ink-0 transition-colors">
           <LifeBuoy size={13} /> {t("技术支持 · 报告问题")}
-        </button>
-        <span className="text-ink-4">·</span>
-        <button onClick={() => onGoPage?.("guide")} className="hover:text-ink-0 transition-colors">
-          {t("官网 · 充值说明")}
         </button>
         <span className="text-ink-4">·</span>
         <button
@@ -3000,7 +2874,8 @@ function ToolProviderList({
                       onTest(p);
                     }}
                     disabled={rowBusy}
-                    title={t("测试连通")}
+                    title={t("试连会请求模型回复，可能计费。")}
+                    aria-label={t("测试连通")}
                     className="grid place-items-center w-8 h-8 rounded-md text-ink-4 hover:text-ink-1 hover:bg-white/[0.06] disabled:opacity-40"
                   >
                     {rowBusy ? <Loader2 size={13} className="animate-spin" /> : <Plug size={12} />}

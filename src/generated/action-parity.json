@@ -1848,10 +1848,6 @@
     {
       "bindings": [
         {
-          "surface": "desktop",
-          "target": "tauri:command/action_run"
-        },
-        {
           "surface": "cli",
           "target": "cli:action run runtime.localllm.inspect --json --no-input"
         },
@@ -1940,10 +1936,6 @@
     {
       "bindings": [
         {
-          "surface": "desktop",
-          "target": "tauri:command/action_run"
-        },
-        {
           "surface": "cli",
           "target": "cli:action run runtime.localllm.download --json --no-input"
         },
@@ -2005,10 +1997,6 @@
     },
     {
       "bindings": [
-        {
-          "surface": "desktop",
-          "target": "tauri:command/action_run"
-        },
         {
           "surface": "cli",
           "target": "cli:action run runtime.localllm.start --json --no-input"
@@ -2095,10 +2083,6 @@
     {
       "bindings": [
         {
-          "surface": "desktop",
-          "target": "tauri:command/action_run"
-        },
-        {
           "surface": "cli",
           "target": "cli:action run runtime.localllm.stop --json --no-input"
         },
@@ -2155,10 +2139,6 @@
     },
     {
       "bindings": [
-        {
-          "surface": "desktop",
-          "target": "tauri:command/action_run"
-        },
         {
           "surface": "cli",
           "target": "cli:action run runtime.localllm.install --json --no-input"
@@ -2225,10 +2205,6 @@
     },
     {
       "bindings": [
-        {
-          "surface": "desktop",
-          "target": "tauri:command/action_run"
-        },
         {
           "surface": "cli",
           "target": "cli:action run runtime.localllm.model_add --json --no-input"

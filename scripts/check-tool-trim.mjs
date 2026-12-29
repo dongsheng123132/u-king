@@ -1,0 +1,213 @@
+// Run after pnpm build. Only serve local assets. All desktop calls are intercepted.
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { readdirSync } from "node:fs";
+const { chromium } = createRequire(import.meta.url)("playwright");
+const dist = path.resolve("dist");
+const chunks = readdirSync(path.join(dist, "assets"));
+assert(!chunks.some(name => /^(DemoUninstaller|LocalLLM|CodexZone|MaintenanceAssistant)-/.test(name)));
+const browser = await chromium.launch({ channel: process.env.UKING_TEST_CHANNEL });
+const errors = [];
+
+async function fixture(platform, installed, existingRoute = false) {
+  const page = await browser.newPage({ viewport: { width: 1000, height: 730 }, serviceWorkers: "block" });
+  page.setDefaultTimeout(6000);
+  page.on("pageerror", e => errors.push(e.message));
+  await page.route("**/*", route => {
+    const u = new URL(route.request().url());
+    const file = path.resolve(dist, "." + (u.pathname === "/" ? "/index.html" : decodeURIComponent(u.pathname)));
+    if (u.origin !== "https://fixture.invalid" || !file.startsWith(dist + path.sep)) return route.abort();
+    return route.fulfill({ path: file });
+  });
+  await page.addInitScript(({ platform, installed, existingRoute }) => {
+    localStorage.setItem("uking.lang", "zh");
+    const writes = window.writes = [];
+    const no = { found: false };
+    let fixed = false;
+    let proxy = { on_proxy: existingRoute, running: existingRoute, direct: existingRoute, model: "demo" };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+    window.__TAURI_INTERNALS__ = {
+      convertFileSrc: p => p, plugins: {}, transformCallback: () => 1,
+      metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
+      invoke: async (cmd, args) => {
+        switch (cmd) {
+          case "upsert_task": return args.task;
+          case "get_env": return { platform, installed: true, home_dir: "/fixture" };
+          case "list_tools": return ["codex", "uu-remote"].map(id => ({
+            id, name: id, installed, config_target: id === "codex" ? "codex" : null, kind: "standalone",
+            launch_cmd: id === "codex" ? id : "", launch_app: id === "codex" ? "" : id,
+            launch_mode: id === "codex" ? "route_tab" : "gui_app", action: "install", target: id,
+          }));
+          case "get_driver_status": return { active: {}, state_version: "demo" };
+          case "get_device_key": throw Error("offline");
+          case "get_setup_state": return { next_step: "install_tool", hint: "unrelated-install-prompt" };
+          case "detect_stack": return { git:no, npm:no, node:no, codex:no, claude:no };
+          case "agent_launch_probe": return [];
+          case "fetch_optimize_advice": throw Error("offline");
+          case "airuntime_doctor": return JSON.stringify({
+            tool: platform === "windows" ? "ukrt" : "macopt", version: "demo", score: 76,
+            checks: [{ id: "git", name: "Git demo", detail: "demo", status: fixed ? "pass" : "warn" }],
+          });
+          case "metrics_report": return {
+            days:30, events:1, models:[], errors:[], daily:[], notes:[], compare:null,
+            advice:[{ id:"git_missing", severity:"high", title:"Demo advice", detail:"read only", evidence:"demo", action:"fix" }],
+          };
+          case "plugin:dialog|message": return window.approve ? "Ok" : "Cancel";
+          case "airuntime_run": writes.push(args.action); fixed = args.action !== "undo"; return "demo";
+          case "optimize_env": writes.push(cmd); return { node:"ok", git:"ok", pwsh:"skip", command_guard:"skip" };
+          case "list_providers": return ["one","two"].map(id => ({
+            id, name:id, openai_base:"https://example.invalid", model:id, api_key:"demo", anthropic_base:"",
+          }));
+          case "test_provider": case "probe_endpoint":
+            writes.push([cmd, args.providerId || args.model]); return { ok:true, reply:"demo", latency_ms:10 };
+          case "codex_proxy_status": return window.lostStatus ? null : proxy;
+          case "codex_proxy_start":
+            writes.push([cmd, args.route.kind]);
+            proxy = { on_proxy:true, running:true, direct:args.route.kind === "xiapan", model:args.route.model };
+            return proxy;
+          case "codex_proxy_stop": writes.push(cmd); proxy = { on_proxy:false }; return proxy;
+          case "action_parity_call":
+            if (args.request.action_id === "runtime.tool.launch") {
+              window.routeCalls = (window.routeCalls || 0) + 1;
+              return {ok:true, result:{next:"route_tab", route:window.route}};
+            }
+            if (args.request.confirmed) writes.push(args.request.action_id);
+            return {ok:false};
+          case "action_run": return {ok:true, data:{handoffs:[]}};
+          case "uu_remote_status": return { installed:false, can_auto_install:true };
+          case "report_bug": writes.push("error"); return;
+          default:
+            if (/^(airuntime_report_score|install_|localllm_|apply_|.*_send$)/.test(cmd)) writes.push(cmd);
+            if (cmd.startsWith("plugin:event|")) return 1;
+            if (cmd.startsWith("list_") || cmd === "chat_archived_list") return [];
+            return null;
+        }
+      },
+    };
+  }, { platform, installed, existingRoute });
+  await page.goto("https://fixture.invalid/");
+  await page.getByTestId("toolhub-tile").first().waitFor();
+  return page;
+}
+const nav = (page, name) => page.locator("nav").getByText(name, {exact:true}).click();
+const writes = page => page.evaluate(() => window.writes);
+const button = (root, name) => root.getByRole("button", {name, exact:true});
+const approve = page => page.evaluate(() => { window.approve = true; });
+const capture = async (page, name) => {
+  if (process.env.UKING_PREVIEW) await page.screenshot({path:path.join(process.env.UKING_PREVIEW, name + ".png")});
+};
+
+try {
+  for (const platform of ["macos", "windows"]) {
+    const p = await fixture(platform, false);
+    assert.equal(await p.locator('[data-tool-id="uu-remote"]').count(), 0);
+    await nav(p, "AI 优化大师");
+    await p.getByText("Demo advice").waitFor();
+    await p.getByText("Git demo", {exact:true}).waitFor();
+    assert.doesNotMatch(await p.locator("body").innerText(), /战斗力|超过.*电脑|去修复|白名单|unrelated-install-prompt/);
+    await capture(p, "optimizer-" + platform);
+    await button(p, "一键优化").click();
+    assert.deepEqual(await writes(p), []);
+    await approve(p);
+    await button(p, "一键优化").click();
+    await button(p, "未发现待优化项").waitFor();
+    await p.evaluate(() => { window.approve = false; });
+    await button(p, "一键复原").click();
+    assert.deepEqual(await writes(p), ["fix", "optimize", "optimize_env"]);
+    await approve(p);
+    await button(p, "一键复原").click();
+    await button(p, "一键优化").waitFor();
+    assert.deepEqual(await writes(p), ["fix", "optimize", "optimize_env", "undo"]);
+    await nav(p, "AI 设置");
+    await p.evaluate(() => { window.lostStatus = true; });
+    await p.getByTestId("manager-subtab-advanced").click();
+    await p.getByText("工具状态", {exact:true}).waitFor();
+    assert.equal(await p.getByTestId("codex-route").count(), 0);
+    await button(p, "技术支持 · 报告问题").click();
+    await p.getByText("远程协助（需要时再开）", {exact:true}).click();
+    await p.getByText(/帮我下载安装/).click();
+    assert.equal((await writes(p)).at(-1), "install_uu_remote");
+    await p.close();
+    console.log("PASS offline diagnostics, cancel, optimize, undo and support", platform);
+  }
+
+  const previous = await fixture("windows", false, true);
+  await nav(previous, "AI 设置");
+  await previous.getByTestId("manager-subtab-advanced").click();
+  const stale = previous.getByTestId("codex-route");
+  await button(stale, "关闭路由并恢复配置").waitFor();
+  assert.equal(await button(stale, "自定义端点").count(), 0);
+  await approve(previous);
+  await button(stale, "关闭路由并恢复配置").click();
+  await stale.getByText("未启用").waitFor();
+  assert.deepEqual(await writes(previous), ["codex_proxy_stop"]);
+  await previous.close();
+  console.log("PASS restore an existing route after Codex was removed");
+
+  const p = await fixture("windows", true);
+  await p.locator('[data-tool-id="uu-remote"]').first().waitFor();
+  async function deepLink(route) {
+    await nav(p, "我的 AI");
+    await p.evaluate(id => { window.route = id; window.routeCalls = 0; }, route);
+    await p.locator('[data-testid="toolhub-tile"][data-tool-id="codex"]').dblclick();
+    await p.waitForFunction(() => window.routeCalls === 1);
+  }
+  for (const id of ["guide", "xiapan"]) {
+    await deepLink(id);
+    await p.getByText("充值后怎么用", {exact:true}).waitFor();
+    assert.equal(await p.getByText("官网 · 充值说明", {exact:true}).count(), 0);
+  }
+  await deepLink("localllm");
+  await button(p, "测试连通").first().waitFor();
+  assert.equal(await button(p, "全部测速").count(), 0);
+  assert.deepEqual(await writes(p), []);
+  await button(p, "测试连通").first().evaluate(el => { el.click(); el.click(); });
+  await p.getByTestId("manager-subtab-providers").click();
+  await button(p, "试连（可能计费）").first().evaluate(el => { el.click(); el.click(); });
+  assert.equal(await button(p, "测试速度").count(), 0);
+  assert.deepEqual(await writes(p), [["test_provider","one"],["probe_endpoint","one"]]);
+
+  await deepLink("codex");
+  const card = p.getByTestId("codex-route");
+  await button(card, "虾盘云直连").click();
+  assert.equal((await writes(p)).length, 2);
+  await approve(p);
+  await button(card, "虾盘云直连").click();
+  await button(card, "关闭路由并恢复配置").waitFor();
+  await button(card, "自定义端点").click();
+  await card.getByLabel("Base URL").fill("https://example.invalid/v1");
+  await card.getByLabel("模型名").fill("demo-model");
+  await button(card, "接入自定义端点").click();
+  assert.equal((await writes(p)).length, 3, "missing custom key must not fall back to the wallet");
+  await card.getByLabel("API Key").fill("demo");
+  await button(card, "接入自定义端点").click();
+  await card.getByText(/本地代理 · demo-model/).waitFor();
+  await capture(p, "routing");
+  await button(card, "关闭路由并恢复配置").click();
+  await card.getByText("未启用").waitFor();
+  await p.evaluate(() => { window.lostStatus = true; });
+  await deepLink("codex");
+  await card.getByText("无法读取路由状态").waitFor();
+  assert(await button(card, "虾盘云直连").isDisabled());
+  await p.evaluate(() => { window.lostStatus = false; });
+  await button(card, "重试").click();
+  await card.getByText("未启用").waitFor();
+  for (const id of ["setup", "missing-page"]) {
+    await deepLink(id);
+    await p.getByTestId("toolhub-go-doctor").waitFor();
+    assert.doesNotMatch(await p.locator("body").innerText(), /安装与配置|AI 工具市场/);
+  }
+  for (const id of ["music", "video"]) {
+    await deepLink(id);
+    const intro = p.locator('[data-testid="creation-intro"]:visible');
+    await intro.filter({ hasText: id === "music" ? "做歌曲" : "做视频" }).waitFor();
+    assert.equal(await intro.count(), 1);
+    console.log("PASS legacy skill link", id);
+  }
+  assert.deepEqual((await writes(p)).slice(2), [["codex_proxy_start","xiapan"],["codex_proxy_start","custom"],"codex_proxy_stop"]);
+  assert.deepEqual(errors, []);
+  console.log("PASS legacy routes, single-provider tests, proxy controls and install scope");
+} finally {
+  await browser.close();
+}

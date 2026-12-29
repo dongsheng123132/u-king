@@ -859,9 +859,7 @@ async fn airuntime_run(action: String) -> Result<String, String> {
         .to_string())
 }
 
-/// 「AI 加速」板块：以管理员跑一次 `ukrt fix`——开 longpaths + devmode 这两个 HKLM 项，是「到 100 分」
-/// 绕不开的一步（非管理员改不了 HKLM）。Windows 弹一次 UAC 复用 journal 可回滚；macOS 无 HKLM 概念、
-/// 一键优化本就免管理员，直接跑 optimize 兜住语义。跑完前端重新 doctor 看新分。
+/// Windows 系统级修复需要 UAC 确认。
 #[tauri::command]
 async fn airuntime_fix_elevated() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(|| {
@@ -884,15 +882,6 @@ async fn airuntime_fix_elevated() -> Result<String, String> {
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-/// 「AI 加速」板块：匿名上报分数拿百分位（仅 score+version+os，无设备指纹）。best-effort。
-#[tauri::command]
-async fn airuntime_report_score(score: u32, version: String) -> Option<i64> {
-    tauri::async_runtime::spawn_blocking(move || airuntime::report_score(score, &version))
-        .await
-        .ok()
-        .flatten()
 }
 
 // ============================================================
@@ -8982,7 +8971,6 @@ pub fn run() {
             agent_launch_probe,
             airuntime_run,
             airuntime_fix_elevated,
-            airuntime_report_score,
             optimize_env,
             // 数据基台：本地报告 / 环境指纹 / 手动快照 / 上传同意（默认关）
             metrics_report,

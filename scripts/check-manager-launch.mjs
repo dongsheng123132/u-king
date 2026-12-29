@@ -21,7 +21,7 @@ const tools = [
   { id: 'harness-doctor', name: 'Harness Doctor', installed: true, launch_cmd: 'harness-doctor --target all --no-ports', launch_app: '', config_target: null, kind: 'utility' },
   { id: 'cline', name: 'Cline CLI', installed: true, launch_cmd: 'cline', launch_app: '', config_target: null, kind: 'standalone' },
   ...['codex', 'pi', 'antigravity-cli'].map(id => ({ id, name: id, installed: false, launch_cmd: id, launch_app: '', config_target: null, kind: 'standalone' })),
-  ...['codex-app', 'workbuddy'].map(id => ({ id, name: id, installed: true, launch_cmd: '', launch_app: id, config_target: null, kind: 'standalone' })),
+  ...['codex-app', 'workbuddy', 'uu-remote'].map(id => ({ id, name: id, installed: true, launch_cmd: '', launch_app: id, config_target: null, kind: 'standalone' })),
   ...['clawx'].map(id => ({ id, name: id, installed: false, launch_cmd: '', launch_app: id, config_target: null, kind: 'standalone' })),
 ].map(t => ({ action: 'install', target: '', ...t, launch_mode: t.launch_app ? 'gui_app' : 'embedded_pty', hidden: false, summary: t.name }));
 const browser = await chromium.launch({ channel: process.env.UKING_TEST_CHANNEL });
@@ -96,12 +96,8 @@ try {
   for (const id of ['qwen-code', 'crush', 'gemini-cli', 'grok-build', 'harness-doctor', 'cline']) {
     await tile(id).waitFor({ state: 'visible' });
   }
-  // 收敛第 1 步（bd6d84231）起「可安装」区分成 推荐 / 更多 AI 工具 / 日常软件，后两组默认折叠：
-  // 先展开，下面才点得到那些瓷砖（进多选后会平铺，但图标检查在多选之前）。
-  for (const group of ['toolhub-group-more', 'toolhub-group-daily']) {
-    const toggle = page.getByTestId(group);
-    if (await toggle.count()) await toggle.click();
-  }
+  await page.getByTestId('toolhub-group-more').click();
+  assert.equal(await page.getByTestId('toolhub-group-daily').count(), 0);
   assert.equal(await tile('clawx').count(), 0, 'ClawX must stay out of new installs');
   for (const id of ['kimi-code', 'mimo-code', 'codebuddy-code', 'qoder-cn']) {
     const icon = tile(id).locator('[data-icon-source="brand"] img');
@@ -123,7 +119,7 @@ try {
   await page.getByRole('button', { name: '在这里打开', exact: true }).click();
   await page.waitForFunction(() => window.testCalls.some(c => c.cmd === 'term_open_external'));
   assert.deepEqual(await page.evaluate(() => window.testCalls.find(c => c.cmd === 'term_open_external').args), { cwd: folder, cmd: 'hermes' });
-  for (const id of ['claude-app', 'codex-app', 'workbuddy']) {
+  for (const id of ['claude-app', 'codex-app', 'workbuddy', 'uu-remote']) {
     await tile(id).dblclick();
     await page.waitForFunction(tool => window.testCalls.some(c => c.cmd === 'action_parity_call' && c.args.request.action_id === 'runtime.tool.launch' && c.args.request.input.tool_id === tool), id);
     assert.equal(await page.getByTestId('launch-folder-dialog').count(), 0, id + ' should launch directly');

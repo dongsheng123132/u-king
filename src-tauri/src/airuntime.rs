@@ -103,37 +103,6 @@ pub fn run_fix_elevated() -> Result<String, String> {
     Err("提权修复仅 Windows 需要；macOS 的一键优化无需管理员。".into())
 }
 
-/// 匿名上报 AI 战斗力分数 → 拿服务端真实百分位（「超过全国 X%」）。
-/// 隐私铁律：**只发 score + version + os，绝不含设备指纹 / Key / 路径**。
-/// 走系统 curl.exe（Win10+ 内置），2s 超时，失败静默返回 None（前端回退本地表）。
-/// 端点走国内可达域 u-claw.org.cn（对齐 SNI 阻断结论）。
-pub fn report_score(score: u32, version: &str) -> Option<i64> {
-    let body = format!("{{\"score\":{},\"version\":\"{}\",\"os\":\"windows\"}}", score, version.replace('"', ""));
-    let mut cmd = Command::new("curl.exe");
-    cmd.args([
-        "-s",
-        "--max-time",
-        "2",
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "-d",
-        &body,
-        "https://u-claw.org.cn/uking/score",
-    ]);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output().ok()?;
-    let s = String::from_utf8_lossy(&out.stdout);
-    // 极简解析（不引 serde）：找 "percentile": <数字>
-    let key = "\"percentile\"";
-    let i = s.find(key)? + key.len();
-    let rest = s[i..].trim_start_matches([':', ' ']);
-    let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    num.parse::<i64>().ok()
-}
-
 /// 与 installer/term 完全一致的 PATH：把便携 Node/Git/Python、`%APPDATA%\npm`、`~/bin` 等前置，
 /// 让 ukrt 的 `where codex/claude` 与 U-King 主程序检测**同一口径**。否则 ukrt 只吃 U-King 进程继承的
 /// PATH——客户明明用装机向导装了 codex（落 `%APPDATA%\npm\codex.cmd` 或便携 node 目录），ukrt 却报「未安装」

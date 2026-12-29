@@ -1,6 +1,7 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import pkg from "./package.json";
+import demoConfig from "./scripts/tauri.demo.json";
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
@@ -18,6 +19,8 @@ export default defineConfig(async () => ({
     },
   ],
   base: "./",
+  // @ts-expect-error process is a nodejs global
+  build: { outDir: process.env.VITE_UKING_DEMO_UNINSTALLER === "1" ? `src-tauri/${demoConfig.build.frontendDist}` : "dist" },
   // __APP_VERSION__：给 vendored 的 opencodex 组件（SessionList 页脚版本号）用，取 package.json 版本
   define: { __APP_VERSION__: JSON.stringify(pkg.version) },
   clearScreen: false,

@@ -387,15 +387,7 @@ export const app: Record<string, string> = {
   // 首页最底的实验室折叠区（2026-07-27 做减法）
   "一键安装": "One-click install",
 
-  // ---- ToolMarket ----
-  "AI 工具市场": "AI Tool Market",
-  "按需安装，装好点「打开」即可用。": "Install what you need; once installed, click \"Open\" to use it.",
-  "可一键安装": "One-click install",
-  "官网指引": "Official site",
-  "重新安装 / 更新": "Reinstall / Update",
-  "已安装（从应用列表打开）": "Installed (open from app list)",
-  "了解 / 安装": "Learn more / Install",
-
+  "请使用演示卸载工具专用构建。": "Use the dedicated demo uninstaller build.",
   // 「下载的绿色版点了没反应」= 单实例交棒，静默才是 bug（2026-08-18 客户反馈）
   "U-King 本来就开着（在托盘里），已经帮你切回来了。":
     "U-King was already running (in the tray) — switched you back to it.",

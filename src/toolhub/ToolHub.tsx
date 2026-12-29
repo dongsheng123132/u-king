@@ -16,10 +16,7 @@
  * 让第二下 click/dblclick 落在挪位后新出现的别的按钮上"（复审 medium：确认属实的竞态，
  * 曾经拿分体按钮"体检修复"这类次要按钮举例）。已装/可装两个网格共享
  * 「同一时刻只展开一个」——因为一个工具只可能在其中一个网格里。
- * 2026-10-03（收敛方案 §3.2）：「可安装」区在「分类 = 全部」且非多选时再切成三组
- * （推荐 / 更多 AI 工具 / 日常软件，后两组默认折叠，名单见 App.tsx `RECOMMENDED_TOOLS` /
- * `DAILY_APPS`）。三组互斥，所以上面那句「一个工具只在一个网格里」仍然成立；选了分类标签
- * 或进了多选就退回单个平铺网格，什么都不藏。
+ * 推荐与更多工具分组互斥。选择分类或多选时合为同一个网格。
  * 详情条的水平位置和插入点都是算出来的，不是猜的：`TileGrid` 用 `ResizeObserver` 量自己的
  * 容器宽度换算每行能摆几列，据此定位「该在第几个瓷砖后面插详情条」以及「小三角该落在哪个
  * 横坐标」——视口一变、换行了，这两个数字跟着重算，详情条永远贴着被点的那块瓷砖。
@@ -60,7 +57,6 @@ import {
 } from "lucide-react";
 import {
   RECOMMENDED_TOOLS,
-  DAILY_APPS,
   toolTargets,
   currentModelFor,
   configurationLabelFor,
@@ -115,8 +111,6 @@ const CATS: { id: Category; label: string }[] = [
   { id: "agent", label: "智能体" },
 ];
 
-/** 「可安装」区折叠组标题按钮的样式（「更多 AI 工具」「日常软件」共用一份，别各写一遍）。
- *  字号跟推荐组的小标题（`h3`）对齐，hover 提亮、键盘焦点环同瓷砖。 */
 const GROUP_TOGGLE_CLASS =
   "inline-flex items-center gap-1 rounded text-[12px] font-medium text-ink-2 hover:text-ink-0 " +
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60";
@@ -221,7 +215,7 @@ export function ToolHub({
    * 🔴 **只接得住这一页自己能观测到的失败**：`onLaunch`/`onOpen`（=App.tsx 的
    * `launchTool`/`openTool`）都是 fire-and-forget，内部失败自己 `flash` 掉，不会把
    * rejection 抛回这里——想让「装/启动失败」也点得出这个链接，得先把那两个函数的
-   * 签名改成能报成功/失败（它们还被「装机 · 体检」`ToolMarket` 等好几处复用），
+   * 签名改成能报成功/失败（它们还被其他入口复用），
    * 那是比这次改动大一圈的事，先如实说明，不在这里悄悄扩大范围。
    * 目前这条链接接的是每个详情条自己 try/catch 得到的那次失败：换模型驱动时
    * `apply_provider` 报错。
@@ -259,23 +253,16 @@ export function ToolHub({
   // App 接收工具清单时已过滤隐藏项和停用的新装入口。
   const installed = useMemo(() => tools.filter(t => t.installed), [tools]);
   const installableAll = useMemo(() => tools.filter(t => !t.installed), [tools]);
-  // 「可安装」区三组（2026-10-03 收敛方案 §3.2）：推荐 / 更多 AI 工具 / 日常软件。
-  // 三组由 `installableAll` 一次性切开、互斥——优先级 推荐 > 日常软件 > 其余，所以一个工具
-  // 只会出现在一个网格里（`detailIdFor` 的 DOM id 才不会撞，`selectedId` 也只会在一处展开）。
   // 推荐组按 `RECOMMENDED_TOOLS` 的名单顺序（不是后端目录顺序），且只列未装的——全装完整组消失。
   const installableGroups = useMemo(() => {
     const recommended = RECOMMENDED_TOOLS
       .map((id) => installableAll.find((t) => t.id === id))
       .filter((t): t is ToolInfo => !!t);
     const recommendedIds = new Set(recommended.map((t) => t.id));
-    const daily = installableAll.filter((t) => !recommendedIds.has(t.id) && DAILY_APPS.has(t.id));
-    const more = installableAll.filter((t) => !recommendedIds.has(t.id) && !DAILY_APPS.has(t.id));
-    return { recommended, more, daily };
+    const more = installableAll.filter((t) => !recommendedIds.has(t.id));
+    return { recommended, more };
   }, [installableAll]);
-  // 两个折叠组默认收起；纯视图状态，不持久化（每次进「我的 AI」都从收起开始，
-  // 推荐组之外的东西不抢首屏——方案 §3.2 的本意）。
   const [moreOpen, setMoreOpen] = useState(false);
-  const [dailyOpen, setDailyOpen] = useState(false);
   // 分类 chip 只过滤「可安装」分区，已安装网格不受它影响——已装的工具本来就没几个，
   // 全部摆出来一眼看完比再筛一层更直接。
   const installableFiltered = useMemo(
@@ -1005,9 +992,6 @@ export function ToolHub({
           >
             {tr("体检 · 升级 →")}
           </button>
-          {/* 2026-10-03 收敛方案：原「日常软件与环境 →」链接撤掉——它指向的是厨具工具箱
-              （ffmpeg/Chrome 等能力工具，名不副实），该页已冻结（理由见 Sidebar.tsx LAB 里那条）。
-              日常软件现在在下方「可安装」区自己的折叠组里。 */}
         </div>
       </div>
 
@@ -1050,7 +1034,7 @@ export function ToolHub({
       {/* 工具安装、登录、余额分别展示。真正的连通性只能由该工具的请求确认。 */}
       <section data-testid="toolhub-start" className="flex flex-wrap items-center gap-x-4 gap-y-3 rounded-xl border border-white/[0.08] bg-bg-2 px-4 py-3 shadow-card">
         <div className="flex min-w-0 flex-1 basis-52">{resume}</div>
-        {!detecting && !installed.some((tool) => !DAILY_APPS.has(tool.id)) && (
+        {!detecting && !installed.some((tool) => tool.id !== "uu-remote") && (
           <button
             data-testid="toolhub-go-setup"
             onClick={onGoSetup}
@@ -1077,7 +1061,7 @@ export function ToolHub({
         <div className="flex gap-3" aria-hidden="true">
           {[0, 1, 2].map((i) => <div key={i} className="h-28 w-28 rounded-2xl bg-bg-3/60" />)}
         </div>
-      ) : (
+      ) : installableAll.length > 0 ? (
       <section className="space-y-2.5">
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <h2 className="text-[13px] font-semibold text-ink-1">{tr("可安装（{n}）", { n: installableAll.length })}</h2>
@@ -1148,30 +1132,6 @@ export function ToolHub({
                 )}
               </div>
             )}
-            {installableGroups.daily.length > 0 && (
-              <div className="space-y-2">
-                <button
-                  data-testid="toolhub-group-daily"
-                  aria-expanded={dailyOpen}
-                  aria-controls="toolhub-group-daily-panel"
-                  onClick={() => setDailyOpen((v) => !v)}
-                  className={GROUP_TOGGLE_CLASS}
-                >
-                  {dailyOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  {tr("日常软件（{n}）", { n: installableGroups.daily.length })}
-                </button>
-                {dailyOpen && (
-                  <div id="toolhub-group-daily-panel">
-                    <TileGrid
-                      tiles={installableGroups.daily}
-                      selectedId={installableSelectedId}
-                      renderTile={renderInstallableTile}
-                      renderDetail={(t, caretLeft) => detailShell(t, caretLeft, renderInstallableDetail(t))}
-                    />
-                  </div>
-                )}
-              </div>
-            )}
           </div>
         ) : (
           <TileGrid
@@ -1182,7 +1142,7 @@ export function ToolHub({
           />
         )}
       </section>
-      )}
+      ) : null}
 
       {openMenu && (
         <AnchoredMenu

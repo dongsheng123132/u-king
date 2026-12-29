@@ -81,9 +81,12 @@ walk("src", "src", (n) => SRC_EXT.test(n));
 scanFile("index.html", "index.html");
 
 // ② 构建产物 —— 顺手把依赖带进来的也照出来（dist 不在时跳过：build 前跑就只有第①层）
-const distAssets = join("dist", "assets");
+const distDir = process.env.VITE_UKING_DEMO_UNINSTALLER === "1"
+  ? join("src-tauri", JSON.parse(readFileSync("scripts/tauri.demo.json", "utf8")).build.frontendDist)
+  : "dist";
+const distAssets = join(distDir, "assets");
 const scannedDist = existsSync(distAssets);
-if (scannedDist) walk(distAssets, "dist/assets", (n) => n.endsWith(".js"));
+if (scannedDist) walk(distAssets, distAssets, (n) => n.endsWith(".js"));
 
 if (hits.length) {
   console.error(`\n❌ ${hits.length} 处正则 lookbehind —— 老 WebKit（macOS < 13.3）会白屏：`);
@@ -93,4 +96,4 @@ if (hits.length) {
   process.exit(1);
 }
 
-console.log(`✓ 无正则 lookbehind（src${scannedDist ? " + dist/assets" : "，dist 未构建，跳过"}）`);
+console.log(`✓ 无正则 lookbehind（src${scannedDist ? " + " + distAssets : "，dist 未构建，跳过"}）`);

@@ -19,7 +19,6 @@ import { workbench } from "./en/workbench";
 import { panels } from "./en/panels";
 import { redline } from "./en/redline";
 import { feedback } from "./en/feedback";
-import { localllm } from "./en/localllm";
 import { deviceWallet } from "./en/device-wallet";
 import { englishUi } from "./en/english-ui";
 import { toolhub } from "./en/toolhub";
@@ -41,7 +40,6 @@ export const EN: Record<string, string> = {
   ...workbench,
   ...panels,
   ...redline,
-  ...localllm,
   ...feedback,
   ...deviceWallet,
   ...toolhub,

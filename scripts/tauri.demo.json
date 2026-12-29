@@ -1,0 +1,5 @@
+{
+  "build": {
+    "frontendDist": "target/demo-uninstaller/ui"
+  }
+}

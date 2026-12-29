@@ -38,7 +38,6 @@ export const sidebar: Record<string, string> = {
   "工作台": "Workbench",
   "对话 · 终端 · 会话": "Chat · Terminal · Sessions",
   "U-Chat 对话 · U-CLI 终端 · 作图，一站干活": "U-Chat · U-CLI terminal · image gen, all in one",
-  "Codex 工作站": "Codex Station",
   "安装 · 配置 · 模板": "Install · Configure · Templates",
 
   // 更多 MORE
@@ -66,7 +65,6 @@ export const sidebar: Record<string, string> = {
   "给 Claude/ClawX 装作图能力 · 装完说「画图」": "Add image skills to Claude/ClawX · then say “draw”",
   "厨具工具箱": "Toolbox",
   "给 AI 装 ffmpeg/Chrome 等能力工具": "Install ffmpeg/Chrome and other tools for AI",
-  "本地大模型": "Local LLM",
   "离线免费 · 自己电脑跑 AI": "Offline & free · run AI on your own PC",
   "进阶 / App 版": "Advanced / App",
   "Hermes/ClawX 桌面版 · 手动配": "Hermes/ClawX desktop · manual setup",

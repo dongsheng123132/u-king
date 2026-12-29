@@ -49,7 +49,6 @@ type MetricsAdvice = {
   title: string;
   detail: string;
   evidence: string;
-  action: string | null;
 };
 type Report = {
   schema: number;
@@ -87,10 +86,8 @@ const SEV_STYLE: Record<string, { border: string; bg: string; text: string; icon
 
 export function MetricsPanel({
   onToast,
-  onRunAction,
 }: {
   onToast?: (msg: string) => void;
-  onRunAction?: (action: string) => void;
 }) {
   const { t } = useI18n();
   const [rep, setRep] = useState<Report | null>(null);
@@ -181,14 +178,6 @@ export function MetricsPanel({
                     {/* ★ 证据：凭什么这么说。没有它这就只是一句正确的废话 */}
                     <div className="text-[10.5px] text-ink-5 mt-1.5 font-mono">{a.evidence}</div>
                   </div>
-                  {a.action && onRunAction && (
-                    <button
-                      onClick={() => onRunAction(a.action as string)}
-                      className="shrink-0 text-[10.5px] px-2.5 py-1 rounded-lg border border-accent-500/40 bg-accent-500/[0.12] text-accent-400 hover:bg-accent-500/[0.18] transition-colors"
-                    >
-                      {t("去修复")}
-                    </button>
-                  )}
                 </div>
               </div>
             );

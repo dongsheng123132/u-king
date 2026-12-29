@@ -1,8 +1,5 @@
-// 「AI 优化大师」—— AI 时代的 Windows 优化大师（ukrt.exe 薄壳）。
-// 设计对标：360/优化大师的「仪表盘 + 一键优化 + 成就感时刻」，配色走主题 token（bg/ink/accent）。
-// 数字纪律：实测的标「实测」，推算的标「估算」——没对照组不吹具体百分比（开发宪法）。
-// 铁律：只靠 props 通信（onToast）；删除本板块只动 App.tsx / Sidebar / lib.rs。
-// 「让 AI 给优化建议」把纯内联体检摘要交给 App 的 u-chat handoff，由工作台自取发送。
+// Windows 使用 ukrt，macOS 使用 macopt。体检、优化和复原均不依赖账号。
+import { askConfirm } from "./lib/confirm";
 
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -15,7 +12,7 @@ import { AgentRepair } from "./AgentRepair";
 import { ACTION, createTauriActionClient } from "./generated/action-client";
 // 使用数据面板（metrics.rs 的 GUI 投影）。同样是独立组件，删它只动本文件。
 import { MetricsPanel } from "./components/MetricsPanel";
-import { buildDoctorPrompt } from "./airuntime/doctorPrompt";
+import { buildDoctorPrompt, type DoctorReport as Doctor } from "./airuntime/doctorPrompt";
 import { copyToClipboard } from "./lib/clipboard";
 
 const callAction = createTauriActionClient(invoke, {
@@ -23,27 +20,6 @@ const callAction = createTauriActionClient(invoke, {
   requestArgument: "request",
   surface: "desktop",
 });
-
-type CheckItem = {
-  id: string;
-  category: string;
-  name: string;
-  status: "pass" | "warn" | "fail" | "info";
-  points: number;
-  earned: number;
-  bonus: number;
-  detail: string;
-  fix_hint: string;
-};
-
-type Doctor = {
-  tool: string;
-  version: string;
-  score: number;
-  earned: number;
-  total: number;
-  checks: CheckItem[];
-};
 
 /** 云端下发的「AI 工具最新提示」（fetch_optimize_advice / advice.rs）。改服务器即热更新，不发 exe。 */
 type Advice = { id: string; title: string; detail: string; url: string; severity: string };
@@ -111,7 +87,7 @@ const GAINS: Record<string, { tag: "省Token" | "防翻车" | "提速" | "基础
   acp: { tag: "防翻车", note: "GBK 乱码引发的重试，单次翻车 ≈ 上万 token + 3~10 分钟（估算）" },
   longpaths: { tag: "防翻车", note: "node_modules 深层路径翻车重试，单次 ≈ 上万 token（估算）" },
   "git-longpaths": { tag: "防翻车", note: "Git 深路径报错 → AI 多轮试错（估算）" },
-  devmode: { tag: "防翻车", note: "pnpm 关着开发者模式会用 junction 兜底，通常不影响；仅 Next.js standalone 等硬要真软链才需要（要满分才开）" },
+  devmode: { tag: "防翻车", note: "pnpm 关着开发者模式会用 junction 兜底，通常不影响；仅 Next.js standalone 等硬要真软链才需要" },
   home: { tag: "防翻车", note: "中文/空格用户目录是大量工具的翻车根源" },
   path: { tag: "提速", note: "PATH 干净 = 命令解析更快更稳" },
   pwsh7: { tag: "提速", note: "PowerShell 7 的 UTF-8 支持远好于 5.1" },
@@ -130,66 +106,17 @@ const TAG_STYLE: Record<string, string> = {
   基础: "bg-white/[0.06] text-ink-3",
 };
 
-function ScoreRing({ score, busy }: { score: number; busy: boolean }) {
-  const { t } = useI18n();
-  const r = 56;
-  const c = 2 * Math.PI * r;
-  const color = score >= 80 ? "#27a644" : score >= 50 ? "rgb(var(--color-accent))" : "#eb5757";
-  return (
-    <svg width="148" height="148" viewBox="0 0 148 148" className={busy ? "animate-pulse" : ""}>
-      <circle cx="74" cy="74" r={r} fill="none" stroke="rgba(128,128,128,0.15)" strokeWidth="11" />
-      <circle
-        cx="74"
-        cy="74"
-        r={r}
-        fill="none"
-        stroke={color}
-        strokeWidth="11"
-        strokeLinecap="round"
-        strokeDasharray={`${(Math.max(score, 2) / 100) * c} ${c}`}
-        transform="rotate(-90 74 74)"
-        style={{ transition: "stroke-dasharray 900ms cubic-bezier(.4,0,.2,1)" }}
-      />
-      <text x="74" y="72" textAnchor="middle" fill="currentColor" fontSize="38" fontWeight="700">
-        {score}
-      </text>
-      <text x="74" y="94" textAnchor="middle" fill="currentColor" opacity="0.45" fontSize="11">
-        {t("AI 战斗力 / 100")}
-      </text>
-    </svg>
-  );
-}
-
-/** 分数 → 你超过了百分之几的电脑。锚点来自实测样本（裸机10 / 典型客户31 / 开发机未优化61 /
- *  优化后76 / 满配90+），分段线性插值。服务端有真实分布时以服务端返回为准。 */
-function localPercentile(score: number): number {
-  const pts: [number, number][] = [
-    [0, 0], [10, 8], [30, 30], [50, 55], [65, 72], [76, 85], [90, 96], [100, 99],
-  ];
-  for (let i = 1; i < pts.length; i++) {
-    const [x1, y1] = pts[i - 1];
-    const [x2, y2] = pts[i];
-    if (score <= x2) {
-      const t = (score - x1) / (x2 - x1 || 1);
-      return Math.round(y1 + t * (y2 - y1));
-    }
-  }
-  return 99;
-}
-
 /** MB → "N GB"（整机一览用；本模块自包含不跨模块 import）。 */
 function fmtGb(mb: number): string {
   return mb ? `${(mb / 1024).toFixed(0)} GB` : "—";
 }
 
-export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onToast?: (msg: string) => void; onGoSetup?: () => void; onGoSkillPack?: () => void; onAskAI?: (prompt: string) => void }) {
+export function AiRuntime({ onToast, onGoSetup, onGoManage, onGoSkillPack, onAskAI }: { onToast?: (msg: string) => void; onGoSetup?: () => void; onGoManage?: () => void; onGoSkillPack?: () => void; onAskAI?: (prompt: string) => void }) {
   const { t } = useI18n();
   const [report, setReport] = useState<Doctor | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [lastLog, setLastLog] = useState<string>("");
-  const [delta, setDelta] = useState<{ from: number; to: number; fixed: number } | null>(null);
-  const [percentile, setPercentile] = useState<number | null>(null);
   const [advice, setAdvice] = useState<Advice[]>([]);
   const [hw, setHw] = useState<HwGlance | null>(null);
   const [contextBill, setContextBill] = useState<ContextBill | null>(null);
@@ -200,25 +127,14 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
    *  这一个字段就够判平台了 —— 别在前端另起一套 platform 判定，两份判定迟早会漂。 */
   const isMac = report?.tool === "macopt";
 
-  /** 匿名上报分数（仅 score+version+os，无设备指纹）→ 拿服务端真实百分位；失败则用本地表。 */
-  const reportScore = useCallback(async (d: Doctor) => {
-    setPercentile(localPercentile(d.score)); // 先用本地表即时显示
-    try {
-      const p = await invoke<number | null>("airuntime_report_score", { score: d.score, version: d.version });
-      if (typeof p === "number" && p >= 0) setPercentile(p); // 服务端有真实分布则覆盖
-    } catch {
-      /* 上报失败不影响使用（fire-and-forget） */
-    }
-  }, []);
-
   const doctor = useCallback(async (): Promise<Doctor | null> => {
     setBusy((b) => b ?? "doctor");
     try {
       const raw = await invoke<string>("airuntime_doctor");
       const d = JSON.parse(raw) as Doctor;
+      if (!Array.isArray(d?.checks)) throw new Error(t("体检报告无效"));
       setReport(d);
       setErr(null);
-      void reportScore(d);
       return d;
     } catch (e) {
       setErr(String(e));
@@ -226,7 +142,7 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
     } finally {
       setBusy((b) => (b === "doctor" ? null : b));
     }
-  }, [reportScore]);
+  }, [t]);
 
   useEffect(() => {
     void doctor();
@@ -235,7 +151,7 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
   // 云端「AI 工具最新提示」：只读探针命中的才返回；网络失败静默（回落内嵌兜底），不影响体检。
   useEffect(() => {
     invoke<Advice[]>("fetch_optimize_advice")
-      .then(setAdvice)
+      .then(items => setAdvice(items ?? []))
       .catch(() => {});
   }, []);
 
@@ -262,20 +178,29 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
       .catch(() => {});
   }, []);
 
-  /** 一键优化 = fix + optimize（改配置）+ 补装缺失环境基础件（便携 Node/Git）。
-   *  配置改动各自 journal 一档，undo 可回滚；Node/Git 是便携安装到 ~/.uking/runtime（免管理员）。
-   *  为什么要装：只「指出」缺 git/node 却让用户自己去别处装，一键优化就成了摆设——它指出的能修的就得修。 */
+  const recheck = async () => {
+    const after = await doctor();
+    if (!after) {
+      onToast?.(t("复查失败，请重新体检。"));
+      return;
+    }
+    const remaining = after.checks.filter(c => c.status === "warn" || c.status === "fail").length;
+    onToast?.(remaining ? t("复查完成，仍有 {n} 项可优化。", { n: remaining }) : t("未发现待优化项"));
+  };
+
   const optimizeAll = async () => {
-    const before = report?.score ?? 0;
-    const beforeMiss = report?.checks.filter((c) => c.status === "warn" || c.status === "fail").length ?? 0;
+    if (busy) return;
     setBusy("optimize");
-    setDelta(null);
-    // 环境组件安装进度（便携 Git ~60MB，首次要下载）—— 实时贴到「本次改动明细」，别让用户以为卡死。
-    const un = await listen<string>("uking:optimize_env", (e) => {
-      setLastLog((prev) => (prev ? prev + "\n  " : "") + String(e.payload));
-    });
+    let un: (() => void) | undefined;
     try {
+      if (!await askConfirm(isMac
+        ? t("将修复并优化本机配置，补装缺少的 Node 和 Git。复原配置不会卸载这些组件。继续吗？")
+        : t("将修复并优化本机配置，补装缺少的 Node、Git 和 PowerShell 7。复原配置不会卸载这些组件。继续吗？"))) return;
+      un = await listen<string>("uking:optimize_env", (e) => {
+        setLastLog(prev => prev + "\n  " + String(e.payload));
+      });
       const log1 = await invoke<string>("airuntime_run", { action: "fix" });
+      setLastLog(log1);
       const log2 = await invoke<string>("airuntime_run", { action: "optimize" });
       setLastLog(
         log1 + "\n" + log2 + "\n\n" +
@@ -288,7 +213,11 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
       try {
         env = await invoke<{ node: string; git: string; pwsh: string; command_guard: string }>("optimize_env");
       } catch (e) {
-        onToast?.(t("环境组件安装未完成：{e}", { e: String(e) }));
+        const failure = t("环境组件安装未完成：{e}", { e: String(e) });
+        setLastLog(prev => prev + "\n" + failure);
+        await doctor();
+        onToast?.(failure);
+        return;
       }
       const tag = (s: string) => (s === "ok" ? t("✔ 就绪") : s === "skip" ? t("— 跳过") : s.replace(/^fail:\s*/, "✖ "));
       // 哪几件事做了，以**后端返回的 skip** 为准，不在前端重算一遍平台规则：
@@ -302,46 +231,24 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
       if (env.pwsh !== "skip") envParts.push(t("PowerShell 7：{pwsh}", { pwsh: tag(env.pwsh) }));
       if (env.command_guard !== "skip") envParts.push(t("CLI 命令优先级：{guard}", { guard: tag(env.command_guard) }));
       setLastLog((prev) => prev + "\n\n" + t("[环境组件] ") + envParts.join(" · "));
-      const after = await doctor();
-      if (after) {
-        const afterMiss = after.checks.filter((c) => c.status === "warn" || c.status === "fail").length;
-        setDelta({ from: before, to: after.score, fixed: Math.max(0, beforeMiss - afterMiss) });
-        onToast?.(
-          after.score > before
-            ? t("优化完成：AI 战斗力 {before} → {after}（+{delta}）", { before, after: after.score, delta: after.score - before })
-            : t("已是当前可优化的最佳状态")
-        );
-      }
+      await recheck();
     } catch (e) {
       setErr(String(e));
       onToast?.(t("优化失败：{e}", { e: String(e) }));
     } finally {
-      un();
+      un?.();
       setBusy(null);
     }
   };
 
-  /** 以管理员拿满分：弹一次 UAC 跑 ukrt fix，开 longpaths + devmode 这两个 HKLM 项。
-   *  这是「到 100 分」绕不开的一步——非管理员改不了 HKLM，不提权天花板约 87~96 分。
-   *  改动复用 ukrt 的 journal 可回滚；UAC 被取消则后端返回 Err，这里 toast 提示不打断。 */
+  // Windows 系统级修复仍需用户同意 UAC。
   const fixElevated = async () => {
-    const before = report?.score ?? 0;
-    const beforeMiss = report?.checks.filter((c) => c.status === "warn" || c.status === "fail").length ?? 0;
     setBusy("elevated");
-    setDelta(null);
     try {
+      if (!await askConfirm(t("启用长路径和开发者模式，需要管理员权限。"))) return;
       const out = await invoke<string>("airuntime_fix_elevated");
       setLastLog(out);
-      const after = await doctor();
-      if (after) {
-        const afterMiss = after.checks.filter((c) => c.status === "warn" || c.status === "fail").length;
-        setDelta({ from: before, to: after.score, fixed: Math.max(0, beforeMiss - afterMiss) });
-        onToast?.(
-          after.score > before
-            ? t("已提权修复：AI 战斗力 {before} → {after}（+{delta}）", { before, after: after.score, delta: after.score - before })
-            : t("已处理（分数无变化）")
-        );
-      }
+      await recheck();
     } catch (e) {
       // 常见是用户在 UAC 弹窗点了「否」——后端返回中文说明，直接透传给用户。
       onToast?.(String(e).replace(/^Error:\s*/, ""));
@@ -366,30 +273,16 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
   };
 
   const undo = async () => {
+    if (busy) return;
     setBusy("undo");
-    setDelta(null);
     try {
+      if (!await askConfirm(t("恢复上一次优化前的配置？已安装的组件会保留。"))) return;
       const out = await invoke<string>("airuntime_run", { action: "undo" });
       setLastLog(out);
       await doctor();
-      onToast?.(t("已回滚最近一次优化（可连续点撤销更早的）"));
+      onToast?.(t("已执行复原，请核对改动明细。"));
     } catch (e) {
       onToast?.(t("回滚失败：{e}", { e: String(e) }));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  /** 加杀软白名单（opt-in·提速）：AI 工具目录进 Defender 排除，需管理员。 */
-  const addDefender = async () => {
-    setBusy("defender");
-    try {
-      const out = await invoke<string>("airuntime_run", { action: "defender" });
-      setLastLog(out);
-      await doctor();
-      onToast?.(out.includes("✔") ? t("已加杀软白名单，npm/装机更快（可一键复原）") : t("需要管理员权限：右键 U-King → 以管理员身份运行后重试"));
-    } catch (e) {
-      onToast?.(t("加白名单失败：{e}", { e: String(e) }));
     } finally {
       setBusy(null);
     }
@@ -422,36 +315,23 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
 
   const misses = report.checks
     .filter((c) => c.status === "warn" || c.status === "fail")
-    .sort((a, b) => b.bonus - a.bonus);
+    .sort((a, b) => Number(b.status === "fail") - Number(a.status === "fail"));
   const passes = report.checks.filter((c) => c.status === "pass");
-  // 不计分提示（如中文用户名——无法自动修，但不再永久扣分把满分卡死；仍要露出来别藏着）
   const infos = report.checks.filter((c) => c.status === "info");
-  const fixableBonus = misses.reduce((s, c) => s + c.bonus, 0);
   const nToken = misses.filter((c) => GAINS[c.id]?.tag === "省Token").length;
   const nCrash = misses.filter((c) => GAINS[c.id]?.tag === "防翻车").length;
 
   return (
     <div className="p-6 max-w-3xl space-y-4 overflow-y-auto h-full text-ink-0">
+      {err && <div role="alert" className="text-xs text-danger-400 break-all">{err}</div>}
       {/* ===== 主仪表盘 ===== */}
       <div className="rounded-xl border border-white/[0.08] bg-bg-2 shadow-card p-5 flex items-center gap-6">
-        <ScoreRing score={report.score} busy={busy !== null} />
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <div className="text-[16px] font-semibold text-ink-0">{t("AI 优化大师")}</div>
-            {percentile != null && (
-              <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent/[0.08] text-accent font-medium">
-                {t("超过 {n}% 的电脑", { n: percentile })}
-              </span>
-            )}
           </div>
           <div className="text-[12px] text-ink-3 mt-1">
             {t("已达标 ")}<b className="text-ink-0">{passes.length}</b>{t(" 项 · 可优化 ")}<b className="text-ink-0">{misses.length}</b>{t(" 项")}
-            {fixableBonus > 0 && (
-              <span>
-                {" "}
-                {t("· 还能再涨 ")}<b className="text-accent">{t("+{n} 分", { n: fixableBonus })}</b>
-              </span>
-            )}
           </div>
           {(nToken > 0 || nCrash > 0) && (
             <div className="flex items-center gap-1.5 mt-2 flex-wrap">
@@ -465,9 +345,6 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
                   {t("翻车隐患：{n} 项", { n: nCrash })}
                 </span>
               )}
-              <span className="text-[10.5px] px-2 py-0.5 rounded-md bg-bg-3 text-ink-3">
-                {t("全部可回滚")}
-              </span>
             </div>
           )}
           <div className="flex items-center gap-2 mt-3.5 flex-wrap">
@@ -476,7 +353,7 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
               disabled={busy !== null || misses.length === 0}
               onClick={() => void optimizeAll()}
             >
-              {busy === "optimize" ? t("正在优化…") : misses.length === 0 ? t("已是最佳状态") : t("一键优化")}
+              {busy === "optimize" ? t("正在优化…") : misses.length === 0 ? t("未发现待优化项") : t("一键优化")}
             </button>
             <button
               className="px-3.5 py-2 rounded-lg border border-accent/35 bg-accent/[0.07] text-[12px] font-medium text-accent hover:bg-accent/[0.14] disabled:opacity-40 transition-colors"
@@ -491,10 +368,10 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
                 <button
                   className="px-3.5 py-2 rounded-lg border border-accent/35 bg-accent/[0.07] text-[12px] font-medium text-accent hover:bg-accent/[0.14] disabled:opacity-40 transition-colors"
                   disabled={busy !== null}
-                  title={t("长路径 / 开发者模式是系统级注册表项，需管理员才能开——这是到 100 分绕不开的一步。弹一次 UAC，改动记入 journal 可回滚。")}
+                  title={t("启用长路径和开发者模式，需要管理员权限。")}
                   onClick={() => void fixElevated()}
                 >
-                  {busy === "elevated" ? t("提权中…") : t("以管理员拿满分（弹一次 UAC）")}
+                  {busy === "elevated" ? t("提权中…") : t("管理员修复")}
                 </button>
               )}
             <button
@@ -514,6 +391,66 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
           </div>
         </div>
       </div>
+
+      {/* ===== 可优化项 ===== */}
+      {misses.length > 0 && (
+        <div className="rounded-card border border-white/[0.06] bg-bg-2 shadow-card">
+          <div className="px-4 py-2.5 border-b border-white/[0.06] text-[12px] font-medium text-ink-2">
+            {t("可优化项（{n}）", { n: misses.length })}
+          </div>
+          <div className="divide-y divide-white/[0.04]">
+            {misses.map((c) => {
+              const g = GAINS[c.id];
+              return (
+                <div key={c.id} className="px-4 py-2.5 flex items-start gap-3">
+                  <span className={"mt-0.5 text-[13px] " + (c.status === "fail" ? "text-danger-400" : "text-ink-4")}>
+                    {c.status === "fail" ? "✖" : "△"}
+                  </span>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[13px] font-medium">{c.name}</span>
+                      {g && <span className={"text-[10px] px-1.5 py-0.5 rounded " + TAG_STYLE[g.tag]}>{t(g.tag)}</span>}
+                      {g?.measured && <span className="text-[10px] px-1.5 py-0.5 rounded bg-success-500/15 text-success-400">{t("实测")}</span>}
+                    </div>
+                    <div className="text-[11px] text-ink-3 mt-0.5">{c.detail}</div>
+                    {g && <div className="text-[10px] text-ink-5 mt-0.5">{t(g.note)}</div>}
+                    {c.fix_hint && <div className="text-[10px] text-accent/90 mt-1">{t("建议做法")} · {c.fix_hint}</div>}
+                  </div>
+                  {/* claude/codex 这类 AI 工具是重下载，交给装机向导（有进度 + 自动修复），
+                      别在优化大师里静默硬装；git/node 已由「一键优化」直接补上。 */}
+                  {(c.id === "claude" || c.id === "codex") && onGoSetup && (
+                    <button
+                      onClick={onGoSetup}
+                      className="shrink-0 self-center px-2.5 py-1 rounded-card border border-accent/40 bg-accent/[0.08] text-[11px] text-accent hover:bg-accent/[0.16]"
+                    >
+                      {t("去「我的 AI」安装")}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {infos.length > 0 && (
+        <div className="rounded-card border border-accent/20 bg-accent/[0.04]">
+          <div className="px-4 py-2.5 border-b border-white/[0.06] text-[12px] font-medium text-ink-2">
+            {t("环境提示")}
+          </div>
+          <div className="divide-y divide-white/[0.04]">
+            {infos.map((c) => (
+              <div key={c.id} className="px-4 py-2.5 flex items-start gap-2.5">
+                <span className="mt-0.5 text-[12px] text-ink-4">·</span>
+                <div className="min-w-0">
+                  <div className="text-[12px] text-ink-2">{c.name}</div>
+                  <div className="text-[11px] text-ink-4 mt-0.5">{c.detail}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* ===== 每轮 Token 底座体检（直观解释「为什么说一句你好也要 2~3 万 tokens」） ===== */}
       {contextBill && (() => {
@@ -617,17 +554,8 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
         );
       })()}
 
-      {/* ===== 使用数据（metrics.rs 的 GUI 投影）=====
-          放在体检卡下面、整机一览上面：先看「该修什么」，再看「实际用得怎么样」。
-          它自带加载态和空态，任何时候都能渲染，不需要外面兜条件。 */}
-      <MetricsPanel
-        onToast={onToast}
-        onRunAction={(action) => {
-          // 建议卡上的「去修复」→ 复用页面上已有的那几条真实路径，不另写一份
-          if (action === "defender") void addDefender();
-          else void optimizeAll();
-        }}
-      />
+      {/* 建议只展示证据。全量优化由页头显式发起。 */}
+      <MetricsPanel onToast={onToast} />
 
       {/* ===== 硬件概览（去掉过时的本地大模型推荐语，保持简洁） ===== */}
       {hw && (
@@ -688,7 +616,7 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
       {/* ===== 网络 / WSL 代理体检（影核协议 Action Core 的 GUI 投影） =====
           同样只在 Windows 出：WSL 是 Windows 概念，且 `inspect_runtime_network` 的非 Windows
           分支全是 None/空 → Mac 上会显示「✓ 没有发现明显冲突」的假绿。Mac 的代理诊断由
-          macopt::proxy_check() 出（会认小火箭/Clash 这些进程），落在下面的「环境提示」里。 */}
+          macopt::proxy_check() 出（会认小火箭/Clash 这些进程），落在上面的「环境提示」里。 */}
       {runtimeNetwork && runtimeNetwork.platform === "windows" && (
         <div data-action-id={ACTION.RUNTIME_NETWORK_INSPECT} className="rounded-card border border-white/[0.06] bg-bg-2 shadow-card p-4">
           <div className="flex items-start gap-2.5">
@@ -746,86 +674,8 @@ export function AiRuntime({ onToast, onGoSetup, onGoSkillPack, onAskAI }: { onTo
         </div>
       )}
 
-      {/* ===== 成就感时刻 ===== */}
-      {delta && delta.to > delta.from && (
-        <div className="rounded-card border border-success-500/30 bg-success-500/[0.07] p-4 animate-fade-in">
-          <div className="text-[15px] font-semibold text-success-400">
-            {t("🎉 优化完成！AI 战斗力 {from} → {to}", { from: delta.from, to: delta.to })}
-            <span className="ml-1.5 text-[13px]">{t("（+{delta} 分 · 修复 {fixed} 项）", { delta: delta.to - delta.from, fixed: delta.fixed })}</span>
-          </div>
-          <div className="text-[12px] text-ink-2 mt-1">
-            {isMac
-              ? t("配置改动已留底可「一键复原」；缺的 Node 已自动补齐，缺 Git 会弹 Apple「命令行开发者工具」安装窗。还缺 Claude Code / Codex 的，用装机向导一键装。")
-              : t("配置改动已留底可「一键复原」；缺的 Git / Node 已自动补齐。还缺 Claude Code / Codex 的，用装机向导一键装。")}
-          </div>
-        </div>
-      )}
-
-      {/* ===== 可优化项 ===== */}
-      {misses.length > 0 && (
-        <div className="rounded-card border border-white/[0.06] bg-bg-2 shadow-card">
-          <div className="px-4 py-2.5 border-b border-white/[0.06] text-[12px] font-medium text-ink-2">
-            {t("可优化项（{n}）", { n: misses.length })}
-          </div>
-          <div className="divide-y divide-white/[0.04]">
-            {misses.map((c) => {
-              const g = GAINS[c.id];
-              return (
-                <div key={c.id} className="px-4 py-2.5 flex items-start gap-3">
-                  <span className={"mt-0.5 text-[13px] " + (c.status === "fail" ? "text-danger-400" : "text-ink-4")}>
-                    {c.status === "fail" ? "✖" : "△"}
-                  </span>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-[13px] font-medium">{c.name}</span>
-                      <span className="text-[11px] text-accent font-medium">{t("+{n} 分", { n: c.bonus })}</span>
-                      {g && <span className={"text-[10px] px-1.5 py-0.5 rounded " + TAG_STYLE[g.tag]}>{t(g.tag)}</span>}
-                      {g?.measured && <span className="text-[10px] px-1.5 py-0.5 rounded bg-success-500/15 text-success-400">{t("实测")}</span>}
-                    </div>
-                    <div className="text-[11px] text-ink-3 mt-0.5">{c.detail}</div>
-                    {g && <div className="text-[10px] text-ink-5 mt-0.5">{t(g.note)}</div>}
-                    {/* 每个缺分项都亮出「怎么拿这分」——别让人对着分数发愁却不知道去哪修 */}
-                    {c.fix_hint && <div className="text-[10px] text-accent/90 mt-1">{t("→ 怎么拿：")}{c.fix_hint}</div>}
-                  </div>
-                  {/* claude/codex 这类 AI 工具是重下载，交给装机向导（有进度 + 自动修复），
-                      别在优化大师里静默硬装；git/node 已由「一键优化」直接补上。 */}
-                  {(c.id === "claude" || c.id === "codex") && onGoSetup && (
-                    <button
-                      onClick={onGoSetup}
-                      className="shrink-0 self-center px-2.5 py-1 rounded-card border border-accent/40 bg-accent/[0.08] text-[11px] text-accent hover:bg-accent/[0.16]"
-                    >
-                      {t("去装机向导安装")}
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* ===== 不计分提示（中文用户名等无法自动修的项：不拖累满分，但明确摆出来） ===== */}
-      {infos.length > 0 && (
-        <div className="rounded-card border border-accent/20 bg-accent/[0.04]">
-          <div className="px-4 py-2.5 border-b border-white/[0.06] text-[12px] font-medium text-ink-2">
-            {t("环境提示（不计分 · 不影响满分）")}
-          </div>
-          <div className="divide-y divide-white/[0.04]">
-            {infos.map((c) => (
-              <div key={c.id} className="px-4 py-2.5 flex items-start gap-2.5">
-                <span className="mt-0.5 text-[12px] text-ink-4">·</span>
-                <div className="min-w-0">
-                  <div className="text-[12px] text-ink-2">{c.name}</div>
-                  <div className="text-[11px] text-ink-4 mt-0.5">{c.detail}</div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
       {/* ===== AI 工具专项修复（Codex 工作站下架后的去处） ===== */}
-      <AgentRepair onToast={onToast} onGoSetup={onGoSetup} />
+      <AgentRepair onToast={onToast} onGoSetup={onGoSetup} onGoManage={onGoManage} />
 
       {/* ===== 已达标（收起） ===== */}
       <details className="rounded-card border border-white/[0.06] bg-bg-2">

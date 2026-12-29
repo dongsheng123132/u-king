@@ -49,8 +49,8 @@ async function fixture(mode, search = "") {
           case "install_tool": installed = true; calls.push([cmd,args.toolId]); return { ok:true, tool:args.toolId, version:"demo", attempts:1 };
           case "list_tools": return Object.entries(names).map(([id,name]) => ({
             id, name, target: id, config_target: id === "claude-code" ? "claude" : id === "codex" ? id : null, action: "install",
-            installed: (installed && id === "claude-code") || (mode === "old" && ["codex","clawx","workbuddy","codex-app"].includes(id)),
-            kind: "standalone", summary: "", launch_cmd: id === "claude-code" ? "claude" : id, launch_app: ["codex-app","clawx","workbuddy"].includes(id) ? id : "",
+            installed: (installed && id === "claude-code") || (mode === "old" && ["codex","clawx","workbuddy","codex-app","uu-remote"].includes(id)),
+            kind: "standalone", summary: "", launch_cmd: id === "claude-code" ? "claude" : id, launch_app: ["codex-app","clawx","workbuddy","uu-remote"].includes(id) ? id : "",
           }));
           case "action_parity_call": {
             const { action_id: id, input, confirmed } = args.request;
@@ -96,9 +96,9 @@ try {
   await fresh.getByTestId("toolhub-group-more").click();
   const all = await tiles(fresh);
   for (const id of ["pi","hermes","dsh"]) assert.ok(all.includes(id));
-  for (const id of ["codex-app","workbuddy","clawx"]) assert.ok(!all.includes(id));
+  for (const id of ["codex-app","workbuddy","clawx","uu-remote"]) assert.ok(!all.includes(id));
   await fresh.getByTestId("toolhub-batch-toggle").click();
-  for (const id of ["codex-app","workbuddy","clawx"]) assert.ok(!(await tiles(fresh)).includes(id));
+  for (const id of ["codex-app","workbuddy","clawx","uu-remote"]) assert.ok(!(await tiles(fresh)).includes(id));
   await fresh.getByTestId("toolhub-batch-toggle").click();
   await fresh.getByTestId("lesson-toggle").click();
   await capture(fresh, "new");
@@ -123,7 +123,7 @@ try {
   const old = await fixture("old");
   await old.getByTestId("toolhub-tile").first().waitFor();
   const existing = await tiles(old);
-  for (const id of ["codex-app","workbuddy","clawx"]) assert.ok(existing.includes(id));
+  for (const id of ["codex-app","workbuddy","clawx","uu-remote"]) assert.ok(existing.includes(id));
   const navigation = () => old.locator("aside nav button").evaluateAll(items => items.map(el => el.title));
   const expanded = await navigation();
   assert.deepEqual(expanded.map(text => text.split(" · ")[0]), ["工作台", "AI 创作", "我的 AI", "AI 优化大师", "AI 设置"]);

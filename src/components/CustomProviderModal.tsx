@@ -708,9 +708,9 @@ export function CustomProviderModal({
           </button>
           {(
             <>
-              {noOpenaiBase && (
-                <span className="text-[10.5px] text-ink-4 mr-1">{t("当前不支持此协议测试")}</span>
-              )}
+              <span className="text-[10.5px] text-ink-3 mr-1">
+                {t("试连会请求模型回复，可能计费。")}
+              </span>
               <button
                 data-action-id="runtime.provider.save"
                 onClick={verifyAndSave}

@@ -5,7 +5,7 @@
  *  1. 一键安装到本地电脑（带进度）
  *  2. 注册/注销 右键目录菜单
  *  3. 说明右下角托盘（像 360 一样常驻）
- *  4. 工具市场 —— 可选安装 AI 工具
+ *  4. 我的 AI —— 安装和启动工具
  *
  * 黑金御印视觉语言从复杂版 Dashboard 借用，但大幅精简：不依赖 UI 组件库，纯 Tailwind inline。
  */
@@ -26,7 +26,6 @@ import {
   RefreshCw,
   ShieldCheck,
   Sparkles,
-  Terminal as TerminalIcon,
   Wand2,
 } from "lucide-react";
 import type { SubTab } from "./lib/creationGroups";
@@ -57,17 +56,16 @@ import { ensureDefaultDriver } from "./lib/ensureDriver";
 // 「能不能启动、该怎么启动」只在 Rust `tools::plan()` 判一次——GUI 只消费它的结果
 // （Manager 挂载点 / launchTool / ToolAppView::handleStart 三条前端路径共用这一个 client）。
 const callAction = createTauriActionClient(invoke, { surface: "gui" });
-const GITHUB_REPO_URL = "https://github.com/dongsheng123132/u-king";
 
 // 非首屏页面按需加载，装机和故障交接共用工作台。
 const Manager = lazy(() => import("./Manager").then((m) => ({ default: m.Manager })));
 const Create = lazy(() => import("./Create").then((m) => ({ default: m.Create })));
-const CodexZone = lazy(() => import("./CodexZone").then((m) => ({ default: m.CodexZone })));
 const Tutorial = lazy(() => import("./Tutorial").then((m) => ({ default: m.Tutorial })));
 const SkillPack = lazy(() => import("./SkillPack").then((m) => ({ default: m.SkillPack })));
 const AiRuntime = lazy(() => import("./AiRuntime").then((m) => ({ default: m.AiRuntime })));
-const LocalLLM = lazy(() => import("./LocalLLM").then((m) => ({ default: m.LocalLLM })));
-const DemoUninstaller = lazy(() => import("./DemoUninstaller").then((m) => ({ default: m.DemoUninstaller })));
+const DemoUninstaller = import.meta.env.DEV || import.meta.env.VITE_UKING_DEMO_UNINSTALLER === "1"
+  ? lazy(() => import("./DemoUninstaller").then((m) => ({ default: m.DemoUninstaller })))
+  : null;
 const Feedback = lazy(() => import("./Feedback").then((m) => ({ default: m.Feedback })));
 const Guide = lazy(() => import("./Guide").then((m) => ({ default: m.Guide })));
 const TerminalPage = lazy(() => import("./TerminalPage").then((m) => ({ default: m.TerminalPage })));
@@ -184,6 +182,7 @@ export function App() {
   const [detectingTools, setDetectingTools] = useState(true);
   // 「AI 创作」深链定位到对应工具。
   const [createInitialSub, setCreateInitialSub] = useState<SubTab>("draw");
+  const [manageInitialTab, setManageInitialTab] = useState<SettingsTab>("tools");
   // 旧 tab id 安全回退：外部 route_tab、书签、残留深链喂旧 id 时统一落到仍存在的页。
   // 旧 chat/termwb/maintenance 统一落工作台；localllm 落 AI 设置；旧视频、歌曲链接由 CreatorLink 打开对应技能。
   useEffect(() => {
@@ -191,30 +190,23 @@ export function App() {
       chat: "workbench",
       termwb: "workbench",
       maintenance: "workbench",
-      localllm: "manage",
       advanced: "toolhub",
       usbgenie: "toolhub",
       // 2026-10-22：软件库不再单开栏目（已并进「我的 AI」的「可安装」），旧深链落回首页。
       library: "toolhub",
     };
+    if (tab === "guide" || tab === "xiapan" || tab === "codex" || tab === "localllm") {
+      setManageInitialTab(tab === "codex" ? "advanced" : tab === "localllm" ? "tools" : "account");
+      setTab("manage");
+      return;
+    }
+    if (tab !== "manage") setManageInitialTab("tools");
     const next = LEGACY_TAB_FALLBACK[tab];
     if (next) setTab(next);
     if (tab === "draw" || tab === "qrmerge" || tab === "skillpack") {
       setCreateInitialSub(tab);
       setTab("create");
     }
-  }, [tab]);
-  // 「我的 AI」首页免费模型导流卡 → 跳「AI 设置」时要落到哪个分区（2026-09-06）。
-  // 默认 "tools"（原行为不变）；点导流卡时置成 "free" 再切 tab，Manager 只在挂载时读一次
-  // （它外层有 key={tab} 边界，每次进页都是全新挂载）。
-  // 2026-10-03 收敛 2c：类型换成 Manager 导出的 `SettingsTab`（多了 "account" = 账号 · 充值），
-  // 「去充值」类深链用 `setManageInitialTab("account")` + `setTab("manage")`。
-  const [manageInitialTab, setManageInitialTab] = useState<SettingsTab>("tools");
-  // 深链是**一次性**的：离开「AI 设置」就复位成默认分区。以前置成 "free" 之后一直不复位，之后从侧栏
-  // 点「AI 设置」仍会落在「免费算力」——「账号 · 充值」也走这条深链，不复位的话会变成每次进设置都落在充值页。
-  // 切 tab 与置值在同一批里，进页那一帧 tab 已是 "manage"，不会被这条 effect 误清。
-  useEffect(() => {
-    if (tab !== "manage") setManageInitialTab("tools");
   }, [tab]);
   // 作图与工作台各自滚动，外层不再加第二条滚动条。
   const selfHeightTab = tab === "workbench" || tab === "create";
@@ -758,9 +750,17 @@ export function App() {
         case "done":
           flash(result.message ?? tr("已启动 {name}", { name: t.name }));
           return;
-        case "route_tab":
-          if (result.route) setTab(result.route as TabId);
+        case "route_tab": {
+          const target = result.route;
+          // 未知路由和没有选定安装任务的 setup 都回目录，不能重放上次的安装。
+          if (target && (isTuiAppId(target) || [
+            "toolhub", "myai", "manage", "airuntime", "feedback", "terminal", "workbench",
+            "guide", "xiapan", "codex", "localllm", "chat", "termwb", "maintenance",
+            "create", "draw", "qrmerge", "skillpack", "video", "music",
+          ].includes(target))) setTab(target as TabId);
+          else setTab("toolhub");
           return;
+        }
         case "embedded_pty": {
           const cwd = await new Promise<string | null>((resolve) => {
             launchFolderPending.current?.(null);
@@ -915,26 +915,16 @@ export function App() {
   // 接入改成显式可还原入口。铁律（CLAUDE.md 第 10 条）：绝不抢、不挤占用户自己的 Key。
   const usingOwnKey = !!(driver?.claude_own_key || driver?.codex_own_key);
 
-  // 装机向导页（tab==="setup"）进入且一个 AI 工具都没装时自动拉起「一键全安装」
-  // （默认给最好，不再让小白面对 4 选 1 技术清单；老手仍可点顶部「高级：逐个选装」）。
-  useEffect(() => {
-    if (tab !== "setup") return;
-    if (wizard) return;
-    if (setupState?.next_step !== "install_tool") return;
-    startInstallAll();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab]);
-
   const onStatusAction = () => {
     if (!setupState) return;
     if (setupState.next_step === "recharge") {
       void openRechargeAndWatch(deviceKey?.recharge_url);
+      setManageInitialTab("account");
       setTab("manage");
     } else if (setupState.next_step === "config_driver") {
       setTab("manage");
       applyXiapan();
     } else if (setupState.next_step === "install_tool") {
-      setTab("setup");
       startInstallAll();
     }
   };
@@ -942,6 +932,7 @@ export function App() {
   // 独立的「演示卸载工具」绿色版：同一个后端、单独的收敛界面。放在所有 hooks 之后，
   // 不会改变主程序的 hook 顺序；普通 U-King 永远不会走到这里。
   if (env?.demo_uninstaller) {
+    if (!DemoUninstaller) return <div role="alert">{tr("请使用演示卸载工具专用构建。")}</div>;
     return (
       <div className="h-full">
         <Suspense fallback={<PageFallback />}>
@@ -1049,8 +1040,6 @@ export function App() {
                         void openOfficialPage(u, flash);
                       })();
                     }}
-          onOpenGithub={() => void openUrl(GITHUB_REPO_URL).catch(() => flash(tr("打开链接失败")))}
-          onOpenPullRequest={() => void openUrl(`${GITHUB_REPO_URL}/compare`).catch(() => flash(tr("打开链接失败")))}
           // 侧栏常驻升级入口：升级横幅只在管家页 StatusLine 露出，长期待在 U-Workspace 的用户
           // 看不到升级（客户实锤）。侧栏在所有页都在，保证随时点得到。不受 updateDismissed 影响
           //（那只收起大横幅；这个小入口有新版就一直在）。
@@ -1198,7 +1187,7 @@ export function App() {
             <PanelBoundary name="statusline" variant="chrome">
             <StatusLine
               setupState={
-                tab === "localllm" || tab === "feedback" || tab === "xiapan" || tab === "skills" ||
+                tab === "airuntime" || tab === "localllm" || tab === "feedback" || tab === "xiapan" || tab === "skills" ||
                 (setupState?.next_step === "recharge" && (tab === "toolhub" || !deviceKey?.balance || deviceKey.charged || usingOwnKey))
                   ? null
                   : tab === "myai" || tab === "toolhub"
@@ -1240,8 +1229,7 @@ export function App() {
               />
             ) : tab === "manage" ? (
               <Manager
-                onGoCodex={tools.some(tool => tool.id === "codex-app" && tool.installed) ? () => setTab("codex") : undefined}
-                onGoPage={(tb) => setTab(tb as TabId)}
+                onGoPage={setTab}
                 onDeviceKeyChange={setDeviceKey}
                 onRecharge={(url) => openRechargeAndWatch(url)}
                 onAskAI={(prompt) => { setPendingChatPrompt({ prompt, engine: "uking", passportId: "ai-settings-repair" }); setTab("workbench"); }}
@@ -1256,8 +1244,6 @@ export function App() {
                 // 2026-10-03 收敛 2c：钱包只认全局这一份（App 的 deviceKey）——在「账号 · 充值」里充值、
                 // 刷新后页顶余额跟着动；Manager 自己取到的值仍经上面的 onDeviceKeyChange 推回来，不变。
                 deviceKey={deviceKey}
-                // 「账号 · 充值」子 tab 的内容 = 原侧栏「虾盘云 · 充值」页（Guide，下面 tab === "xiapan" 那支
-                // 原样保留）。用 render prop 注入，免得把 Guide 依赖的一串回调穿进 Manager。
                 renderAccount={(goSubtab) => (
                   <Suspense fallback={<PageFallback />}>
                     <Guide
@@ -1277,33 +1263,13 @@ export function App() {
             ) : tab === "airuntime" ? (
               <AiRuntime
                 onToast={flash}
-                onGoSetup={() => setTab("setup")}
+                onGoSetup={() => setTab("toolhub")}
+                onGoManage={() => setTab("manage")}
                 onGoSkillPack={() => setTab("skillpack")}
                 onAskAI={(prompt) => { setPendingChatPrompt({ prompt, engine: "uking", passportId: "airuntime-doctor" }); setTab("workbench"); }}
               />
-            ) : tab === "localllm" ? (
-              <LocalLLM onToast={flash} />
             ) : tab === "feedback" ? (
               <Feedback version={APP_VERSION} onToast={flash} />
-            ) : tab === "xiapan" ? (
-              <Guide
-                deviceKey={deviceKey}
-                onToast={flash}
-                onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)}
-                onRefreshBalance={() => refreshDeviceKey(false)}
-                onDeviceKeyChange={setDeviceKey}
-                onApplyXiapan={applyXiapan}
-                onUseOwnKey={() => setTab("manage")}
-              />
-            ) : tab === "codex" ? (
-              <CodexZone
-                tools={tools}
-                driver={driver}
-                onOpen={openTool}
-                onLaunch={launchTool}
-                onGoManage={() => setTab("manage")}
-                onToast={flash}
-              />
             ) : tab === "toolhub" ? (
               <>
                 {clawxLaunchFailed && clawxRepair && (
@@ -1396,30 +1362,25 @@ export function App() {
                   <Cpu size={15} />{tr("AI 设置")} · {tr("换模型 · 余额 · 用自己的 Key")}
                 </button>
               </div>
-            ) : (
+            ) : tab === "setup" && wizard ? (
               <>
                 <DriverBar driver={driver} deviceKey={deviceKey} onStart={startWizard} onInstallAll={startInstallAll} onRecharge={() => openRechargeAndWatch(deviceKey?.recharge_url)} />
-                {wizard && (
-                  <Wizard
-                    key={wizard.runId}
-                    preselect={wizard.preselect}
-                    lesson={wizard.lesson}
-                    targetsForTool={(id) => toolTargets(tools.find((tool) => tool.id === id) ?? { id })}
-                    onFinished={refresh}
-                    onHandoffToAssistant={(prompt) => {
-                      setPendingChatPrompt({ prompt, engine: "uking", passportId: "wizard-handoff" });
-                      setTab("workbench");
-                    }}
-                    onGoToolhub={() => setTab("toolhub")}
-                    startClaudeChat={<StartClaudeChat fromSetup onEnter={() => setTab("workbench")} />}
-                    onRecharge={(url) => openRechargeAndWatch(url ?? deviceKey?.recharge_url)}
-                  />
-                )}
-                {!wizard && (
-                  <ToolMarket tools={tools} onOpen={openTool} onLaunch={launchTool} clawxRepair={clawxRepair} />
-                )}
+                <Wizard
+                  key={wizard.runId}
+                  preselect={wizard.preselect}
+                  lesson={wizard.lesson}
+                  targetsForTool={(id) => toolTargets(tools.find((tool) => tool.id === id) ?? { id })}
+                  onFinished={refresh}
+                  onHandoffToAssistant={(prompt) => {
+                    setPendingChatPrompt({ prompt, engine: "uking", passportId: "wizard-handoff" });
+                    setTab("workbench");
+                  }}
+                  onGoToolhub={() => setTab("toolhub")}
+                  startClaudeChat={<StartClaudeChat fromSetup onEnter={() => setTab("workbench")} />}
+                  onRecharge={(url) => openRechargeAndWatch(url ?? deviceKey?.recharge_url)}
+                />
               </>
-            )}
+            ) : null}
             </Suspense>
             </PanelBoundary>
           </div>
@@ -1819,9 +1780,7 @@ export function toolTargets(t: Pick<ToolInfo, "id" | "config_target">): string[]
 
 // Keep the first row focused. Pi, Hermes and DSH remain under more tools.
 export const RECOMMENDED_TOOLS: readonly string[] = ["claude-code", "codex", "antigravity-cli"];
-const RETIRED_INSTALLS = new Set(["workbuddy", "codex-app", "clawx", "openclaw"]);
-
-export const DAILY_APPS = new Set(["uu-remote"]);
+const RETIRED_INSTALLS = new Set(["uu-remote", "workbuddy", "codex-app", "clawx", "openclaw"]);
 
 /**
  * 工具 id → 后端 `discover_tools` 用的探测名（`ToolDiscovery.name`）。
@@ -1937,119 +1896,4 @@ const UNINSTALLABLE = new Set([
 export function canUninstallTool(tool: Pick<ToolInfo, "id" | "launch_app">): boolean {
   // DSH 卸载动作只会清理 npm 版，不能拿它卸载桌面程序。
   return tool.launch_app !== "dsh-desktop" && UNINSTALLABLE.has(tool.id);
-}
-
-/* ---------------- 工具市场 ---------------- */
-
-function ToolMarket({
-  tools,
-  onOpen,
-  clawxRepair,
-  onLaunch,
-}: {
-  tools: ToolInfo[];
-  onOpen: (t: ToolInfo) => void;
-  clawxRepair: React.ReactNode;
-  onLaunch: (t: ToolInfo) => void;
-}) {
-  const { t: tr } = useI18n();
-  return (
-    <section className="rounded-card border border-white/[0.06] bg-bg-2/80 backdrop-blur-sm px-5 py-5 shadow-card">
-      <header className="flex items-center justify-between mb-4">
-        <div>
-          <h2 className="text-[15px] font-semibold text-ink-0 flex items-center gap-2">
-            <Sparkles size={16} className="text-accent" />
-            {tr("AI 工具市场")}
-          </h2>
-          <p className="text-[12px] text-ink-3 mt-0.5">
-            {tr("按需安装，装好点「打开」即可用。")}
-          </p>
-        </div>
-      </header>
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-        {tools.map((t) => (
-          <div
-            key={t.id}
-            className="group flex flex-col rounded-lg border border-white/[0.06] bg-white/[0.02] hover:border-white/[0.10] px-4 py-3.5 transition-colors"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <span className="grid place-items-center w-9 h-9 rounded-md bg-bg-3">
-                <ToolIcon tool={t.id} size={22} active={t.installed} />
-              </span>
-              <StatePill
-                tone={t.installed ? "success" : t.action === "install" ? "warning" : "neutral"}
-                label={t.installed ? tr("已安装") : t.action === "install" ? tr("可一键安装") : tr("官网指引")}
-              />
-            </div>
-            <div className="mt-2.5 text-[13px] font-medium text-ink-1">{t.name}</div>
-            <p className="mt-1 text-[11px] text-ink-3 leading-snug line-clamp-2 min-h-[30px]">{t.summary}</p>
-            <div className="mt-3 flex gap-2">
-              {t.installed && t.launch_app ? (
-                // 已装的 GUI 应用（ClawX / Codex 桌面版）→ 打开应用。
-                <>
-                  <button
-                    onClick={() => onLaunch(t)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 h-8 rounded-md bg-accent text-white text-[12px] font-semibold hover:bg-accent-600"
-                  >
-                    <Sparkles size={13} /> {tr("打开应用")}
-                  </button>
-                </>
-              ) : t.installed && t.launch_cmd ? (
-                <>
-                  <button
-                    onClick={() => onLaunch(t)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 h-8 rounded-md bg-accent text-white text-[12px] font-semibold hover:bg-accent-600"
-                  >
-                    <TerminalIcon size={13} /> {tr("打开终端")}
-                  </button>
-                  <button
-                    onClick={() => onOpen(t)}
-                    className="inline-flex items-center justify-center px-3 h-8 rounded-md border border-white/[0.10] text-ink-3 text-[11px] hover:bg-white/[0.04]"
-                    title={tr("重新安装 / 更新")}
-                  >
-                    <RefreshCw size={12} />
-                  </button>
-                </>
-              ) : (
-                <button
-                  onClick={() => onOpen(t)}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 h-8 rounded-md border border-white/[0.10] text-ink-1 text-[12px] font-medium hover:bg-white/[0.04]"
-                >
-                  {t.installed ? tr("已安装（从应用列表打开）") : t.action === "install" ? tr("一键安装") : tr("了解 / 安装")}
-                </button>
-              )}
-              {t.id === "clawx" && clawxRepair}
-            </div>
-          </div>
-        ))}
-      </div>
-    </section>
-  );
-}
-
-/* ---------------- 复用小件 ---------------- */
-
-
-function StatePill({
-  tone,
-  label,
-}: {
-  tone: "success" | "warning" | "neutral";
-  label: string;
-}) {
-  const cls: Record<string, string> = {
-    success: "bg-success-500/10 text-success-400 border-success-500/25",
-    warning: "bg-accent/15 text-accent border-white/[0.10]",
-    neutral: "bg-white/[0.04] text-ink-2 border-white/[0.06]",
-  };
-  return (
-    <span
-      className={cn(
-        "inline-flex items-center px-2 h-5 rounded text-[10px] font-mono uppercase tracking-wider border whitespace-nowrap",
-        cls[tone],
-      )}
-    >
-      {label}
-    </span>
-  );
 }

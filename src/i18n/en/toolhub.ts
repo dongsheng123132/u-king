@@ -151,7 +151,6 @@ export const toolhub: Record<string, string> = {
   // 2026-10-03 收敛方案 §3.2：「可安装」区分三组。「推荐」复用中央字典已有条目
   // （tools.ts / onboarding.ts），这里只补两个带数量的折叠组标题。
   "更多 AI 工具（{n}）": "More AI tools ({n})",
-  "日常软件（{n}）": "Everyday software ({n})",
 
   // 2026-11-27 小白三步快速上手（一键安装 · 一键充值 · 一键使用）
   "全部就绪": "All set",

@@ -3,18 +3,24 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
+$oldDemo = $env:VITE_UKING_DEMO_UNINSTALLER
+$oldTarget = $env:CARGO_TARGET_DIR
 Push-Location $root
 try {
-  # 必须经 Tauri CLI 打包：它会把 dist 内嵌到 exe。直接 cargo build 会保留开发用 localhost，
-  # 双击后就会出现“localhost 拒绝连接”。--no-bundle 只生成绿色 exe，不做安装包。
-  pnpm tauri build --features demo-uninstaller --no-bundle
+  # 前端资源和 Rust 可执行文件都用专用目录，避免覆盖普通版构建。
+  $env:VITE_UKING_DEMO_UNINSTALLER = "1"
+  $env:CARGO_TARGET_DIR = Join-Path $root 'src-tauri/target/demo-uninstaller'
+  pnpm tauri build --config scripts/tauri.demo.json --features demo-uninstaller --no-bundle
+  if ($LASTEXITCODE -ne 0) { throw "Demo uninstaller build failed." }
 
   $outDir = Join-Path $root 'dist-demo-uninstaller'
   New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-  Copy-Item -LiteralPath (Join-Path $root 'src-tauri\target\release\u-king-mini.exe') `
+  Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release/u-king-mini.exe') `
     -Destination (Join-Path $outDir 'U-King-演示卸载工具.exe') -Force
   Write-Host "已生成：$(Join-Path $outDir 'U-King-演示卸载工具.exe')"
 }
 finally {
+  $env:CARGO_TARGET_DIR = $oldTarget
+  $env:VITE_UKING_DEMO_UNINSTALLER = $oldDemo
   Pop-Location
 }
