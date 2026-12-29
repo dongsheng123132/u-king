@@ -60,8 +60,7 @@ function closeUnconfirmedTools(items: Item[]): Item[] {
     ? { ...it, done: true, isError: true, unconfirmed: true } : it);
 }
 
-/** 「多久没新动静就该提醒一句」。后端的硬死线是 300s（agent/claude.rs::STALL_SECS），
- *  这里 90s 就先开口 —— 提醒在前、动手在后，别让人先干等五分钟再看到一句「已自动停止」。 */
+/** 界面先提醒，实际等待时限由后端按模型、压缩、工具和重试阶段决定。 */
 const IDLE_HINT_SECS = 90;
 
 /** 卡住的时候**它到底停在哪一步**。跟后端 `agent/mod.rs::TurnLog` 的阶段一一对应，
@@ -201,6 +200,17 @@ export function humanizeError(raw: string, account: boolean | BillingSource = fa
   const has = (...keys: string[]) => keys.some((k) => s.includes(k));
   const billing: BillingSource = account === true ? "official" : account === false ? "unknown" : account;
   const ownAccount = billing === "official" || billing === "other";
+  if (has("[upstream_timeout]") || /\b(?:http|api error)\s*:?\s*524\b/.test(s))
+    return ["模型服务等待超时", "请先核对本轮结果和消费记录，确认哪些步骤还没完成，再决定是否继续。"];
+  if (has("[upload_interrupted]"))
+    return ["本轮连接中断", "请先核对已有文件和任务进度。若附件较大，可以按页或章节分开发送。"];
+  if (has("[upload_too_large]"))
+    return ["本轮请求过大", "请按页或章节拆分附件，已有记录仍可查看。"];
+  if (has("[empty_stream]"))
+    return ["上游未返回有效回复", "请先核对已有文件和执行进度，避免重复操作。"];
+  if (has("input exceeds the context window", "context_length_exceeded", "prompt is too long",
+    "context window exceeded", "maximum context length", "输入超过模型上下文上限", "request too large (max 32mb)"))
+    return ["本轮输入超过上下文上限", "请缩短输入，按页或章节读取大文件。已有记录仍可查看。"];
 
   /* 「起都起不来」和「跑起来又挂了」是两件事，处置完全相反 —— 前者才该去重装/重配驱动。
    *
@@ -342,8 +352,7 @@ export function humanizeError(raw: string, account: boolean | BillingSource = fa
     ];
   if (has("command not found", "不是内部或外部命令", "enoent", "is not recognized"))
     return ["找不到这个程序", "多半是它没装好。去「装 AI」页重装一次，装完会自动验证。"];
-  if (has("context", "too long", "maximum context", "token limit"))
-    return ["这一轮聊太长了，超出了模型能记住的上限", "点输入框旁边的「清空对话」开个新会话，把关键信息重说一遍。"];
+
   /* thinking-400（2026-09-07 定性，new-api#6939 / PR#6998 同类）：
    * 网关 Anthropic→DeepSeek 转换时剥掉 thinking signature / reasoning_content，续轮回放即 400；
    * 另一触发是中途换模型 + --resume 旧 sid（claude.rs 换模型自动断续接盖住后者）。
@@ -652,6 +661,27 @@ export function ChatPanel({
   }, []);
 
   const recovery = useMemo(() => busy ? undefined : latestGap(items), [busy, items]);
+  const freshContext = agent === "claude" && recovery?.contextFull === true && !recovery.uncertain;
+  function draftHandoff() {
+    if (!freshContext || inFlightRef.current || describingCountRef.current || isClosingRef.current?.()) return;
+    // Only a short, visible reply can be quoted. Never include tools, attachments or error details.
+    const history = currentItems.current;
+    let excerpt = "";
+    for (let i = lastUser(history) - 1; i >= 0; i--) {
+      const row = history[i];
+      if (row.kind !== "text" || row.role !== "assistant" || row.detail || !row.text.trim() ||
+          row.text.length > 1200 || /(```|data:|[A-Za-z0-9+/=]{80})/.test(row.text)) continue;
+      excerpt = Array.from(row.text.trim()).slice(0, 320).join("");
+      break;
+    }
+    const draft = [
+      t("请先核对任务进度，只指出待确认事项，不执行操作。"),
+      excerpt && t("上一轮回复节选（仅供核对）") + "\n" + JSON.stringify(excerpt),
+      t("待补充的目标和文件范围"),
+    ].filter(Boolean).join("\n\n");
+    setInput(old => old || draft);
+    inputRef.current?.focus();
+  }
   const showSpent = useMemo(() => spentTok > 0 && items.filter((it) => it.kind === "usage").length >= 2, [items, spentTok]);
   const tail = useMemo(() => recovery ? items.slice(lastUser(items) + 1) : [], [items, recovery]);
   const reviewFiles = useMemo(() => recovery && <ReviewFiles onPreview={onPreview} cwd={cwd}
@@ -706,9 +736,11 @@ export function ChatPanel({
       }
       // 瞬时状态（网络重连）——同样不进消息流，只更新那一行提示
       if (kind === "notice") {
-        setNotice(ev.text ?? "");
+        setNotice(ev.compact === "begin" ? t("正在压缩对话历史…")
+          : ev.compact === "end" ? t("历史已压缩，正在等待回复…") : ev.text ?? "");
         return;
       }
+      if (kind === "text" || kind === "text_done" || kind === "tool_start") setNotice(null);
       if (kind === "text" || kind === "text_done") {
         // React 可能重放更新函数。流式片段不在函数中修改 ref，也不原地修改上一帧。
         const append = streaming.current;
@@ -760,7 +792,7 @@ export function ChatPanel({
           const raw = (ev.message && String(ev.message).trim()) || t("{agent} 退出码 {code}", { agent, code: ev.code ?? "?" });
           // 优先使用本轮后端事件携带的真实计费归属，彻底避免界面 driver 快照过期或串轮。
           const billing: BillingSource = evBilling ?? turnBillingRef.current;
-          const known = humanizeError(raw, billing);
+          const known = humanizeError(ev.context_full === true ? "context_length_exceeded" : raw, billing);
           // 🔴 后端确认「本机配置把上下文上限写死成很小的值」时，**别再说「聊太长了」**：
           // 那种情况开新会话照样撞墙（2026-11-23 客户实拍：一句「你好」必挂）。
           // 结构化诊断只读配置文件，改不改由人决定 —— 这里只把「在哪个文件的哪个键」说清楚。
@@ -797,6 +829,8 @@ export function ChatPanel({
     const gap = pendingTurn();
     const turnId = gap.turnId;
     // 必须在 CLI 开始操作之前写入可核对的轮次。无法写入时保留旧存档和草稿。
+    const prior = latestGap(currentItems.current);
+    const detach = agent === "claude" && prior?.contextFull === true && !prior.uncertain;
     const history: Item[] = [...currentItems.current, { kind: "text", role: "user", text, gap }];
     inFlightRef.current = true;
     onBusyChangeRef.current?.(true);
@@ -826,7 +860,8 @@ export function ChatPanel({
     setCmd(null);
     scrollToEnd();
     const sendModel = modelPicker ? modelPicker.value : model;
-    await invokeTurn(`${agent}_send`, { taskId, turnId, prompt: text, cwd, model: sendModel || null, system: system ?? null }, applyEvent);
+    await invokeTurn(`${agent}_send`, { taskId, turnId, prompt: text, cwd, model: sendModel || null, system: system ?? null,
+      ...(detach ? { freshContext: true } : {}) }, applyEvent);
     return true;
   }, [taskId, cwd, applyEvent, scrollToEnd, agent, system, model, modelPicker, onStatus, persist, ready, onFirstPrompt]);
 
@@ -1036,7 +1071,8 @@ export function ChatPanel({
           <TurnRecovery gap={recovery} engine={agent} taskId={taskId} restore={restore} files={reviewFiles}
             hasOpenTools={tail.some(it => it.kind === "tool" && !!it.unconfirmed)}
             hasOutput={tail.some(it => it.kind === "tool" || (it.kind === "text" && !!it.text.trim() && !it.detail))}
-            draft={describing || input || pendingImages.length ? undefined : (text) => {
+            onHandoff={freshContext && !describing && !input && !pendingImages.length ? draftHandoff : undefined}
+            draft={freshContext || describing || input || pendingImages.length ? undefined : (text) => {
               setInput(text);
               inputRef.current?.focus();
             }} />

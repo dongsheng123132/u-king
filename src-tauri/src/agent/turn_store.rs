@@ -45,6 +45,8 @@ struct Record {
     at: u64,
     events: usize,
     status: String,
+    #[serde(default)]
+    context_full: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<String>,
 }
@@ -90,7 +92,7 @@ impl Key {
             return;
         }
         if dir(&installer::uking_home(), true)
-            .and_then(|d| self.save(&d, events, status, text, now()))
+            .and_then(|d| self.save(&d, events, status, text, done["context_full"] == true, now()))
             .is_err()
         {
             crate::ulog::write("chat", "temporary turn receipt unavailable");
@@ -102,6 +104,7 @@ impl Key {
         events: usize,
         status: &str,
         text: Option<&str>,
+        context_full: bool,
         at: u64,
     ) -> io::Result<()> {
         let record = Record {
@@ -109,6 +112,7 @@ impl Key {
             at,
             events,
             status: status.into(),
+            context_full: self.claude && status == "error" && context_full,
             text: text
                 .filter(|s| {
                     self.claude && status == "ok" && s.len() <= MAX_TEXT && !s.trim().is_empty()
@@ -154,6 +158,9 @@ impl Key {
             return None;
         }
         let mut result = json!({"events":r.events,"done":{"kind":"done","status":r.status}});
+        if self.claude && r.status == "error" && r.context_full {
+            result["done"]["context_full"] = Value::Bool(true);
+        }
         if let Some(text) = r.text.filter(|s| {
             self.claude && r.status == "ok" && s.len() <= MAX_TEXT && !s.trim().is_empty()
         }) {
@@ -250,7 +257,7 @@ mod tests {
         let d = dir(&home, true).unwrap();
         let key = |engine, task, turn| Key::new(engine, task, turn).unwrap();
         let demo = key("claude", "../demo", "turn1");
-        demo.save(&d, 2497, "ok", Some("回复"), 1).unwrap();
+        demo.save(&d, 2497, "ok", Some("回复"), true, 1).unwrap();
         assert_eq!(
             demo.read(&dir(&home, false).unwrap(), 2).unwrap(),
             json!({"events":2497,"done":{"kind":"done","status":"ok"},"finalText":"回复"})
@@ -265,7 +272,8 @@ mod tests {
         }
         for (engine, status) in [("chat", "ok"), ("codex", "ok"), ("claude", "error")] {
             let k = key(engine, "demo", "turn3");
-            k.save(&d, 1, status, Some("private"), 1).unwrap();
+            k.save(&d, 1, status, Some("private"), true, 1).unwrap();
+            assert_eq!(k.read(&d, 2).unwrap()["done"]["context_full"] == true, engine == "claude" && status == "error");
             assert!(k.read(&d, 2).unwrap().get("finalText").is_none());
         }
         d.write_file(OsStr::new(&demo.name), b"{", false, || Ok(()))

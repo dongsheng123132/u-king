@@ -120,7 +120,7 @@ async function open(engine, options = {}, page) {
           case "chat_send": case "claude_send": case "codex_send":
             await window.recordSend?.(args.messages);
             return new Promise((resolve) => window.turns.push({
-              cmd, mode: args.approvalMode, workspace: args.workspace, task: args.taskId, id: args.turnId, text: args.prompt ?? args.messages.at(-1).content,
+              cmd, mode: args.approvalMode, workspace: args.workspace, task: args.taskId, id: args.turnId, fresh: args.freshContext, text: args.prompt ?? args.messages.at(-1).content,
               push: (event) => args.onEvent.onmessage(event), release: resolve,
             }));
           case "chat_interrupt": case "claude_interrupt": case "codex_interrupt":
@@ -845,6 +845,65 @@ try {
   await checkPanelMigration();
   await checkPanelRecovery();
   await checkDoneOrdering();
+  const long = await open("claude");
+  await send(long, "demo first");
+  await finish(long, [{ kind: "text_done", text: "demo earlier report" }], "ok");
+  await send(long, "demo too much context");
+  await long.evaluate(() => window.turns.at(-1).push({kind: "notice", compact: "begin"}));
+  await long.getByText("正在压缩对话历史…", {exact:true}).waitFor();
+  await long.evaluate(() => window.turns.at(-1).push({kind: "notice", compact: "end"}));
+  await long.getByText("历史已压缩，正在等待回复…", {exact:true}).waitFor();
+  await finish(long, [
+    {kind:"tool_start", id:"demo", name:"Read"},
+    {kind:"tool_end", id:"demo", name:"Read", output:"demo-private-tool"},
+    {kind:"done", status:"error", context_full:true, message:"Your input exceeds the context window of this model."},
+  ], null);
+  await long.getByTestId("compact-recovery").waitFor();
+  const history = () => long.evaluate(async () => JSON.parse((await window.readPanel("demo-claude")).raw));
+  await long.waitForFunction(() => window.savedPanels["demo-claude"]?.includes('"contextFull":true'));
+  const beforeHandoff = await history();
+  assert.ok(beforeHandoff.some(row => row.kind === "tool" && row.output === "demo-private-tool"));
+  await reload(long);
+  const handoff = recovery(long).getByTestId("compact-recovery");
+  await handoff.waitFor();
+  await recovery(long).getByText("在新对话中继续", {exact:true}).waitFor();
+  await editor(long).fill("demo existing draft");
+  await handoff.getByRole("button").waitFor({state: "hidden"});
+  assert.equal(await editor(long).inputValue(), "demo existing draft");
+  await editor(long).fill("");
+  await handoff.getByRole("button").click();
+  const draft = await editor(long).inputValue();
+  assert.match(draft, /demo earlier report/);
+  assert.doesNotMatch(draft, /demo-private-tool|too much context|input exceeds/);
+  assert.equal(await long.evaluate(() => window.turns.length), 0);
+  await long.getByText("demo earlier report", {exact:true}).first().waitFor();
+  assert.deepEqual(await history(), beforeHandoff);
+  await send(long, "demo check progress only");
+  assert.equal(await long.evaluate(() => window.turns[0].text), "demo check progress only");
+  assert.deepEqual((await history()).slice(0, beforeHandoff.length), beforeHandoff);
+  assert.equal(await long.evaluate(() => window.turns.at(-1).fresh), true);
+  await finish(long, [{kind:"text_done",text:"demo saved"}], "ok");
+  await send(long, "demo next");
+  assert.equal(await long.evaluate(() => window.turns.at(-1).fresh), undefined);
+  await finish(long, [{kind:"done",status:"error",message:"context canceled"}], null);
+  assert.equal(await long.getByTestId("compact-recovery").count(), 0);
+  assert.deepEqual((await history()).slice(0, beforeHandoff.length), beforeHandoff);
+  await long.close();
+  console.log("passed local compaction handoff and fresh manual send");
+  for (const [message, label] of [
+    ["API Error: 524 [upstream_timeout]", "模型服务等待超时"],
+    ["API Error: 502 [upload_interrupted]", "本轮连接中断"],
+    ["API Error: 413 [upload_too_large]", "本轮请求过大"],
+  ]) {
+    const problem = await open("claude");
+    await send(problem, "demo request");
+    await finish(problem, [{kind:"done",status:"error",message}], null);
+    await problem.getByText(label, {exact:false}).first().waitFor();
+    assert.equal(await problem.getByTestId("compact-recovery").count(), 0);
+    assert.equal(await problem.evaluate(() => window.turns.length), 1);
+    await problem.close();
+  }
+  console.log("passed upload and provider failures without replay");
   const slow = await open("claude");
   await send(slow, "demo slow reply");
   await finish(slow, [{ kind: "session" }, { kind: "done", status: "timeout", stall_secs: 630 }], null);

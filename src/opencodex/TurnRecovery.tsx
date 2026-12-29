@@ -12,6 +12,7 @@ export type TurnGap = {
   stage?: Stage;
   seconds?: number;
   apiRetry?: boolean;
+  contextFull?: boolean;
   turnId?: string;
   received?: number;
   expected?: number;
@@ -23,6 +24,7 @@ export type TurnGap = {
 export function validStoredGap(gap?: TurnGap) {
   return gap === undefined || (!!gap && ["pending", "timeout", "interrupted", "incomplete"].includes(gap.status)
     && (gap.stage === undefined || ["startup", "tool", "await", "stream"].includes(gap.stage))
+    && (gap.contextFull === undefined || (gap.status === "incomplete" && typeof gap.contextFull === "boolean"))
     && (gap.apiRetry === undefined || typeof gap.apiRetry === "boolean")
     && (gap.seconds === undefined || validCount(gap.seconds))
     && (gap.received === undefined || validCount(gap.received))
@@ -36,7 +38,7 @@ export function pendingTurn() {
   return { status: "pending" as const, turnId, received: 0 };
 }
 
-export type TurnEnd = { kind: string; status?: string; message?: string; stall_secs?: number; api_retry?: boolean; received?: number; expected?: number; uncertain?: boolean; finalText?: string };
+export type TurnEnd = { kind: string; status?: string; message?: string; stall_secs?: number; api_retry?: boolean; context_full?: boolean; received?: number; expected?: number; uncertain?: boolean; finalText?: string };
 export function turnGap(event: TurnEnd, stage: Stage): TurnGap | undefined {
   switch (event.status) {
     case "ok": return undefined;
@@ -45,7 +47,8 @@ export function turnGap(event: TurnEnd, stage: Stage): TurnGap | undefined {
       seconds: validCount(event.stall_secs) ? event.stall_secs : undefined };
     case "interrupted":
     case "cancelled": return { status: "interrupted", uncertain: event.uncertain, received: event.received };
-    case "error":
+    case "error": return { status: "incomplete", uncertain: event.uncertain, received: event.received,
+      contextFull: event.context_full === true && !event.uncertain };
     case "incomplete": return { status: "incomplete", uncertain: event.uncertain, received: event.received };
     default: return { status: "pending", stage, received: event.received, expected: validCount(event.expected) ? event.expected : undefined,
       uncertain: event.uncertain, [liveGap]: true };
@@ -69,7 +72,7 @@ export function latestGap(items: Row[]) {
   const row = items[i];
   if (!row || !("gap" in row)) return undefined;
   // 只有错误气泡时按原错误指引处理。没有进度可核对，避免再建议一次询问。
-  if (row.gap?.status === "incomplete" && items.length === i + 2) {
+  if (row.gap?.status === "incomplete" && !row.gap.contextFull && items.length === i + 2) {
     const last = items[i + 1];
     if ("role" in last && last.role === "assistant" &&
       (("detail" in last && last.detail) || ("isError" in last && last.isError === true))) return undefined;
@@ -230,8 +233,9 @@ function readReceipt(taskId: string, engine: Engine, turnId: string) {
 }
 
 /** 只读本地回执。核对和续做按钮只填写可编辑的草稿，不附加原任务、命令或图片。 */
-export function TurnRecovery({ gap, draft, engine = "chat", taskId, restore, hasOutput, hasOpenTools, files }: {
+export function TurnRecovery({ gap, draft, onHandoff, engine = "chat", taskId, restore, hasOutput, hasOpenTools, files }: {
   files: ReactNode;
+  onHandoff?: () => void;
   gap?: TurnGap; draft?: (text: string) => void; engine?: Engine; taskId: string;
   restore: (gap: TurnGap, end: TurnEnd) => void; hasOutput: boolean; hasOpenTools: boolean;
 }) {
@@ -271,7 +275,9 @@ export function TurnRecovery({ gap, draft, engine = "chat", taskId, restore, has
   }, [gap, engine, taskId, restore, attempt, hasOutput, hasOpenTools]);
   if (!gap) return null;
   const open = expanded === gap;
-  const label = gap.status === "timeout"
+  const full = gap.contextFull && !gap.uncertain && engine === "claude";
+  const label = full ? t("在新对话中继续")
+    : gap.status === "timeout"
     ? gap.stage === "startup" ? t("上轮在启动时超时")
       : gap.stage === "tool" ? t("上轮在使用工具时超时")
       : gap.stage === "stream" ? t("上轮在输出途中超时") : t("上轮在等待回复时超时")
@@ -290,7 +296,17 @@ export function TurnRecovery({ gap, draft, engine = "chat", taskId, restore, has
       </div>
       {gap.seconds && gap.seconds > 0 ? t("已等待 {seconds} 秒，没有新进展。", { seconds: gap.seconds }) + " " : null}
       {gap.apiRetry && t("超时前模型接口正在重试，请检查网络和模型服务状态。")}
-      {t("本地核对不调用模型，不重跑任务。")}
+      {full ? (
+        <div data-testid="compact-recovery" className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span>{t("旧记录仍可查看。下次发送不会自动带入旧对话。")}</span>
+          {onHandoff && (
+            <button type="button" onClick={onHandoff}
+              className="py-1 font-medium text-accent hover:underline">
+              {t("起草交接说明（不发送）")}
+            </button>
+          )}
+        </div>
+      ) : t("本地核对不调用模型，不重跑任务。")}
       {open && <TurnReview gap={gap} taskId={taskId} engine={engine} hasOpenTools={hasOpenTools}
           hasOutput={hasOutput} files={files} draft={draft}>
         {canCheck && <button type="button" data-testid="check-receipt" disabled={checking}
