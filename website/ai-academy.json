@@ -6,42 +6,42 @@
       "summary": "U-King 内置 AI 作图，用 OpenAI 的 gpt-image-2，国内直连、不用 OpenAI 账号，文生图/改图/电商图都行。蓝皮书讲安装配置、红皮书讲进阶实战与变现，照着做就能上手。",
       "tag": "手册",
       "date": "2026-07-04",
-      "url": "https://u-claw.org.cn/uking/xueyuan/ai-image-blue.html"
+      "url": "https://www.u-claw.org.cn/uking/xueyuan/ai-image-blue.html"
     },
     {
       "title": "🤖 Claude Code 保姆级教程（蓝皮书+红皮书）",
       "summary": "Anthropic 官方命令行 AI 编程工具，最强项目级编程，国内可用、不用登录。蓝皮书讲安装配置、红皮书讲进阶实战与变现，照着做就能上手。",
       "tag": "手册",
       "date": "2026-07-04",
-      "url": "https://u-claw.org.cn/uking/xueyuan/claude-code-blue.html"
+      "url": "https://www.u-claw.org.cn/uking/xueyuan/claude-code-blue.html"
     },
     {
       "title": "🦞 ClawX 保姆级教程（蓝皮书+红皮书）",
       "summary": "图形版全能 AI 助手，像微信一样点点就能用，作图写作多模态都行。蓝皮书讲安装配置、红皮书讲进阶实战与变现，照着做就能上手。",
       "tag": "手册",
       "date": "2026-07-04",
-      "url": "https://u-claw.org.cn/uking/xueyuan/clawx-blue.html"
+      "url": "https://www.u-claw.org.cn/uking/xueyuan/clawx-blue.html"
     },
     {
       "title": "⌨️ Codex CLI 保姆级教程（蓝皮书+红皮书）",
       "summary": "OpenAI 官方命令行 AI 编程工具，国内可用、不用登录 OpenAI。蓝皮书讲安装配置、红皮书讲进阶实战与变现，照着做就能上手。",
       "tag": "手册",
       "date": "2026-07-04",
-      "url": "https://u-claw.org.cn/uking/xueyuan/codex-blue.html"
+      "url": "https://www.u-claw.org.cn/uking/xueyuan/codex-blue.html"
     },
     {
       "title": "🪽 Hermes 保姆级教程（蓝皮书+红皮书）",
       "summary": "Nous Research 开源 AI agent，做自动化与获客系统，自带网页控制台。蓝皮书讲安装配置、红皮书讲进阶实战与变现，照着做就能上手。",
       "tag": "手册",
       "date": "2026-07-04",
-      "url": "https://u-claw.org.cn/uking/xueyuan/hermes-blue.html"
+      "url": "https://www.u-claw.org.cn/uking/xueyuan/hermes-blue.html"
     },
     {
       "title": "🧠 Obsidian + AI 保姆级教程（蓝皮书+红皮书）",
       "summary": "把 AI 接进 Obsidian 笔记库，打造会自动整理、写作、检索的第二大脑。蓝皮书讲安装配置、红皮书讲进阶实战与变现，照着做就能上手。",
       "tag": "手册",
       "date": "2026-07-04",
-      "url": "https://u-claw.org.cn/uking/xueyuan/obsidian-blue.html"
+      "url": "https://www.u-claw.org.cn/uking/xueyuan/obsidian-blue.html"
     },
     {
       "title": "★ 用 ClawX 做事:找技能 → 配模型 → 开干",

@@ -13,6 +13,13 @@
     'https://cloud.u-claw.org/download/',
   ];
 
+  // A mirror should offer a way back to the primary site, not link to itself.
+  const mirror = find('[data-site-mirror]');
+  if (mirror && ['u-king.org', 'www.u-king.org'].includes(location.hostname)) {
+    mirror.href = find('link[rel=canonical]').href;
+    mirror.textContent = t('国内官网', 'Main site');
+  }
+
   let timer;
   function notify(message) {
     clearTimeout(timer);

@@ -1,14 +1,9 @@
-# u-king.org → u-claw.org.cn/uking/ 整站跳转（Vercel）
+# U-King 海外镜像
 
-U-King 官网的唯一真相源是 `website/`，由 `scripts/release-uking.mjs` 发布到已备案域名
-`https://u-claw.org.cn/uking/`（国内可达，客户端主地址也是它）。
+[国内官网](https://www.u-claw.org.cn/uking/)是默认入口和规范地址。海外镜像 `u-king.org` 和 `www.u-king.org` 从根路径直接提供同一份中英文页面、教程、安装脚本和静态资源。两个站点共用 [website/](../../website/)，只在那里修改页面。
 
-`u-king.org` / `www.u-king.org` 未在国内备案，不能放在国内服务器上
-（80 端口会被云厂商重定向到备案拦截页、443 部分网络按 SNI 断开握手，证书也续不了）。
-所以 `.org` 只放在 Vercel 上做一件事：**把任意路径 308 跳到 `.cn` 镜像的同一路径**，
-证书由 Vercel 自动管理。内容只有一份，发版不需要再同步这里。
+在仓库根目录执行 `node deploy/vercel-u-king-org/prepare.mjs`，命令会把 Git 跟踪的网页资源复制到新的临时目录，输出该目录位置，不联网、不部署。发布时使用该目录作为项目根，不能直接发布本配置目录。国内站和海外站使用同一提交。
 
-- 本目录只有 `vercel.json`（不要往里加注释字段：Vercel 会做严格 schema 校验，构建直接失败）。
-- 部署：在本目录执行 `vercel deploy --prod`（项目名 `u-king-org`，域名 `u-king.org`、`www.u-king.org`）。
-- 客户端里 `www.u-king.org/...` 只是备用地址；跳转后照常拿到 `.cn` 上的同一文件，
-  `irm https://www.u-king.org/dl.ps1 | iex` 也会跟随跳转。
+- 版本清单由发布流程补全摘要和签名，镜像的 `/version.json` 从 OSS 读取，避免静态模板覆盖已签名的清单。
+- 旧版客户端的 `/download/` 链接转到已有的 OSS 下载目录。安装包、版本号和签名仍由原发布流程管理。
+- 站点切换后要用无缓存请求检查两个海外域名的首页和英文页均保持在原站，旧的永久跳转可能仍在浏览器缓存中。核对版本清单、安装包长度及摘要，再验证旧下载链接。

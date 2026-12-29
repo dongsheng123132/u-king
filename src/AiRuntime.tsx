@@ -13,7 +13,6 @@ import { ACTION, createTauriActionClient } from "./generated/action-client";
 // 使用数据面板（metrics.rs 的 GUI 投影）。同样是独立组件，删它只动本文件。
 import { MetricsPanel } from "./components/MetricsPanel";
 import { buildDoctorPrompt, type DoctorReport as Doctor } from "./airuntime/doctorPrompt";
-import { APP_VERSION } from "./version";
 
 const callAction = createTauriActionClient(invoke, {
   command: "action_parity_call",
@@ -115,8 +114,6 @@ export function AiRuntime({ onToast, onGoSetup, onGoManage, onGoSkillPack, onAsk
   const { t } = useI18n();
   const [report, setReport] = useState<Doctor | null>(null);
   const [before, setBefore] = useState<number | null>(null);
-  const [rank, setRank] = useState<{ report: Doctor; value: number | null }>();
-  const ranking = useRef(false);
   const checkId = useRef(0);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -134,7 +131,6 @@ export function AiRuntime({ onToast, onGoSetup, onGoManage, onGoSkillPack, onAsk
   const doctor = useCallback(async (): Promise<Doctor | null> => {
     const id = ++checkId.current;
     setBefore(null);
-    setRank(undefined);
     setBusy((b) => b ?? "doctor");
     try {
       const raw = await invoke<string>("airuntime_doctor");
@@ -156,26 +152,6 @@ export function AiRuntime({ onToast, onGoSetup, onGoManage, onGoSkillPack, onAsk
     void doctor();
     return () => { checkId.current++; };
   }, [doctor]);
-
-  const compareScore = async () => {
-    if (!report || busy || ranking.current) return;
-    ranking.current = true;
-    const id = checkId.current;
-    setBusy("rank");
-    try {
-      if (!await askConfirm(t("本次仅发送分数（{score}）、U-King 版本（{version}）和系统类型，向 U-King 查询排名。是否继续？",
-        { score: report.score, version: APP_VERSION })) || id !== checkId.current) return;
-      const request_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
-      const r = await callAction(ACTION.RUNTIME_OPTIMIZER_RANK, { score: report.score, request_id }, {confirmed:true});
-      const p = r.ok && r.result.score === report.score ? r.result.percentile : null;
-      setRank({ report, value: typeof p === "number" && p >= 0 && p <= 100 ? p : null });
-    } catch {
-      setRank({ report, value: null });
-    } finally {
-      ranking.current = false;
-      setBusy(null);
-    }
-  };
 
   // 云端「AI 工具最新提示」：只读探针命中的才返回；网络失败静默（回落内嵌兜底），不影响体检。
   useEffect(() => {
@@ -346,7 +322,7 @@ export function AiRuntime({ onToast, onGoSetup, onGoManage, onGoSkillPack, onAsk
   const passes = report.checks.filter((c) => c.status === "pass");
   const infos = report.checks.filter((c) => c.status === "info");
   const score = Number.isInteger(report.score) && report.score >= 0 && report.score <= 100 ? report.score : null;
-  const currentRank = rank?.report === report ? rank : undefined;
+  const tier = report.rank_tier;
   const nToken = misses.filter((c) => GAINS[c.id]?.tag === "省Token").length;
   const nCrash = misses.filter((c) => GAINS[c.id]?.tag === "防翻车").length;
 
@@ -376,17 +352,14 @@ export function AiRuntime({ onToast, onGoSetup, onGoManage, onGoSkillPack, onAsk
           <div className="text-[12px] text-ink-3 mt-1">
             {t("已达标 ")}<b className="text-ink-0">{passes.length}</b>{t(" 项 · 可优化 ")}<b className="text-ink-0">{misses.length}</b>{t(" 项")}
           </div>
-          {score !== null && !err && <div className="mt-2 flex flex-wrap items-center gap-2 text-xs" role="status">
-            {currentRank?.value != null ? <span data-testid="optimizer-rank" className="rounded-lg bg-accent/10 px-2 py-1 font-semibold text-accent">
-              {t("超过 {n}% 的参评成绩", { n: currentRank.value })}
-            </span> : <>
-              <button data-action-id={ACTION.RUNTIME_OPTIMIZER_RANK} disabled={!!busy}
-                className="font-semibold text-accent hover:underline disabled:opacity-50" onClick={compareScore}>
-                {busy === "rank" ? t("查询排名中…") : t("查看排名")}
-              </button>
-              <span className="text-ink-3">{currentRank ? t("未取得排名，保留本机分数。") : t("满分 100，确认后才报分")}</span>
-            </>}
-          </div>}
+          {score !== null && !err && tier != null && Number.isInteger(tier) && tier >= 1 && tier <= 10 && (
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-xs" role="status">
+              <span data-testid="optimizer-rank" className="rounded-lg bg-accent/10 px-2 py-1 font-semibold text-accent">
+                {t("预估排位 · 第 {n} 档", { n: tier })}
+              </span>
+              <span className="text-ink-3">{t("本机估算，共 10 档，90 分起为第 1 档")}</span>
+            </div>
+          )}
           {(nToken > 0 || nCrash > 0) && (
             <div className="flex items-center gap-1.5 mt-2 flex-wrap">
               {nToken > 0 && (

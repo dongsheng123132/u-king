@@ -14,7 +14,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { openOfficialPage } from "./officialPage";
+import { OFFICIAL_SITE, openOfficialSite } from "./officialPage";
 import { openRecharge } from "./lib/recharge";
 import type { DeviceKey, DriverStatus, EffectiveConfig } from "./lib/types";
 import {
@@ -596,7 +596,7 @@ export function App() {
     } catch (e) {
       if (installing) {
         flash(tr("安装包下载失败：") + String(e) + tr(" —— 已为你打开官网下载页，手动下载安装即可"));
-        openUrl(update.installer_url || update.download_url || "https://u-claw.org.cn/uking/").catch(() => {});
+        openUrl(update.installer_url || update.download_url || OFFICIAL_SITE).catch(() => {});
       } else {
         void recheck();
         // 检查中断、上个升级还在收尾等情况都不会触发重装，避免误报已切换按钮。
@@ -1040,17 +1040,7 @@ export function App() {
           platform={env?.platform}
           theme={theme}
           onToggleTheme={() => setTheme((m) => (m === "dark" ? "light" : "dark"))}
-          // 官网 = 品牌域 u-king.org（2026-07 已从 Vercel 迁到自有服务器，与 u-claw.org.cn 同机，
-                    // 根路径 serve 落地页）。⚠️ 境内裸网 SNI reset（2026-08 实测）→ 不直开品牌域，
-                    // 先调 resolve_site_url 后端探测：u-claw.org.cn/uking/ 首选（境内 200），www.u-king.org 备选，
-                    // 全挂 fallback 国内地址——点击必须能出来（多 AI 会审 2026-08-27 裁决 P0）。
-                    onOpenSite={() => {
-                      void (async () => {
-                        let u = "https://u-claw.org.cn/uking/";
-                        try { u = await invoke<string>("resolve_site_url"); } catch { /* 保持 fallback */ }
-                        void openOfficialPage(u, flash);
-                      })();
-                    }}
+          onOpenSite={() => void openOfficialSite(flash)}
           // 侧栏常驻升级入口：升级横幅只在管家页 StatusLine 露出，长期待在 U-Workspace 的用户
           // 看不到升级（客户实锤）。侧栏在所有页都在，保证随时点得到。不受 updateDismissed 影响
           //（那只收起大横幅；这个小入口有新版就一直在）。

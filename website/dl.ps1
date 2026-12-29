@@ -6,7 +6,7 @@
 # 顺手检测并补上 WebView2 运行时（Tauri 应用必需，Win10 老机/精简系统常缺，缺了会白屏）。
 #
 # 用法（PowerShell 粘贴回车）：
-#   irm https://u-claw.org.cn/uking/dl.ps1 | iex
+#   irm https://www.u-claw.org.cn/uking/dl.ps1 | iex
 
 $ErrorActionPreference = 'Stop'
 
@@ -19,7 +19,7 @@ try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new() } catch {}
 #
 # 旧版这里写的是 u-king.org → cloud.u-claw.org，**把已验证可达的
 # u-claw.org.cn 整个漏在列表外**，而 CLAUDE.md 明写 cloud.u-claw.org 在部分
-# 网络会被 GFW SNI reset。客户执行的命令是 `irm https://u-claw.org.cn/uking/dl.ps1`
+# 网络会被 GFW SNI reset。客户执行的命令是 `irm https://www.u-claw.org.cn/uking/dl.ps1`
 # —— 脚本本身就是从 u-claw.org.cn 下来的，这条线 100% 通，却排不进下载列表，
 # 于是被封的客户先撞 u-king.org、再撞一条已知被封的域名。
 $VersionUrls = @(
@@ -92,7 +92,7 @@ if ($installed) {
     #    「一元运算符 -- 后面缺少表达式」的解析错误。
     # 唯一能传进参数的写法是先编成 scriptblock 再带参调用：
     Write-Host '     要强制重装，复制这一整行执行：' -ForegroundColor DarkGray
-    Write-Host '     &([scriptblock]::Create((irm https://u-claw.org.cn/uking/dl.ps1))) --force' -ForegroundColor DarkGray
+    Write-Host '     &([scriptblock]::Create((irm https://www.u-claw.org.cn/uking/dl.ps1))) --force' -ForegroundColor DarkGray
     Write-Host ''
     # `irm | iex` 从「运行」框起的窗口会在脚本返回瞬间关闭，不停一下客户根本看不到这行字。
     Write-Host '  按任意键关闭…' -ForegroundColor DarkGray

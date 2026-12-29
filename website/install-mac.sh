@@ -3,8 +3,8 @@
 #
 # 安装前按清单和应用包的真实版本校验，保留较新的本机版本。
 # 用法（终端粘贴回车）：
-#   curl -fsSL https://u-claw.org.cn/uking/install-mac.sh | sh
-#   curl -fsSL https://u-claw.org.cn/uking/install-mac.sh | sh -s -- --force   # 已最新也重装
+#   curl -fsSL https://www.u-claw.org.cn/uking/install-mac.sh | sh
+#   curl -fsSL https://www.u-claw.org.cn/uking/install-mac.sh | sh -s -- --force   # 已最新也重装
 set -e
 
 # 🔴 线路顺序必须与 src-tauri/src/installer.rs::VERSION_URLS 一致：
@@ -118,10 +118,10 @@ if [ -z "$LATEST" ]; then
   echo "  ⚠️  查不到最新版本（三条线路都没通，可能是网络或防火墙）。"
   if [ -n "$INSTALLED" ]; then
     echo "     你已安装的 v$INSTALLED 保持不变，可以正常使用。"
-    echo "     手动下载：https://u-claw.org.cn/uking/"
+    echo "     手动下载：https://www.u-claw.org.cn/uking/"
     exit 0
   fi
-  echo "     手动下载：https://u-claw.org.cn/uking/"
+  echo "     手动下载：https://www.u-claw.org.cn/uking/"
   exit 1
 fi
 
@@ -136,7 +136,7 @@ if [ -n "$INSTALLED" ]; then
   if [ "$INSTALLED" = "$LATEST" ] && [ -z "$FORCE" ]; then
     echo ""
     echo "  ✅ 已经是最新版（v$INSTALLED），无需重装。"
-    echo "     要强制重装：curl -fsSL https://u-claw.org.cn/uking/install-mac.sh | sh -s -- --force"
+    echo "     要强制重装：curl -fsSL https://www.u-claw.org.cn/uking/install-mac.sh | sh -s -- --force"
     echo ""
     exit 0
   fi
@@ -188,7 +188,7 @@ done
 
 if [ -z "$OK" ]; then
   echo ""
-  echo "  ❌ 三条线路都没下成。请稍后重试，或到 https://u-claw.org.cn/uking/ 手动下载。"
+  echo "  ❌ 三条线路都没下成。请稍后重试，或到 https://www.u-claw.org.cn/uking/ 手动下载。"
   if [ -n "$INSTALLED" ]; then
     echo "     你已安装的 v$INSTALLED 保持不变，可以正常使用。"
   fi

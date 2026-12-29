@@ -141,101 +141,24 @@ fn exec(args: &[&str], json_expected: bool) -> Result<String, String> {
     Ok(stdout)
 }
 
-// 用户逐次确认后才报分。只允许这三个字段离开本机，不传体检详情和本地请求号。
-fn score_request(score: u32) -> serde_json::Value {
-    serde_json::json!({"score":score, "version":env!("CARGO_PKG_VERSION"), "os":std::env::consts::OS})
-}
-
-fn parse_percentile(body: &[u8]) -> Option<f64> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    if value["ok"] == false || value["success"] == false || value["error"].as_str().is_some_and(|e| !e.is_empty()) {
-        return None;
-    }
-    value["percentile"].as_f64().filter(|v| (0.0..=100.0).contains(v))
-}
-
-pub fn report_score(dir: &std::path::Path, id: &str, score: u32) -> Result<f64, String> {
-    submit_once(dir, id, score, |body| {
-        let mut cmd = Command::new(crate::installer::system_tool("curl"));
-        cmd.args([
-            "-q", "-fsS", "--connect-timeout", "3", "--max-time", "6",
-            "-H", "Content-Type: application/json", "--data-binary", body,
-            "https://u-claw.org.cn/uking/score",
-        ]);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let output = cmd.output().ok()?;
-        if !output.status.success() { return None; }
-        parse_percentile(&output.stdout)
-    })
-}
-
-// 先独占创建本地凭据。超时或进程中断也不重放可能已经送达的 POST。
-fn submit_once(
-    dir: &std::path::Path, id: &str, score: u32, post: impl FnOnce(&str) -> Option<f64>,
-) -> Result<f64, String> {
-    use std::io::Write;
-    if score > 100 || id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err("invalid_input: score or request_id".into());
-    }
-    let error = "无法保留本机报分记录，已停止提交。";
-    std::fs::create_dir_all(dir).map_err(|_| error)?;
-    let path = dir.join(id);
-    let mut receipt = match std::fs::File::create_new(&path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            if path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= 128) {
-                let bytes = std::fs::read(path).unwrap_or_default();
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    if v["score"] == score {
-                        if let Some(p) = parse_percentile(&bytes) { return Ok(p); }
-                    }
-                }
-            }
-            return Err("conflict: 该次报分已处理，未重复提交。".into());
-        }
-        Err(_) => return Err(error.into()),
-    };
-    receipt.sync_all().map_err(|_| error)?;
-    let p = post(&score_request(score).to_string()).ok_or("暂时无法获取排名")?;
-    let result = serde_json::json!({"score":score, "percentile":p});
-    let _ = receipt.write_all(result.to_string().as_bytes());
-    Ok(p)
+/// 只按分数划十档，不使用用户样本。90–100 为第一档，0–9 为第十档。
+pub fn rank_tier(score: &serde_json::Value) -> Option<u64> {
+    let score = score.as_u64().filter(|&n| n <= 100)?;
+    Some(10 - (score / 10).min(9))
 }
 
 #[cfg(test)]
 mod score_tests {
-    use super::*;
+    use super::rank_tier;
+    use serde_json::json;
 
     #[test]
-    fn ranking_requires_explicit_consent_and_real_percentiles() {
-        let denied = crate::actions::run(crate::actions::OPTIMIZER_RANK, serde_json::json!({
-            "score":85, "request_id":"abcde000000000000000000000000000"
-        }));
-        assert!(denied.is_err());
-        assert_eq!(parse_percentile(br#"{"percentile":0}"#), Some(0.0));
-        assert_eq!(parse_percentile(br#"{"percentile":98.4}"#), Some(98.4));
-        for raw in [r#"{"percentile":105}"#, r#"{"percentile":-1}"#, "offline", r#"{"ok":false,"percentile":80}"#, "{}"] {
-            assert_eq!(parse_percentile(raw.as_bytes()), None);
+    fn local_tiers_include_both_limits_and_do_not_invent_missing_scores() {
+        for (score, expected) in [(0, 10), (9, 10), (10, 9), (71, 3), (89, 2), (90, 1), (100, 1)] {
+            assert_eq!(rank_tier(&json!(score)), Some(expected));
         }
-    }
-
-    #[test]
-    fn reports_once_with_only_three_fields_and_no_automatic_retry() {
-        let dir = std::env::temp_dir().join(format!("uking-rank-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let id = "a".repeat(32);
-        assert_eq!(submit_once(&dir, &id, 76, |body| {
-            assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap(),
-                serde_json::json!({"score":76,"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS}));
-            Some(52.5)
-        }), Ok(52.5));
-        assert_eq!(submit_once(&dir, &id, 76, |_| panic!()), Ok(52.5));
-        assert!(submit_once(&dir, &id, 78, |_| panic!()).is_err());
-        let other = "b".repeat(32);
-        assert!(submit_once(&dir, &other, 80, |_| None).is_err());
-        assert!(submit_once(&dir, &other, 80, |_| panic!()).is_err());
-        assert!(submit_once(&dir, "../invalid", 80, |_| panic!()).is_err());
-        std::fs::remove_dir_all(dir).unwrap();
+        for invalid in [json!(-1), json!(101), json!(98.5), json!(null), json!("80")] {
+            assert_eq!(rank_tier(&invalid), None);
+        }
     }
 }

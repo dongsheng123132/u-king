@@ -416,18 +416,15 @@ const APIKEY_GUIDE_HTML: &str = include_str!("../../website/apikey-guide.html");
 /// Codex 高级配置：本地模型（--oss/Ollama）+ 自定义云驱动（model_providers）。进阶选配。
 const CODEX_LOCAL_HTML: &str = include_str!("../../website/codex-local-models.html");
 
-/// 教程线上源（依次尝试，第一个拉到合法 HTML 的生效）。国内首选 u-claw.org.cn
-/// （与 skill/bug 同源服务器；api/cloud.u-claw.org 国内 SNI 被 reset）。
-/// 线上优先 = 我们随时能改教程不必发版；拉不到再回退内嵌副本（离线/不可达也不掉链子）。
+const OFFICIAL_SITE: &str = "https://www.u-claw.org.cn/uking/";
+const OVERSEAS_MIRROR: &str = "https://www.u-king.org/";
+
+/// 教程与官网共用国内主站和海外镜像，离线时仍可用内嵌教程。
 fn online_guide_urls(slug: &str) -> Vec<String> {
-    [
-        "https://u-claw.org.cn/uking",
-        "https://www.u-king.org",
-        "https://u-king-org.vercel.app",
-    ]
-    .iter()
-    .map(|b| format!("{b}/{slug}"))
-    .collect()
+    [OFFICIAL_SITE, OVERSEAS_MIRROR, "https://u-king-org.vercel.app/"]
+        .iter()
+        .map(|base| format!("{base}{slug}"))
+        .collect()
 }
 
 /// 尝试拉线上教程（短超时），成功且像 HTML 才返回。
@@ -508,37 +505,29 @@ fn open_apikey_guide() -> Result<(), String> {
     open_embedded_html_with_slug("uking-apikey-guide.html", "apikey-guide.html", APIKEY_GUIDE_HTML)
 }
 
-/// 官网入口多端点探测（会审裁决 P0：点击「官网」保证国内能打开）。
-///
-/// 历史：官网按钮一度直开裸域 https://u-king.org/（境外 200、境内 SNI reset 点不动）。
-/// 现在按 sol 复审要求由 **Rust 后端** 探测（前端 fetch 受 CORS 限制不采信），
-/// u-claw.org.cn/uking/ 首选（境内实测 200），www.u-king.org 备选（境外可达）；
-/// 判据 = `-f` 保证 HTTP 200 + 正文含 `U-King` 与 `<html` 特征（防劫持页/运营商插页返 200），
-/// 不是只看 TCP 通。短超时（连接 1s / 总 2s）防「点了没反应」。全挂 fallback 国内地址：
-/// 宁可打开副本页，不让入口变死链。进程内缓存成功端点（官网入口是只读且极少变）。
+/// 只在点击官网时探测。失败或返回非官网页面才尝试海外镜像。
 #[tauri::command]
-fn resolve_site_url() -> Result<String, String> {
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<String>> = Mutex::new(None);
-    if let Ok(g) = CACHE.lock() {
-        if let Some(u) = g.as_ref() {
-            return Ok(u.clone());
-        }
-    }
-    const CANDIDATES: [&str; 2] = [
-        "https://u-claw.org.cn/uking/",
-        "https://www.u-king.org/",
-    ];
-    let picked = CANDIDATES.iter().find(|u| {
-        installer::curl(&["-fL", "-sS", "-m", "2", "--connect-timeout", "1", u])
-            .map(|b| b.contains("U-King") && b.to_ascii_lowercase().contains("<html"))
-            .unwrap_or(false)
-    });
-    let final_url = picked.unwrap_or(&CANDIDATES[0]).to_string();
-    if let Ok(mut g) = CACHE.lock() {
-        *g = Some(final_url.clone());
-    }
-    Ok(final_url)
+async fn resolve_site_url() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        choose_site(|url| {
+            installer::curl(&["-fL", "-sS", "-m", "2", "--connect-timeout", "1", url])
+                .is_ok_and(|body| body.contains("U-King") && body.to_ascii_lowercase().contains("<html"))
+        }).to_owned()
+    }).await.map_err(|e| e.to_string())
+}
+
+fn choose_site(mut probe: impl FnMut(&'static str) -> bool) -> &'static str {
+    [OFFICIAL_SITE, OVERSEAS_MIRROR].into_iter().find(|url| probe(url)).unwrap_or(OFFICIAL_SITE)
+}
+
+#[test]
+fn site_prefers_domestic_and_only_falls_back_when_needed() {
+    let mut attempts = vec![];
+    assert_eq!(choose_site(|url| { attempts.push(url); true }), OFFICIAL_SITE);
+    assert_eq!(attempts, ["https://www.u-claw.org.cn/uking/"]);
+    assert_eq!(choose_site(|url| url == OVERSEAS_MIRROR), "https://www.u-king.org/");
+    assert_eq!(choose_site(|_| false), OFFICIAL_SITE);
+    assert_eq!(online_guide_urls("help.html")[0], "https://www.u-claw.org.cn/uking/help.html");
 }
 
 /// 打开「Codex 高级配置」教程页（本地模型 --oss/Ollama + 自定义云 model_providers，进阶选配）。
@@ -551,7 +540,7 @@ fn open_codex_local_guide() -> Result<(), String> {
 ///
 /// 为什么单独做：安装方法/活动/课程这些**会频繁变**的内容，做成服务器 html、软件只留入口，
 /// 这样改内容不必发版。以后想加第 N 个同步页面，**前端加个按钮传新 slug、服务器加个 html 即可，
-/// 后端零改动**。线上优先（u-claw.org.cn/uking/<slug>）+ 拉不到时显示离线占位（不白屏）。
+/// 后端零改动**。线上优先（www.u-claw.org.cn/uking/<slug>）+ 拉不到时显示离线占位（不白屏）。
 ///
 /// 安全：slug 仅允许 `[a-z0-9-_.]`（防路径穿越/注入），且强制 `.html` 结尾。
 #[tauri::command]
@@ -590,7 +579,7 @@ fn open_online_page(slug: String) -> Result<(), String> {
 /// （`{ "items": [{ title, summary, tag, date, slug?/url? }, …] }` 或裸数组），
 /// app 拿到原始 JSON 字符串自己解析、渲染成卡片；点某一条才用 `open_online_page` / 浏览器打开详情。
 ///
-/// 线上优先（u-claw.org.cn/uking/<slug>，与教程/skill 同源）；拉不到返回 Err，前端显示离线占位（不白屏）。
+/// 线上优先（www.u-claw.org.cn/uking/<slug>，与教程/skill 同源）；拉不到返回 Err，前端显示离线占位（不白屏）。
 /// 安全：slug 仅允许 `[a-z0-9-_.]`、强制 `.json` 结尾、禁 `..`（防路径穿越/注入）。
 #[tauri::command]
 async fn fetch_online_feed(slug: String) -> Result<String, String> {
@@ -1987,13 +1976,18 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
         actions::readonly(
             actions::OPTIMIZER_INSPECT,
             "Inspect the AI optimizer engine report",
-            "Run the read-only optimizer doctor (ukrt on Windows, native on macOS) and return its report. Reads only.",
+            "Run the read-only optimizer doctor (ukrt on Windows, native on macOS) and return its report with a local score tier (rank_tier 1-10, 1 highest). No score submission.",
             60_000,
             &["ok"],
             |_, _, _| {
                 Ok(match airuntime_doctor_routed() {
                     Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
-                        Ok(v) => serde_json::json!({ "ok": true, "report": v, "error": null }),
+                        Ok(mut report) => {
+                            if let Some(tier) = airuntime::rank_tier(&report["score"]) {
+                                report["rank_tier"] = serde_json::json!(tier);
+                            }
+                            serde_json::json!({ "ok": true, "report": report, "error": null })
+                        }
                         Err(e) => serde_json::json!({ "ok": false, "report": null, "error": format!("优化引擎返回非法 JSON: {e}") }),
                     },
                     Err(e) => serde_json::json!({ "ok": false, "report": null, "error": e }),
@@ -2494,30 +2488,6 @@ pub(crate) fn action_table() -> Vec<actions::Action> {
                         Err(format!("未支持的启动方式：{:?}", plan.mode))
                     }
                 }
-            },
-            None,
-        ),
-        actions::write(
-            actions::OPTIMIZER_RANK,
-            "Compare this optimizer score",
-            "After explicit consent, report only the current score, U-King version and OS to the ranking service. Use a fresh 32-character lowercase hex request_id per consent. A repeated request never resubmits.",
-            75_000,
-            "required",
-            serde_json::json!({
-                "score":{"type":"integer","minimum":0,"maximum":100},
-                "request_id":{"type":"string","pattern":"^[0-9a-f]{32}$"}
-            }),
-            &["score","request_id"],
-            &["percentile","score"],
-            |_, input, _| {
-                let score = input["score"].as_u64().filter(|n| *n <= 100).ok_or("invalid_input: score")? as u32;
-                let request = input["request_id"].as_str().ok_or("invalid_input: request_id")?;
-                if doctor_score() != Some(score) {
-                    return Err("conflict: 体检结果已变化，请重新体检。".into());
-                }
-                let dir = installer::uking_home().join("score-receipts");
-                let percentile = airuntime::report_score(&dir, request, score)?;
-                Ok(serde_json::json!({"score":score,"percentile":percentile}))
             },
             None,
         ),
@@ -5818,11 +5788,11 @@ async fn check_update() -> installer::UpdateInfo {
             // U 盘护符版本有意不走网络检查，不能把这个产品选择误报成网络故障。
             checked_ok: true,
             notes: String::new(),
-            download_url: "https://u-claw.org.cn/uking/".into(),
+            download_url: OFFICIAL_SITE.into(),
             history: Vec::new(),
             failed_attempts: 0,
             fail_reason: String::new(),
-            installer_url: "https://u-claw.org.cn/uking/".into(),
+            installer_url: OFFICIAL_SITE.into(),
             #[cfg(target_os = "macos")]
             mac_zip_sha256: None,
             #[cfg(target_os = "macos")]

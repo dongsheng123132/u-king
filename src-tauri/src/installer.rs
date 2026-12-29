@@ -691,7 +691,7 @@ fn empty_update_info(current: &str) -> UpdateInfo {
         checked_ok: false,
         notes: String::new(),
         download_url: if cfg!(target_os = "macos") {
-            "https://u-claw.org.cn/uking/".into()
+            crate::OFFICIAL_SITE.into()
         } else {
             "https://u-claw.org.cn/download/U-King-Setup.exe".into()
         },
@@ -703,7 +703,7 @@ fn empty_update_info(current: &str) -> UpdateInfo {
         #[cfg(target_os = "macos")]
         mac_manifest_sig: None,
         installer_url: if cfg!(target_os = "macos") {
-            "https://u-claw.org.cn/uking/".into()
+            crate::OFFICIAL_SITE.into()
         } else {
             "https://u-claw.org.cn/download/U-King-Setup.exe".into()
         },

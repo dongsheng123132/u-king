@@ -1,7 +1,12 @@
 {
+  "outputDirectory": "public",
   "redirects": [
-    { "source": "/", "destination": "https://u-claw.org.cn/uking/", "permanent": true },
-    { "source": "/:path*/", "destination": "https://u-claw.org.cn/uking/:path*/", "permanent": true },
-    { "source": "/:path*", "destination": "https://u-claw.org.cn/uking/:path*", "permanent": true }
+    { "source": "/download/:path*", "destination": "https://u-claw-updates.oss-cn-shenzhen.aliyuncs.com/uking/:path*", "permanent": false },
+    { "source": "/MicrosoftEdgeWebview2Setup.exe", "destination": "https://www.u-claw.org.cn/uking/MicrosoftEdgeWebview2Setup.exe", "permanent": false }
+  ],
+  "rewrites": [
+    { "source": "/version.json", "destination": "https://u-claw-updates.oss-cn-shenzhen.aliyuncs.com/uking/version.json" },
+    { "source": "/install-windows.json", "destination": "/skills/install-windows.json" },
+    { "source": "/xiapan-models.json", "destination": "/skills/xiapan-models.json" }
   ]
 }

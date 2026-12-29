@@ -6,8 +6,7 @@
  */
 import { useState } from "react";
 import { Check, CheckCircle2, ClipboardCopy, Copy, ExternalLink, FileText, Globe, KeyRound, Sparkles, Wallet } from "lucide-react";
-import { openOfficialPage, RIGHTS_URL } from "./officialPage";
-import { invoke } from "@tauri-apps/api/core";
+import { openOfficialPage, openOfficialSite, RIGHTS_URL } from "./officialPage";
 import { useI18n } from "./i18n";
 import type { DeviceKey } from "./lib/types";
 import { WalletCard } from "./components/WalletCard";
@@ -390,17 +389,9 @@ export function Guide({
         </div>
       </section>
 
-      {/* 官网链接 —— 多端点探测（会审 2026-08-27：裸域 u-king.org 境内 SNI reset 点不动，
-          改调 resolve_site_url：u-claw.org.cn/uking/ 首选、www.u-king.org 备选、全挂 fallback 国内地址） */}
       <section className="flex flex-wrap items-center gap-3 text-[12px]">
         <button
-          onClick={() => {
-            void (async () => {
-              let u = "https://u-claw.org.cn/uking/";
-              try { u = await invoke<string>("resolve_site_url"); } catch { /* 保持 fallback */ }
-              void openOfficialPage(u, onToast);
-            })();
-          }}
+          onClick={() => void openOfficialSite(onToast)}
           className="inline-flex items-center gap-1.5 text-accent hover:text-ink-0"
         >
           <ExternalLink size={12} /> {t("全部模型与价格 · 官网")}

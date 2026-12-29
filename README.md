@@ -10,7 +10,7 @@
 [![Release](https://img.shields.io/github/v/release/dongsheng123132/u-king?display_name=tag)](https://github.com/dongsheng123132/u-king/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-4c6ef5.svg)](https://github.com/dongsheng123132/u-king/releases)
 
-[下载最新版本](https://github.com/dongsheng123132/u-king/releases/latest) · [官网](https://www.u-king.org) · [提交问题](https://github.com/dongsheng123132/u-king/issues/new/choose) · [参与贡献](CONTRIBUTING.md)
+[国内官网](https://www.u-claw.org.cn/uking/) · [海外镜像](https://www.u-king.org/) · [GitHub 下载](https://github.com/dongsheng123132/u-king/releases/latest) · [提交问题](https://github.com/dongsheng123132/u-king/issues/new/choose) · [参与贡献](CONTRIBUTING.md)
 
 ## 它解决什么
 
@@ -24,10 +24,10 @@ AI CLI 的第一步常常卡在 Node、PATH、镜像、配置文件和模型连�
 
 ## 30 秒开始
 
-安装包从 [最新 Release](https://github.com/dongsheng123132/u-king/releases/latest) 下载——这个链接永远指向最新版本，不用记版本号；历史版本在 [Releases 列表](https://github.com/dongsheng123132/u-king/releases) 里，也可以走 [官网](https://www.u-king.org)。
+优先从[国内官网](https://www.u-claw.org.cn/uking/)下载安装包。海外用户可访问[海外镜像](https://www.u-king.org/)，历史版本见 [GitHub Releases](https://github.com/dongsheng123132/u-king/releases)。
 
 - Windows：`U-King-Setup.exe` 是安装版（装到当前用户，不需要管理员权限）；`U-King.exe` 是绿色版单文件，双击即用。
-- macOS 提供 Apple 芯片和 Intel 通用的 DMG 和 ZIP。1.5.2 的 Mac 客户端缺少更新验签公钥，请从[官网](https://www.u-king.org)重新安装一次。1.6.0 的 Mac 包为本地签名，未经 Apple 公证。
+- macOS 提供 Apple 芯片和 Intel 通用的 DMG 和 ZIP。1.5.2 的 Mac 客户端缺少更新验签公钥，请从[官网](https://www.u-claw.org.cn/uking/)重新安装一次。1.6.0 的 Mac 包为本地签名，未经 Apple 公证。
 
 每个 release 都附一份 `SHA256SUMS`（`sha256sum` 格式：`<哈希>  <文件名>`）。下载后先核对再安装：
 

@@ -15,6 +15,7 @@ export type DoctorReport = {
   tool: string;
   version: string;
   score: number;
+  rank_tier?: number;
   earned: number;
   total: number;
   checks: DoctorReportCheck[];

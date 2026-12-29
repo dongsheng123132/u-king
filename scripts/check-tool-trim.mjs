@@ -48,7 +48,7 @@ async function fixture(platform, installed, existingRoute = false) {
           case "agent_launch_probe": return [];
           case "fetch_optimize_advice": throw Error("offline");
           case "airuntime_doctor": return JSON.stringify({
-            tool: platform === "windows" ? "ukrt" : "macopt", version: "demo", score: fixed ? 94 : 76,
+            tool: platform === "windows" ? "ukrt" : "macopt", version: "demo", score: fixed ? 94 : 76, rank_tier: fixed ? 1 : 3,
             checks: [{ id: "git", name: "Git demo", detail: "demo", status: fixed ? "pass" : "warn" }],
           });
           case "metrics_report": return {
@@ -58,6 +58,9 @@ async function fixture(platform, installed, existingRoute = false) {
           case "plugin:dialog|message": return window.approve ? "Ok" : "Cancel";
           case "airuntime_run": writes.push(args.action); fixed = args.action !== "undo"; return "demo";
           case "optimize_env": writes.push(cmd); return { node:"ok", git:"ok", pwsh:"skip", command_guard:"skip" };
+          case "resolve_site_url":
+            if (!window.site) throw Error("offline");
+            return window.site;
           case "plugin:opener|open_url": window.library = args.url; return;
           case "list_providers": return ["one","two"].map(id => ({
             id, name:id, openai_base:"https://example.invalid", model:id, api_key:"demo", anthropic_base:"",
@@ -73,8 +76,7 @@ async function fixture(platform, installed, existingRoute = false) {
           case "action_parity_call":
             if (args.request.action_id === "runtime.optimizer.rank") {
               (window.ranks ??= []).push(args.request);
-              if (window.rankFailed) return {ok:false,error:{message:"offline"}};
-              return {ok:true,result:{score:args.request.input.score,percentile:83.5}};
+              throw Error("unexpected ranking submission");
             }
 
             if (args.request.action_id === "runtime.localllm.inspect") {
@@ -123,24 +125,22 @@ try {
   for (const platform of ["macos", "windows"]) {
     const p = await fixture(platform, false);
     assert.equal(await p.locator('[data-tool-id="uu-remote"]').count(), 0);
+    // 探测不可用时仍打开国内官网，国内探测失败时尊重后端选出的海外镜像。
+    await button(p, "官网").click();
+    await p.waitForFunction(() => window.library === "https://www.u-claw.org.cn/uking/");
+    await p.evaluate(() => { window.site = "https://www.u-king.org/"; });
+    await button(p, "官网").click();
+    await p.waitForFunction(() => window.library === window.site);
     await nav(p, "AI 优化大师");
     await p.getByText("Demo advice").waitFor();
     await p.getByText("Git demo", {exact:true}).waitFor();
     assert.doesNotMatch(await p.locator("body").innerText(), /超过.*参评成绩|去修复|白名单|unrelated-install-prompt/);
     const score = p.getByRole("meter", {name:"AI 战斗力"});
     assert.equal(await score.getAttribute("aria-valuenow"), "76");
-    await button(p, "查看排名").click();
+    assert.equal(await button(p, "查看排名").count(), 0);
+    assert.equal(await p.getByTestId("optimizer-rank").innerText(), "预估排位 · 第 3 档");
+    await p.getByText(/本机估算，共 10 档/).waitFor();
     assert.equal(await p.evaluate(() => window.ranks?.length ?? 0), 0);
-    await approve(p);
-    await button(p, "查看排名").evaluate(b => { b.click(); b.click(); });
-    await p.getByTestId("optimizer-rank").waitFor();
-    assert.match(await p.getByTestId("optimizer-rank").innerText(), /83\.5%/);
-    const reqs = await p.evaluate(() => window.ranks);
-    assert.equal(reqs.length, 1);
-    assert.equal(reqs[0].confirmed, true);
-    assert.deepEqual(Object.keys(reqs[0].input).sort(), ["request_id","score"]);
-    assert.equal(reqs[0].input.score, 76);
-    assert.match(reqs[0].input.request_id, /^[0-9a-f]{32}$/);
     await capture(p, "optimizer-" + platform);
     await p.evaluate(() => { window.approve = false; });
     await button(p, "一键优化").click();
@@ -149,14 +149,10 @@ try {
     await button(p, "一键优化").click();
     await button(p, "未发现待优化项").waitFor();
     assert.equal(await score.getAttribute("aria-valuenow"), "94");
-    assert.equal(await p.getByTestId("optimizer-rank").count(), 0);
+    assert.equal(await p.getByTestId("optimizer-rank").innerText(), "预估排位 · 第 1 档");
     await p.getByText(/优化前后.*76.*94/).waitFor();
     await capture(p, "after-" + platform);
-    assert.equal(await p.evaluate(() => window.ranks.length), 1);
-    await p.evaluate(() => { window.rankFailed = true; });
-    await button(p, "查看排名").click();
-    await p.getByText("未取得排名，保留本机分数。").waitFor();
-    assert.equal(await p.getByTestId("optimizer-rank").count(), 0);
+    assert.equal(await p.evaluate(() => window.ranks?.length ?? 0), 0);
     await p.evaluate(() => { window.approve = false; });
     await button(p, "一键复原").click();
     assert.deepEqual(await writes(p), ["fix", "optimize", "optimize_env"]);

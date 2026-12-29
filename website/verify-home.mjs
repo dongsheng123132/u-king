@@ -56,7 +56,8 @@ async function checkDownloads(page) {
 }
 
 async function check(browser, [lang, prefix, width, device, action]) {
-  const base = 'https://example.com' + prefix;
+  const origin = prefix === '/' ? 'https://www.u-king.org' : 'https://www.u-claw.org.cn';
+  const base = origin + prefix;
   const entry = base + (lang === 'en' ? 'en/' : '');
   const page = await browser.newPage({
     viewport: { width, height: 850 }, userAgent: `Mozilla/5.0 (${device})`,
@@ -88,10 +89,16 @@ async function check(browser, [lang, prefix, width, device, action]) {
   assert.equal(await el('html').getAttribute('lang'), lang);
   await el('.release').filter({ hasText: latest.version }).waitFor();
   await checkWidth();
+  const langPath = lang === 'en' ? 'en/' : '';
+  const main = 'https://www.u-claw.org.cn/uking/' + langPath;
+  const mirror = 'https://www.u-king.org/' + langPath;
+  assert.equal(await el('link[rel=canonical]').getAttribute('href'), main);
+  assert.equal(await el('meta[property="og:url"]').getAttribute('content'), main);
+  assert.equal(await el('[data-site-mirror]').getAttribute('href'), prefix === '/' ? main : mirror);
   const links = await el('a[href]').evaluateAll(nodes => nodes.map(a => a.href));
   for (const href of new Set(links)) {
     const url = new URL(href);
-    if (url.origin !== 'https://example.com') continue;
+    if (url.origin !== origin) continue;
     assert.ok(local(href), href);
     if (url.hash) assert.equal(await el(url.hash).count(), 1, href);
   }

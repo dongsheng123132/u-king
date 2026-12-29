@@ -87,7 +87,7 @@
         // （0.9.99/0.9.100 的 Mac 包就是这个下场；客户原话「点了升级就出现的，之前没有」。）
         // 这条逃生路只依赖 Tauri 自己注入的 __TAURI_INTERNALS__ —— 它由宿主注入，
         // **不经过我们那个已经加载失败的前端包**，所以主包炸掉时它仍然在。
-        var DL_URL = "https://u-claw.org.cn/uking/"; // 国内可达性铁律：给客户端的 URL 一律 .org.cn
+        var DL_URL = "https://www.u-claw.org.cn/uking/"; // 国内可达性铁律：给客户端的 URL 一律 .org.cn
         var WECHAT_ID = "hecare888"; // 人工兜底通道；改这里一处即可
         window.__ukingGetLatest = function () {
           try {

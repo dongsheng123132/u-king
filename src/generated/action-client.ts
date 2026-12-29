@@ -159,10 +159,8 @@ export const ACTION = {
   RUNTIME_NETWORK_INSPECT: "runtime.network.inspect",
   /** Run one forward-only repair from the optimizer (fix / optimize / defender) and return its human-readable report. Records a before/after doctor score anchor, so the effect is auditable afterwards. `undo` is deliberately not offered here: it peels one journal layer per call and is therefore not replay-safe. */
   RUNTIME_OPTIMIZER_APPLY: "runtime.optimizer.apply",
-  /** Run the read-only optimizer doctor (ukrt on Windows, native on macOS) and return its report. Reads only. */
+  /** Run the read-only optimizer doctor (ukrt on Windows, native on macOS) and return its report with a local score tier (rank_tier 1-10, 1 highest). No score submission. */
   RUNTIME_OPTIMIZER_INSPECT: "runtime.optimizer.inspect",
-  /** After explicit consent, report only the current score, U-King version and OS to the ranking service. Use a fresh 32-character lowercase hex request_id per consent. A repeated request never resubmits. */
-  RUNTIME_OPTIMIZER_RANK: "runtime.optimizer.rank",
   /** Read the persisted object-state of a task: goal, what the world looks like now, verified facts, decisions with reasons, and next steps. This is state, not a chat transcript — a different session or a different harness can resume from it. Without task_id, lists all tasks that have state. Reads only. */
   RUNTIME_ORIGIN_INSPECT: "runtime.origin.inspect",
   /** Persist the object-state of a task so a later session or a different harness can resume without re-asking. Write what the world looks like now, not what was said. facts[].verified must be true only when a machine re-checked it. Pass expected_version (from origin.inspect) to refuse overwriting a state someone else changed. Writes only under ~/.uking/origin/ — never touches your files. */
@@ -286,7 +284,6 @@ export type ActionInputMap = {
   "runtime.network.inspect": Record<string, never>;
   "runtime.optimizer.apply": { action: "fix" | "optimize" | "defender"; expected_state_version?: string; };
   "runtime.optimizer.inspect": Record<string, never>;
-  "runtime.optimizer.rank": { expected_state_version?: string; request_id: string; score: number; };
   "runtime.origin.inspect": { compiled?: boolean; task_id?: string; };
   "runtime.origin.save": { expected_state_version?: string; expected_version?: number; state: Record<string, unknown>; };
   "runtime.provider.delete": { expected_state_version?: string; id: string; tool?: "workbench" | "claude" | "codex" | "clawx" | "hermes" | "dsh" | "pi"; };
@@ -388,7 +385,6 @@ export type ActionOutputMap = {
   "runtime.network.inspect": Record<string, unknown>;
   "runtime.optimizer.apply": Record<string, unknown>;
   "runtime.optimizer.inspect": Record<string, unknown>;
-  "runtime.optimizer.rank": Record<string, unknown>;
   "runtime.origin.inspect": Record<string, unknown>;
   "runtime.origin.save": Record<string, unknown>;
   "runtime.provider.delete": Record<string, unknown>;
