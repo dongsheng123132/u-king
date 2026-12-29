@@ -11,6 +11,7 @@ use crate::ulog;
 
 pub mod chat;
 pub mod claude;
+mod claude_upload;
 mod cmdline;
 pub mod codex;
 mod delivery;

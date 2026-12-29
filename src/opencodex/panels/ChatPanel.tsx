@@ -245,6 +245,12 @@ export function humanizeError(raw: string, account: boolean | BillingSource = fa
   const has = (...keys: string[]) => keys.some((k) => s.includes(k));
   const billing: BillingSource = account === true ? "official" : account === false ? "unknown" : account;
   const ownAccount = billing === "official" || billing === "other";
+  if (has("[upstream_timeout]") || /\b(?:http|api error)\s*:?\s*524\b/.test(s))
+    return ["模型服务等待超时", "请先核对本轮结果和消费记录，确认哪些步骤还没完成，再决定是否继续。"];
+  if (has("[upload_interrupted]"))
+    return ["本轮连接中断", "请先核对已有文件和任务进度。若附件较大，可以按页或章节分开发送。"];
+  if (has("[upload_too_large]"))
+    return ["本轮请求过大", "请按页或章节拆分附件，已有记录仍可查看。"];
   if (has("[empty_stream]"))
     return ["上游未返回有效回复", "请先核对已有文件和执行进度，避免重复操作。"];
   if (has("input exceeds the context window", "context_length_exceeded", "prompt is too long",

@@ -1,5 +1,11 @@
 /** 英文覆盖字典 · OpenCodex / U-Workspace 工作台（opencodex/*）。 */
 export const workbench: Record<string, string> = {
+  "模型服务等待超时": "The model service timed out",
+  "请先核对本轮结果和消费记录，确认哪些步骤还没完成，再决定是否继续。": "Check this turn’s results and usage charges. Confirm what is unfinished before continuing.",
+  "本轮连接中断": "The connection closed during this turn",
+  "请先核对已有文件和任务进度。若附件较大，可以按页或章节分开发送。": "Check existing files and progress. For large attachments, send a few pages or chapters at a time.",
+  "本轮请求过大": "This request is too large",
+  "请按页或章节拆分附件，已有记录仍可查看。": "Split the attachment by page or chapter. Your history is still available.",
   "本轮输入超过上下文上限": "This input exceeded the model’s context window",
   "正在压缩对话历史…": "Compacting conversation history…",
   "历史已压缩，正在等待回复…": "History compacted. Waiting for a reply…",

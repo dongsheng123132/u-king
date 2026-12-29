@@ -466,6 +466,7 @@ fn run_turn(
         c.current_dir(d);
     }
     inject_path(&mut c, xiapan);
+    let _upload = super::claude_upload::attach(&mut c, &delegation_env, cur_model.as_deref());
     // 给 claude 自己的 Bash 工具设硬上限：**让它自己超时**，把「命令超时了」当成工具错误回给模型，
     // 模型会换个方式接着干，对话不断。这比等我们从外面把整个 claude 杀掉温和得多 ——
     // 外部 kill 是兜底（见 STALL_SECS），这里才是第一道闸。

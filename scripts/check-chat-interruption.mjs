@@ -626,6 +626,20 @@ try {
   assert.equal(await long.getByTestId("compact-recovery").count(), 0);
   await long.close();
   console.log("passed local compaction handoff and fresh manual send");
+  for (const [message, label] of [
+    ["API Error: 524 [upstream_timeout]", "模型服务等待超时"],
+    ["API Error: 502 [upload_interrupted]", "本轮连接中断"],
+    ["API Error: 413 [upload_too_large]", "本轮请求过大"],
+  ]) {
+    const problem = await open("claude");
+    await send(problem, "demo request");
+    await finish(problem, [{kind:"done",status:"error",message}], null);
+    await problem.getByText(label, {exact:false}).first().waitFor();
+    assert.equal(await problem.getByTestId("compact-recovery").count(), 0);
+    assert.equal(await problem.evaluate(() => window.turns.length), 1);
+    await problem.close();
+  }
+  console.log("passed upload and provider failures without replay");
   const slow = await open("claude");
   await send(slow, "demo slow reply");
   await finish(slow, [{ kind: "session" }, { kind: "done", status: "timeout", stall_secs: 630 }], null);
