@@ -46,6 +46,7 @@ import {
 } from "lucide-react";
 import { cn } from "./lib/cn";
 import { ToolIcon } from "./components/ToolIcon";
+import type { SettingsTab } from "./components/SettingsTabs";
 import { LocalModels } from "./components/LocalModels";
 import { CodexRouteCard } from "./components/CodexRouteCard";
 import { WalletUsage } from "./components/WalletUsage";
@@ -63,12 +64,6 @@ import type { DeviceKey, DrawRoute, DriverStatus, EffectiveConfig } from "./lib/
 import { ACTION, createTauriActionClient } from "./generated/action-client";
 
 const callAction = createTauriActionClient(invoke, { surface: "gui" });
-
-/** 「AI 设置」页内分区 id。导出给 App.tsx（`manageInitialTab` 深链 + `renderAccount` 的跳转回调）共用一份。
- *  2026-10-03 收敛 2c 新增 `account`（账号 · 充值）。
- *  2026-11-05 1.4.12 曾新增 `route`（路由）页签 —— 2026-11-07 撤掉：magpie 现在是
- *  「供应商库」里的一家普通供应商（模型就是它的路由组），再单开一页等于同一件事摆两处。 */
-export type SettingsTab = "tools" | "providers" | "account" | "usage" | "local" | "advanced";
 
 // `EffectiveConfig`（回验结论：`readable === false` 是「不知道」不是「没配置」）的定义搬到了
 // `lib/types.ts`——「我的 AI」(toolhub/ToolHub.tsx) 也要读它，同一份类型只留一处（宪法第 8 条）。
@@ -417,7 +412,8 @@ export function Manager({
   onRecharge,
   tools,
   onAskAI,
-  initialSettingsTab,
+  settingsTab,
+  setSettingsTab,
   deviceKey: deviceKeyProp,
   renderAccount,
   theme,
@@ -436,10 +432,8 @@ export function Manager({
   tools?: { id: string; installed: boolean }[];
   /** 将已脱敏的供应商故障交给 U-Chat；页面本身不读取或转交 API Key。 */
   onAskAI?: (prompt: string) => void;
-  /** 从「我的 AI」首页的免费模型导流卡深链进来时指定要打开的分区（如 "free"）；
-   *  不传就照旧默认 "tools"。本组件外层有 `key={tab}` 边界，每次进页都是全新挂载，
-   *  用 useState 初值接这个 prop 足够，不需要额外的 effect 同步。 */
-  initialSettingsTab?: SettingsTab;
+  settingsTab: SettingsTab;
+  setSettingsTab: (tab: SettingsTab) => void;
   /**
    * 全局那份设备钱包（App 的 `deviceKey`）。2026-10-03 收敛 2c：本页自己持有一份 `deviceKey` 并自取，
    * 跟 App 那份不同步——在「账号 · 充值」里充完值、App 那份刷新了，页顶余额却不动。
@@ -459,17 +453,6 @@ export function Manager({
   checkingUpdate?: boolean;
 }) {
   const { t, lang, setLang } = useI18n();
-  /**
-   * 页内分区（2026-08-21）。原来这一页是**四段竖着排下来**：余额条 → 用量账单（折叠）
-   * → 选择要配置的 AI → 更多设置（折叠）。客户的原话是「大体的功能都是有的，就是繁琐了，
-   * 还容易弄错」—— 病不在缺功能，在于**低频的东西和高频的东西挤在同一条竖线上**，
-   * 于是高频那件事（换个模型）要先滚过两个折叠块才够得着，而折叠块本身又在暗示
-   * 「这里还有你没看的东西」。
-   *
-   * 改成分区后每次只呈现一件事。**不动任何一段的内部实现** —— 只是把它们分到 4 个 tab，
-   * 所以这不是重写，是把已有的东西摆正（用户：「不要大改原来的」）。
-   */
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>(initialSettingsTab ?? "tools");
   /** 「供应商库」右栏快速添加：两 tab（模型厂商／模型平台）当前选中哪个 + 各自是否已展开
    *  全部（超过 8 家才有「展开」）。状态放在 Manager 顶层，不能在下面按 tab 条件渲染的
    *  IIFE 里加 Hook（宪法：Hook 必须无条件调用同一顺序）。 */
@@ -1486,40 +1469,6 @@ export function Manager({
         )}
       </section>
 
-      {/* 分区切换 —— 每次只呈现一件事。
-          顺序按**用的频率**排，不按功能亲缘：换模型（天天）→ 供应商库（偶尔）→
-          用量（想起来才看）→ 高级（基本不看）。
-          2026-08-25 用户：「这几个栏目有点低调，怕有人不好找，其实里边都比较重量级」——
-          每个分区配图标 + 加高一档（h-9→h-10），选中态加重，让它们像五个正经入口而不是一行小字。 */}
-      {/* 2026-10-03 收敛 2c：新增「账号 · 充值」（原侧栏「虾盘云 · 充值」页并进来），放在「免费算力」
-          之后、「用量账单」之前——都是跟钱有关的，按「配 → 充 → 看」排。`flex-wrap`：加到六个后窄窗口不再撑破。 */}
-      <div className="inline-flex flex-wrap max-w-full p-1 gap-0.5 rounded-xl border border-white/[0.08] bg-bg-1/60">
-        {([
-          ["tools", t("工具分配"), t("哪个 AI 用哪家、用什么模型"), Plug],
-          ["providers", t("供应商库"), t("增删改各家 API，所有 AI 共用一份"), KeyRound],
-          ["account", t("账号 · 充值"), t("余额 · 充值 · 内置 Key · 一键配好"), Wallet],
-          ["usage", t("用量账单"), t("钱花在哪了"), BarChart3],
-          ["local", t("本地模型"), t("使用本机的 Ollama 或 llama.cpp"), Cpu],
-          ["advanced", t("高级"), t("工具状态与 Codex 路由"), Settings],
-        ] as const).map(([id, label, hint, Icon]) => (
-          <button
-            key={id}
-            data-testid={`manager-subtab-${id}`}
-            onClick={() => setSettingsTab(id)}
-            title={hint}
-            className={cn(
-              "inline-flex items-center gap-1.5 min-w-[104px] px-3.5 h-10 rounded-lg text-[12.5px] transition-colors",
-              settingsTab === id
-                ? "bg-accent/[0.14] text-accent font-semibold ring-1 ring-inset ring-accent/40"
-                : "text-ink-2 hover:text-ink-0 hover:bg-white/[0.04]",
-            )}
-          >
-            <Icon size={14} className={settingsTab === id ? "text-accent" : "text-ink-4"} />
-            {label}
-          </button>
-        ))}
-      </div>
-
       {settingsTab === "account" && (
         <div className="space-y-4">
           <WalletUsage wallet={deviceKey} failed={deviceKeyFailed} />
@@ -2456,8 +2405,7 @@ export function Manager({
         />
       )}
 
-      {/* 外观与支持（2026-10-21 从侧栏页脚搬到这里）：语言 / 主题 / 检查更新 / 技术支持 / 官网。
-          侧栏页脚原本一行塞了语言+主题+刷新+充值+版本，用户反馈「太挤」。 */}
+      {/* 旧版的页脚捷径仍可打开同一个支持页。 */}
       <div id="uking-appearance" className="mt-5 pt-3 border-t border-white/[0.06] flex flex-wrap items-center gap-x-4 gap-y-2 text-[11.5px] text-ink-3">
         <div className="inline-flex items-center gap-1.5">
           <Languages size={13} />

@@ -47,7 +47,7 @@ import { PanelBoundary } from "./components/PanelBoundary";
 import type { LaunchPlan } from "./components/LaunchBlocked";
 import { DoctorCard } from "./components/DoctorCard";
 import { ACTION, createTauriActionClient } from "./generated/action-client";
-import type { SettingsTab } from "./Manager";
+import { SettingsTabs, type SettingsTab } from "./components/SettingsTabs";
 import { getLaunchPref } from "./toolhub/launchPref";
 import { CliLesson } from "./toolhub/CliLesson";
 import { LaunchFolderDialog } from "./toolhub/LaunchFolderDialog";
@@ -181,7 +181,7 @@ export function App() {
   const [detectingTools, setDetectingTools] = useState(true);
   // 「AI 创作」深链定位到对应工具。
   const [createInitialSub, setCreateInitialSub] = useState<SubTab>("draw");
-  const [manageInitialTab, setManageInitialTab] = useState<SettingsTab>("tools");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("tools");
   // 旧 tab id 安全回退：外部 route_tab、书签、残留深链喂旧 id 时统一落到仍存在的页。
   // 旧 chat/termwb/maintenance 统一落工作台；localllm 落 AI 设置；旧视频、歌曲链接由 CreatorLink 打开对应技能。
   useEffect(() => {
@@ -195,11 +195,11 @@ export function App() {
       library: "toolhub",
     };
     if (tab === "guide" || tab === "xiapan" || tab === "codex" || tab === "localllm") {
-      setManageInitialTab(tab === "localllm" ? "local" : tab === "codex" ? "advanced" : "account");
+      setSettingsTab(tab === "localllm" ? "local" : tab === "codex" ? "advanced" : "account");
       setTab("manage");
       return;
     }
-    if (tab !== "manage") setManageInitialTab("tools");
+    if (tab !== "manage") setSettingsTab("tools");
     const next = LEGACY_TAB_FALLBACK[tab];
     if (next) setTab(next);
     if (tab === "draw" || tab === "qrmerge" || tab === "skillpack") {
@@ -930,7 +930,7 @@ export function App() {
     if (!setupState) return;
     if (setupState.next_step === "recharge") {
       void openRechargeAndWatch(deviceKey?.recharge_url);
-      setManageInitialTab("account");
+      setSettingsTab("account");
       setTab("manage");
     } else if (setupState.next_step === "config_driver") {
       setTab("manage");
@@ -1164,7 +1164,8 @@ export function App() {
         {tab !== "terminal" && tab !== "workbench" && !isTuiAppId(tab) && (() => {
           const setupWizardFullHeight = tab === "setup" && !!wizard;
           return (
-        <main className={cn(
+        // 设置和技术支持各从页首打开，避免沿用上一页的滚动位置。
+        <main key={tab === "manage" || tab === "feedback" ? tab : "page"} className={cn(
           "flex-1 min-w-0",
           selfHeightTab || setupWizardFullHeight ? "min-h-0 flex flex-col overflow-hidden" : "overflow-y-auto",
           selfHeightTab ? (short ? "p-1.5" : "p-3") : setupWizardFullHeight ? (short ? "px-4 py-3" : "px-6 py-4") : (short ? "px-4 py-3" : "px-6 py-6"),
@@ -1180,10 +1181,21 @@ export function App() {
               ? "flex-1 min-h-0 min-w-0 w-full flex flex-col"
               : setupWizardFullHeight
                 ? "max-w-5xl w-full mx-auto flex-1 min-h-0 flex flex-col gap-3"
-                : tab === "manage"
-                  ? "max-w-6xl mx-auto space-y-6"
+                : tab === "manage" || tab === "feedback"
+                  ? "max-w-6xl mx-auto space-y-4"
                   : "max-w-5xl mx-auto space-y-6"
           }>
+            {/* 支持页仍可独立加载。设置或供应商列表出错时也能求助。 */}
+            {(tab === "manage" || tab === "feedback") && (
+              <SettingsTabs
+                active={tab === "feedback" ? "support" : settingsTab}
+                onSelect={next => {
+                  if (next === "support") return setTab("feedback");
+                  setSettingsTab(next);
+                  setTab("manage");
+                }}
+              />
+            )}
             <PanelBoundary name="statusline" variant="chrome">
             <StatusLine
               setupState={
@@ -1235,9 +1247,8 @@ export function App() {
                 onRecheckUpdate={recheck}
                 checkingUpdate={checking}
                 tools={tools}
-                // 「我的 AI」首页免费模型导流卡跳过来时指定打开「免费算力」分区，其余入口
-                // 仍走默认 "tools"（manageInitialTab 初值不变）。
-                initialSettingsTab={manageInitialTab}
+                settingsTab={settingsTab}
+                setSettingsTab={setSettingsTab}
                 // 2026-10-03 收敛 2c：钱包只认全局这一份（App 的 deviceKey）——在「账号 · 充值」里充值、
                 // 刷新后页顶余额跟着动；Manager 自己取到的值仍经上面的 onDeviceKeyChange 推回来，不变。
                 deviceKey={deviceKey}
@@ -1299,7 +1310,7 @@ export function App() {
                     }}
                     onCreate={page => { setCreateInitialSub(page); setTab("create"); }}
                     onSupport={() => setTab("feedback")}
-                    onWallet={() => { setManageInitialTab("account"); setTab("manage"); }}
+                    onWallet={() => { setSettingsTab("account"); setTab("manage"); }}
                     onRecharge={() => void openRechargeAndWatch(deviceKey?.recharge_url)}
                     onRefresh={() => void refreshDeviceKey()}
                   />}

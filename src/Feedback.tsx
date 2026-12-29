@@ -1,15 +1,7 @@
 /**
- * 技术支持 / 报告问题 —— 明确的求助入口（侧栏底部常驻可达）。
- * 2026-08-16 由「意见反馈」改名为「技术支持」：客户来这儿多半不是来提建议的，
- * 是**用不了了**。名字叫「反馈」会让人觉得说了也没人管，于是转头去骂而不是来找我们。
- *
- * 三条路，任选：
- *  ① 一键提交（可选附带诊断日志、回复方式和截图）；
- *  ② 发邮件给作者 hefangsheng@gmail.com（mailto 预填件名 + 脱敏摘要；日志走「打开日志文件夹」手动附）；
- *  ③ 复制脱敏诊断 / 打开日志文件夹（自己贴到微信/邮件）。
- *
- * 铁律：所有外发内容**先脱敏**（后端 feedback.rs::desensitize 收口，抹 Key/Token/邮箱/用户名）。
- * 纯前端组件，只靠 props（onToast）通信；后端命令 submit_feedback / collect_diagnostics / open_log_dir。
+ * AI 设置 → 技术支持。保留首页、工作台和旧版反馈链接。
+ * 联系方式与二维码随应用打包，离线可查。反馈正文和诊断由后端脱敏，
+ * 回复方式与主动选择的截图按表单提示原样发送。
  */
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -19,21 +11,22 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Bug,
   ClipboardCopy,
+  Copy,
   Download,
   ExternalLink,
   FolderOpen,
   ImagePlus,
-  LifeBuoy,
   Loader2,
   Mail,
   MessageCircle,
   MonitorSmartphone,
-  QrCode,
   ScreenShare,
   Send,
   X,
 } from "lucide-react";
 import { useI18n } from "./i18n";
+import { isMac } from "./lib/platform";
+import wechatQr from "./assets/wechat-qr.jpg";
 
 /** UU远程（网易官方远控）状态 —— 影核动作 `runtime.uu_remote.inspect` 的输出镜像。
  *
@@ -59,16 +52,6 @@ const CONTACT_EMAIL = "hefangsheng@gmail.com";
  * 要再加别的入口就从这儿引，别又抄一份。
  */
 const CONTACT_WECHAT = "hecare888";
-
-/**
- * 加好友二维码。源图来自 `u-claw.org/website/wechat-qr.jpg`（1083×1464 / 144KB），
- * 这里放的是压到 480 宽的版本（57KB）—— 弹窗最大也就显示到 ~280px，原图纯属白背 exe 体积。
- *
- * 🔴 **微信没有「点一下就加好友」这种东西。** 桌面版微信不接受用微信号发起加好友的深链
- * （`weixin://` 只能把 App 唤起来，加不了人），所以**二维码才是唯一能一步到位的路**：
- * 手机扫 → 直接到「添加朋友」。号码留着是给已经在电脑上开着微信的人搜索用的。
- */
-import wechatQr from "./assets/wechat-qr.jpg";
 
 /** 草稿键：本页是条件渲染（切走即卸载），不存盘的话切个 tab 回来内容就没了（客户实锤反馈）。 */
 const DRAFT_KEY = "uking.feedback.draft";
@@ -109,8 +92,7 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
   const [loadingDiag, setLoadingDiag] = useState(false);
   const [sent, setSent] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  // 二维码大图（小图 92px 手机不一定扫得动，点开给一张够大的）
-  const [qrOpen, setQrOpen] = useState(false);
+  const qrDialog = useRef<HTMLDialogElement>(null);
   // 屏幕协助（UU远程）
   const [uu, setUu] = useState<UuStatus | null>(null);
   const [uuBusy, setUuBusy] = useState(false);
@@ -343,90 +325,64 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
   };
 
   return (
-    <div className="space-y-5">
-      {/* 二维码大图：点遮罩或按 Esc 都能关（别只留一个小叉，手机扫码时人不想找） */}
-      {qrOpen && (
-        <div
-          className="fixed inset-0 z-50 grid place-items-center bg-black/70 backdrop-blur-sm"
-          onClick={() => setQrOpen(false)}
-          onKeyDown={(e) => e.key === "Escape" && setQrOpen(false)}
-          role="presentation"
-        >
-          <div className="rounded-card bg-white p-3 shadow-pop" onClick={(e) => e.stopPropagation()}>
-            <img src={wechatQr} alt={t("微信二维码")} className="w-[320px] h-auto block" />
-            <div className="mt-2 flex items-center justify-between gap-3">
-              <span className="text-[12px] text-neutral-600">
-                {t("微信号")} <span className="font-mono">{CONTACT_WECHAT}</span>
-              </span>
-              <button
-                onClick={() => setQrOpen(false)}
-                className="text-[12px] text-neutral-500 hover:text-neutral-800 px-2 py-0.5"
-              >
-                {t("关闭")}
-              </button>
-            </div>
+    <div className="space-y-4">
+      <dialog
+        ref={qrDialog}
+        aria-label={t("微信二维码")}
+        className="m-auto rounded-card bg-white p-3 shadow-pop backdrop:bg-black/60"
+        onClick={e => { if (e.target === e.currentTarget) qrDialog.current?.close(); }}
+      >
+        <div>
+          <img src={wechatQr} alt={t("微信二维码")} className="block w-[320px] max-h-[75vh] object-contain" />
+          <div className="mt-2 flex items-center justify-between gap-3 text-[12px] text-neutral-600">
+            <span>{t("微信号")} <span className="font-mono">{CONTACT_WECHAT}</span></span>
+            <button onClick={() => qrDialog.current?.close()} className="px-2 py-1 hover:text-neutral-900">
+              {t("关闭")}
+            </button>
           </div>
         </div>
-      )}
+      </dialog>
 
-      {/* 头 */}
-      <div className="flex items-center gap-3">
-        <span className="grid place-items-center w-10 h-10 rounded-xl bg-accent/[0.12] shrink-0">
-          <LifeBuoy size={20} className="text-accent" />
-        </span>
-        <div>
-          <h1 className="text-[17px] font-semibold text-ink-0">{t("技术支持 · 报告问题")}</h1>
-          <p className="text-[12px] text-ink-3">{t("遇到 bug、有建议，都可以在这里告诉我们。日志会脱敏后再发送。")}</p>
-        </div>
-      </div>
-
-      {/* 联系方式：微信优先，邮箱次之 */}
-      <section className="rounded-card border border-white/[0.08] bg-bg-1/70 px-5 py-4 shadow-card space-y-2">
-        <div className="flex items-center gap-2 mb-0.5">
-          <MessageCircle size={14} className="text-accent" />
-          <h2 className="text-[13px] font-semibold text-ink-0">{t("直接找我们")}</h2>
-        </div>
-        {/* 微信 / 邮箱两行同构，都是「一个可点的标识 + 一句说明」——
-            二维码**不平铺在页面上**：一张 92px 的码既扫不动又把这块撑得难看，
-            真要扫的人点一下就有大图（320px，够手机对焦）。 */}
-        <div className="flex flex-wrap items-center gap-2">
-          <MessageCircle size={13} className="text-ink-4" />
-          <button
-            onClick={() => void copyWechat()}
-            title={t("点此复制微信号")}
-            className="font-mono text-[13px] text-accent hover:text-accent-600 underline underline-offset-2"
-          >
-            {CONTACT_WECHAT}
-          </button>
-          <span className="text-[11px] text-ink-4">{t("（点微信号可复制）")}</span>
-          <button
-            onClick={() => setQrOpen(true)}
-            className="inline-flex items-center gap-1 rounded-card border border-white/10 px-2 py-0.5 text-[11px] text-ink-2 hover:bg-white/[0.06]"
-          >
-            <QrCode size={11} className="text-accent" />
-            {t("扫码加好友")}
-          </button>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Mail size={13} className="text-ink-4" />
-          <button
-            onClick={copyEmail}
-            title={t("点此复制邮箱")}
-            className="font-mono text-[13px] text-accent hover:text-accent-600 underline underline-offset-2"
-          >
-            {CONTACT_EMAIL}
-          </button>
-          <span className="text-[11px] text-ink-4">{t("（点邮箱可复制）")}</span>
+      <section className="flex flex-wrap items-center gap-x-6 gap-y-3 rounded-card border border-white/[0.08] bg-bg-1/70 px-5 py-3 shadow-card">
+        <button
+          type="button"
+          data-testid="support-wechat-qr"
+          title={t("点击放大")}
+          aria-haspopup="dialog"
+          onClick={() => qrDialog.current?.showModal()}
+          className="group flex shrink-0 flex-col items-center gap-1.5 rounded-lg cursor-zoom-in"
+        >
+          {/* 480×649 的微信名片。缩略图只展示中间码和四周白边，点开看原图。 */}
+          <span className="relative block size-32 overflow-hidden rounded-lg bg-white ring-1 ring-inset ring-black/5 group-hover:ring-accent">
+            <img src={wechatQr} alt={t("微信二维码")}
+              className="absolute w-[120%] max-w-none left-1/2 top-1/2 -translate-x-1/2 -translate-y-[53.4%]" />
+          </span>
+          <span className="text-[11.5px] text-ink-3 group-hover:text-accent">{t("扫码加好友")} · {t("点击放大")}</span>
+        </button>
+        <div className="min-w-0 space-y-3">
+          <h1 className="text-[17px] font-semibold text-ink-0">{t("联系我们")}</h1>
+          {([
+            [MessageCircle, t("微信号"), CONTACT_WECHAT, t("点此复制微信号"), copyWechat],
+            [Mail, t("邮箱"), CONTACT_EMAIL, t("点此复制邮箱"), copyEmail],
+          ] as const).map(([Icon, label, value, hint, copy]) => (
+            <div key={value} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
+              <span className="inline-flex w-24 items-center gap-2 whitespace-nowrap text-ink-3"><Icon size={15} />{label}</span>
+              <button onClick={copy} title={hint} className="inline-flex items-center gap-2 text-accent hover:underline underline-offset-2">
+                {value}<Copy size={13} />
+              </button>
+            </div>
+          ))}
         </div>
       </section>
 
       {/* 写反馈 */}
-      <section className="rounded-card border border-white/[0.08] bg-bg-1/70 px-5 py-4 shadow-card space-y-3">
+      <section className="rounded-card border border-white/[0.08] bg-bg-1/70 px-5 py-4 shadow-card space-y-2.5">
         <div className="flex items-center gap-2">
           <Bug size={14} className="text-accent" />
-          <h2 className="text-[13px] font-semibold text-ink-0">{t("说说你遇到的问题或建议")}</h2>
+          <h2 className="text-[14px] font-semibold text-ink-0"><label htmlFor="support-message">{t("报告问题或建议")}</label></h2>
         </div>
         <textarea
+          id="support-message"
           value={message}
           disabled={submitting}
           onChange={(e) => {
@@ -435,8 +391,8 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
             setMessage(e.target.value);
           }}
           onPaste={onPaste}
-          rows={5}
-          placeholder={t("例如：装 Claude 一直失败 / 作图点了没反应 / 希望能加某个功能…（截图可以直接 Ctrl+V 粘贴进来）")}
+          rows={3}
+          placeholder={t("例如：装 Claude 一直失败 / 作图点了没反应 / 希望能加某个功能…")}
           className="w-full rounded-lg border border-white/[0.10] bg-bg-0 px-3 py-2.5 text-[13px] text-ink-0 placeholder:text-ink-5 outline-none focus:border-accent/50 resize-y"
         />
 
@@ -456,7 +412,7 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
         {/* 粘贴进来的截图 */}
         <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center gap-1 text-[11px] text-ink-4">
-            <ImagePlus size={12} /> {t("截图直接 Ctrl+V 粘贴（存在本机，作者需要时可发给他）")}
+            <ImagePlus size={12} /> {t("用 {key} 粘贴截图，勾选后才会上传。", { key: isMac() ? "⌘V" : "Ctrl+V" })}
           </span>
           {shots.map((s) => (
             <span
@@ -575,7 +531,7 @@ export function Feedback({ version, onToast }: { version?: string; onToast: (s: 
       </section>
 
       {/* 远程协助不在客户端内置连接实现：说明和命令由网站维护，避免发布包携带运维连接细节。 */}
-      <details className="group rounded-card border border-white/[0.08] bg-bg-1/70 px-5 py-4 shadow-card">
+      <details className="group rounded-card border border-white/[0.08] bg-bg-1/70 px-5 py-3 shadow-card">
           <summary className="flex items-center gap-2 cursor-pointer select-none list-none">
             <MonitorSmartphone size={14} className="text-accent" />
             <h2 className="text-[13px] font-semibold text-ink-0">{t("远程协助（需要时再开）")}</h2>

@@ -348,8 +348,11 @@ async function check(mode) {
   }
   if (mode === "support-en") {
     await button(/AI Settings/).click();
-    const support = page.locator("#uking-appearance").getByRole("button", { name: "Support · Report an issue" });
+    const support = page.getByTestId("manager-subtab-support");
+    assert.equal(await support.innerText(), "Support");
     await support.click();
+    await page.getByRole("heading", {name: "Contact us"}).waitFor();
+    assert.equal(await support.getAttribute("aria-pressed"), "true");
     const form = page.locator("textarea:visible").last();
     await form.fill("demo");
     const request = ["submit_feedback", { message: "demo", contact: null, includeDiagnostics: false, shotData: [] }];

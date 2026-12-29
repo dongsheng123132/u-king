@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { readdirSync } from "node:fs";
 const { chromium } = createRequire(import.meta.url)("playwright");
+const jsQR = createRequire(import.meta.url)("jsqr");
 const dist = path.resolve("dist");
 const chunks = readdirSync(path.join(dist, "assets"));
 assert(!chunks.some(name => /^(DemoUninstaller|LocalLLM|CodexZone|MaintenanceAssistant)-/.test(name)));
@@ -121,6 +122,26 @@ const capture = async (page, name) => {
   if (process.env.UKING_PREVIEW) await page.screenshot({path:path.join(process.env.UKING_PREVIEW, name + ".png")});
 };
 
+// Read the rendered pixels, including cropping and scaling, without opening the link.
+async function readQr(locator) {
+  const png = await locator.screenshot();
+  const { pixels, width, height } = await locator.evaluate(async (_, base64) => {
+    const image = new Image();
+    image.src = "data:image/png;base64," + base64;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(image, 0, 0);
+    const {width, height, data} = ctx.getImageData(0, 0, image.width, image.height);
+    return {pixels: Array.from(data), width, height};
+  }, png.toString("base64"));
+  const result = jsQR(new Uint8ClampedArray(pixels), width, height);
+  assert.ok(result?.data, "WeChat QR must be readable");
+  return result.data;
+}
+
 try {
   for (const platform of ["macos", "windows"]) {
     const p = await fixture(platform, false);
@@ -160,12 +181,55 @@ try {
     await button(p, "一键复原").click();
     await button(p, "一键优化").waitFor();
     assert.deepEqual(await writes(p), ["fix", "optimize", "optimize_env", "undo"]);
+    const width = platform === "macos" ? 1120 : 900;
+    await p.setViewportSize({width, height: width === 900 ? 600 : 720});
+    await nav(p, "我的 AI");
+    await p.getByTestId("toolhub-tile").first().waitFor();
+    await p.locator("main").last().evaluate(el => { el.scrollTop = el.scrollHeight; });
     await nav(p, "AI 设置");
+    await p.locator("#uking-appearance").waitFor();
+    assert.equal(await p.locator("main").last().evaluate(el => el.scrollTop), 0);
     await p.evaluate(() => { window.lostStatus = true; });
     await p.getByTestId("manager-subtab-advanced").click();
     await p.getByText("工具状态", {exact:true}).waitFor();
     assert.equal(await p.getByTestId("codex-route").count(), 0);
+    const support = p.getByTestId("manager-subtab-support");
+    const top = await support.boundingBox();
+    assert.ok(top.y >= 0 && top.y < 100 && top.x + top.width <= width);
+    await support.click();
+    const qr = p.getByTestId("support-wechat-qr");
+    await qr.waitFor();
+    assert.equal(await support.getAttribute("aria-pressed"), "true");
+    const submit = await button(p, "一键提交反馈").boundingBox();
+    assert.ok(submit.y + submit.height <= p.viewportSize().height, "submit must fit the first screen");
+    await p.getByText(platform === "macos" ? /⌘V/ : /Ctrl\+V/).first().waitFor();
+    if (process.env.UKING_PREVIEW) {
+      await p.getByText(/已执行复原/).waitFor({state:"hidden"});
+      await capture(p, "support-" + width);
+    }
+    const code = await readQr(qr.locator("span").first());
+    await qr.click();
+    const dialog = p.getByRole("dialog", { name: "微信二维码" });
+    await dialog.waitFor();
+    assert.equal(await readQr(dialog.locator("img")), code);
+    await p.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    for (const title of ["点此复制微信号", "点此复制邮箱"]) {
+      const contact = p.getByTitle(title);
+      await contact.click();
+      assert.equal(await p.evaluate(() => window.copied), await contact.innerText());
+    }
+    const form = p.getByLabel("报告问题或建议");
+    await form.fill("demo local draft");
+    await p.getByTestId("manager-subtab-local").click();
+    await p.getByTestId("local-models").waitFor();
     await button(p, "技术支持 · 报告问题").click();
+    await form.waitFor();
+    assert.equal(await form.inputValue(), "demo local draft");
+    assert.equal(await p.getByRole("checkbox", {name:/附带诊断日志/}).isChecked(), false);
+    assert.ok((await qr.boundingBox()).y < 200, "footer shortcut must return to contact details");
+    assert.equal(await p.evaluate(() => document.querySelector("main").scrollTop), 0);
+    console.log("PASS support navigation, rendered QR, copy and draft", width);
     await p.getByText("远程协助（需要时再开）", {exact:true}).click();
     await p.getByText(/帮我下载安装/).click();
     assert.equal((await writes(p)).at(-1), "install_uu_remote");

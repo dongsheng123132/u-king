@@ -41,6 +41,7 @@ const NAV_ALIAS: Partial<Record<TabId, TabId>> = {
   chat: "workbench",
   maintenance: "workbench",
   localllm: "manage",
+  feedback: "manage",
   draw: "create",
   qrmerge: "create",
   video: "create",
@@ -226,7 +227,6 @@ export function Sidebar({
               {hasUpdate && <span className={cn("absolute right-1 top-1 w-1.5 h-1.5 rounded-full", updateFailed > 0 ? "bg-amber-500" : "bg-accent")} />}
             </button>
           )}
-          {/* 技术支持 2026-10-21 从页脚搬进「AI 设置」页脚 —— 页脚太挤（用户口径）。 */}
           <button
             onClick={onRecheck}
             disabled={checking}

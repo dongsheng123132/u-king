@@ -1,6 +1,10 @@
 /** 英文覆盖字典 · 技术支持（Feedback.tsx）+ 首页卡片「卸载」（App.tsx）。key = 中文原文。 */
 export const feedback: Record<string, string> = {
   "部分故障默认尝试自动上报脱敏日志。启动前设置 UKING_DISABLE_AUTO_REPORT=1 可关闭自动上报，不影响主动反馈。": "The app tries to send redacted logs for some errors by default. Set UKING_DISABLE_AUTO_REPORT=1 before launch to disable automatic reporting. You can still submit feedback.",
+  "用 {key} 粘贴截图，勾选后才会上传。": "Paste screenshots with {key}. Only uploaded if you opt in.",
+  "联系我们": "Contact us",
+  "邮箱": "Email",
+  "报告问题或建议": "Report an issue or suggest an improvement",
   "联系方式": "Contact details",
   "回复邮箱或微信号（选填，将原样发送给技术支持）": "Email or WeChat ID for replies (optional, shared directly with support)",
   "部分截图仅保存在本机。如需上传，请移除后重新粘贴。": "Some screenshots are only stored locally. Remove and paste them again to upload.",
