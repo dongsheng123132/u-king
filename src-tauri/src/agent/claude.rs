@@ -95,6 +95,8 @@ fn inject_path(c: &mut std::process::Command, delegated: bool) {
 /// - `prompt`：用户消息
 /// - `cwd`：任务文件夹（claude 在此目录工作）
 /// - `model`：可选模型覆盖
+// Tauri 使用独立命名参数，保留现有调用方的字段和注入参数。
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn claude_send(
     task_id: String,
@@ -342,6 +344,8 @@ fn turn_session(task_id: &str, _slot: &super::TurnSlotGuard, fresh: bool) -> Tur
     TurnSession { epoch, stored }
 }
 
+// 与 claude_send 的参数逐项对应，另由调用方持有发送槽和回执。
+#[allow(clippy::too_many_arguments)]
 fn run_turn(
     slot: super::TurnSlotGuard,
     task_id: String,

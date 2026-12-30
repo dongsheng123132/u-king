@@ -214,6 +214,7 @@ pub fn chat_archive_load(session_id: String) -> Result<Vec<serde_json::Value>, S
 }
 
 // Used only by local self-checks. The WebView must submit its read revision.
+#[cfg(test)]
 pub fn chat_archive_replace(
     session_id: String,
     items: Vec<serde_json::Value>,

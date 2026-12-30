@@ -113,6 +113,8 @@ impl TurnSlotGuard {
     }
 }
 
+// 升级冻结链由 Windows 和 macOS 的自更新入口调用，Linux 没有自更新入口。
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) fn turns_active() -> bool {
     turn_slots().lock().map_or(true, |slots| !slots.is_empty()) || chat::has_active_runs()
 }

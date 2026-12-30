@@ -237,7 +237,7 @@ mod tests {
         use std::fs;
         let sb = crate::testsandbox::enter("creator-local-files", &[]);
         let home = sb.root();
-        let dir = home.join(".uking/creator");
+        let dir = home.join(".uking").join("creator");
         assert_eq!(recent(home, "reel").unwrap()["items"], json!([]));
         assert!(!dir.exists());
         fs::create_dir_all(&dir).unwrap();

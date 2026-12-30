@@ -131,7 +131,7 @@ fn commit(task: &str, raw: &str, expected: Option<&str>, migrating: bool) -> io:
 
 fn replace_checked(dir: &Directory, name: &str, raw: &str, old: Option<String>) -> io::Result<()> {
     let check = || {
-        if raw_file(&dir, &name)? != old {
+        if raw_file(dir, name)? != old {
             return Err(io::Error::other("对话存档已变化，已拒绝覆盖"));
         }
         Ok(())
@@ -149,7 +149,7 @@ fn replace_checked(dir: &Directory, name: &str, raw: &str, old: Option<String>) 
         dir.write_file(OsStr::new(&name), raw.as_bytes(), old.is_none(), check)?;
         dir.sync()?;
     }
-    if raw_file(&dir, &name)?.as_deref() != Some(raw) {
+    if raw_file(dir, name)?.as_deref() != Some(raw) {
         return Err(io::Error::other("对话存档写入后校验失败"));
     }
     Ok(())

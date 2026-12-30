@@ -1253,6 +1253,8 @@ pub(crate) fn allow_turn() -> Result<(), String> {
     Ok(())
 }
 
+// 升级冻结链由 Windows 和 macOS 的自更新入口调用，Linux 没有自更新入口。
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) fn freeze_turns() -> Result<(), String> {
     TURN_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
     if crate::agent::turns_active() {
@@ -1261,6 +1263,8 @@ pub(crate) fn freeze_turns() -> Result<(), String> {
     Ok(())
 }
 
+// 升级冻结链由 Windows 和 macOS 的自更新入口调用，Linux 没有自更新入口。
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) fn release_turn_freeze() {
     TURN_BLOCKED.store(false, std::sync::atomic::Ordering::SeqCst);
 }
@@ -1271,6 +1275,8 @@ pub(crate) fn reject_new_terminal_sessions(ack_terminal_ids: Option<Vec<String>>
     check_terminal_selection(&current, &ack_terminal_ids.unwrap_or_default())
 }
 
+// 升级冻结链由 Windows 和 macOS 的自更新入口调用，Linux 没有自更新入口。
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn check_terminal_selection(current: &[String], confirmed: &[String]) -> Result<(), String> {
     if current.iter().any(|id| !confirmed.contains(id)) {
         return Err("终端已经变化，已中止升级，请重新确认".into());

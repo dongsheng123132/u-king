@@ -110,6 +110,8 @@ fn runs() -> &'static Mutex<RunRegistry> {
     RUNS.get_or_init(|| Mutex::new(RunRegistry::default()))
 }
 
+// 升级冻结链由 Windows 和 macOS 的自更新入口调用，Linux 没有自更新入口。
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(super) fn has_active_runs() -> bool {
     runs().lock().map_or(true, |reg| !reg.active.is_empty())
 }

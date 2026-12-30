@@ -638,6 +638,8 @@ async fn codex_status() -> serde_json::Value {
 ///
 /// 薄壳只多做一件事——记一次 `tool_use`。PTY 逻辑仍全在 term.rs，它不认识 metrics
 /// （功能模块之间不互相 import，组合根在这儿接）。`tool` 为空 = 纯开终端，不算谁的使用。
+// Tauri 使用独立命名参数，保留现有调用方的字段和注入参数。
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn term_open(
     window: tauri::Window,
