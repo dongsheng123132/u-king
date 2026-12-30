@@ -327,8 +327,8 @@ pub fn delegation_env(api_key: &str) -> Vec<(String, String)> {
     if !claude_owns_config() && claude_accepts_wallet(|key| key == api_key) {
         v.push(("ANTHROPIC_BASE_URL".into(), anthropic));
         v.push(("ANTHROPIC_AUTH_TOKEN".into(), api_key.to_string()));
-        // Claude Code 的进程环境优先级高于 settings.json。旧驱动留在 Windows
-        // 用户环境里的 API_KEY / BASE_URL 会把已切换的工作台又带回旧站。
+        // 同时覆盖从 Windows 继承的旧驱动变量。Claude Code 还会重新应用 settings.json
+        // 中的 env，工作台开启本机转发时由 claude_upload 单独处理该优先级。
         // 这是「工作台这一轮」的子进程覆盖，不修改用户 persistent env，也不碰自持配置分支。
         v.push(("ANTHROPIC_API_KEY".into(), api_key.to_string()));
         for role in [

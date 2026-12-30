@@ -70,9 +70,13 @@ export const panels: Record<string, string> = {
   "发请求前上游要先按「最多可能用掉多少」冻结一笔，所以余额见底时会一条都发不出去。去「虾盘云」页充值，充 ¥1 就能解开；充完这条消息重发一次即可。":
     "The provider reserves the maximum a request could possibly cost before it runs, so a nearly-empty balance blocks every request. Top up on the 虾盘云 page — ¥1 is enough to unblock it — then resend this message.",
   "去「虾盘云」页充值，充完这条消息重发一次就行。": "Top up on the 虾盘云 page, then resend this message.",
-  "密钥没对上": "API key doesn't match",
-  "多半是驱动没配好或配到了别家。去「AI 设置」重新一键配虾盘云。":
-    "Most likely the provider isn't configured, or points elsewhere. Reconfigure in AI Settings.",
+  "本次请求未通过身份验证": "Authentication failed",
+  "请在「AI 设置」刷新虾盘云余额。若能正常显示余额但对话仍失败，请将请求编号提供给技术支持，无需发送密钥。":
+    "Refresh your 虾盘云 balance in AI Settings. If the balance loads but chat still fails, share the request ID with support. Keep your key private.",
+  "请检查当前服务商的登录状态，或确认 API 地址和密钥属于同一家服务商。":
+    "Check your sign-in status or confirm that the API URL and key belong to the same provider.",
+  "请在「AI 设置」确认当前工具使用的服务商，再检查对应的登录状态或密钥。":
+    "Check which provider this tool uses in AI Settings, then verify your sign-in status or key for that provider.",
   "请求太频繁，被上游限流了": "Rate-limited upstream — too many requests",  "等一两分钟再发。反复出现就换个模型试试。": "Wait a minute or two. If it keeps happening, switch models.",
   "连不上服务器": "Can't reach the server",
   "先看看这台电脑能不能上网；开了代理/VPN 的话先关掉再试。":

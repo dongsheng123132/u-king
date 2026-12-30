@@ -289,13 +289,19 @@ export function humanizeError(raw: string, account: boolean | BillingSource = fa
     }
     return ["账户余额用完了", "去「AI 设置 → 账号 · 充值」充值（支持 ¥1 起体验），充完这条消息重发一次就行。"];
   }
-  if (has("invalid api key", "authentication_error", "invalid_api_key", "unauthorized", "401"))
-    return ["密钥没对上", "多半是驱动没配好或配到了别家。去「AI 设置」重新一键配虾盘云。"];
+  if (has("invalid api key", "invalid token", "authentication_error", "invalid_api_key", "unauthorized") || /\b401\b/.test(s)) {
+    const title = "本次请求未通过身份验证";
+    if (billing === "xiapan")
+      return [title, "请在「AI 设置」刷新虾盘云余额。若能正常显示余额但对话仍失败，请将请求编号提供给技术支持，无需发送密钥。"];
+    if (ownAccount)
+      return [title, "请检查当前服务商的登录状态，或确认 API 地址和密钥属于同一家服务商。"];
+    return [title, "请在「AI 设置」确认当前工具使用的服务商，再检查对应的登录状态或密钥。"];
+  }
   /* 403 以前**无人认领** —— 掉进最后那句「多半是没装好/驱动没配对，点『去配驱动』」，
    * 而那正是上面注释明令禁止的写死猜测：客户会被支去重装一遍驱动，一无所获。
    * 2026-08-16 客户就是这么报上来的「u-chat 里几个 403」。
    *
-   * 🔴 **403 和 401 不是一回事**：401 是「你是谁没对上」（重配驱动确实管用），
+   * 🔴 **403 和 401 不是一回事**：401 是「你是谁没对上」，
    * 403 是「你是谁没问题，但这次不许你用」—— 模型/渠道没权限、上游中转商欠费下架、
    * 地区或出口 IP 被拦、风控。重配驱动对这几种一样都治不了。
    *

@@ -37,6 +37,85 @@ fn managed_key<'a>(env: &'a [(String, String)], model: Option<&str>) -> Option<&
     (key.len() >= 8 && get("ANTHROPIC_API_KEY")? == key).then_some(key)
 }
 
+// Claude Code 2.1.263 / 2.1.358 reapply settings.env after inheriting the
+// process environment. A saved URL + bearer can otherwise go straight to the
+// gateway with the loopback-only x-api-key, which takes precedence there.
+fn can_override(path: &Path, wallet: Option<&str>) -> bool {
+    let bytes = match super::replies::read_small_file(path) {
+        Some(Some(data)) => data,
+        Some(None) => return true,
+        None => return false,
+    };
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    if !doc.is_object() || doc.get("apiKeyHelper").is_some() {
+        return false;
+    }
+    let Some(env) = doc.get("env") else {
+        return true;
+    };
+    let Some(env) = env.as_object() else {
+        return false;
+    };
+    // The local key must come exclusively from the child environment. Even
+    // an explicitly empty API_KEY in settings would erase that key.
+    if env.contains_key("ANTHROPIC_API_KEY") || env.contains_key("ANTHROPIC_CUSTOM_HEADERS") {
+        return false;
+    }
+    match wallet {
+        Some(key) => {
+            env.get("ANTHROPIC_BASE_URL").is_none_or(|v| {
+                v.as_str()
+                    .is_some_and(|s| s.trim_end_matches('/') == WALLET_URL)
+            }) && env
+                .get("ANTHROPIC_AUTH_TOKEN")
+                .is_none_or(|v| v.as_str() == Some(key))
+        }
+        None => {
+            !env.contains_key("ANTHROPIC_BASE_URL") && !env.contains_key("ANTHROPIC_AUTH_TOKEN")
+        }
+    }
+}
+
+// Check before *any* wallet variables are injected. Simply skipping the
+// relay would leave a real wallet API key alongside a project's own bearer.
+pub(super) fn project_allows_wallet(cwd: &Path) -> bool {
+    let home = crate::installer::user_home_dir();
+    let Ok(cwd) = std::path::absolute(cwd) else {
+        return false;
+    };
+    for dir in cwd.ancestors() {
+        if !can_override(&dir.join(".claude/settings.local.json"), None) {
+            return false;
+        }
+        if dir == home {
+            break;
+        }
+        if !can_override(&dir.join(".claude/settings.json"), None) {
+            return false;
+        }
+    }
+    true
+}
+
+fn configure_relay(cmd: &mut Command, port: u16, local: &str) {
+    let url = format!("http://127.0.0.1:{port}");
+    // --settings wins over the saved env. Only non-secret values go in argv.
+    // Keep the same route in the environment for CLI subprocesses.
+    let settings = serde_json::json!({"env": {
+        "ANTHROPIC_BASE_URL": url,
+        "ANTHROPIC_AUTH_TOKEN": ""
+    }});
+    cmd.arg("--settings")
+        .arg(settings.to_string())
+        .env("ANTHROPIC_BASE_URL", url)
+        .env("ANTHROPIC_AUTH_TOKEN", "")
+        .env("ANTHROPIC_API_KEY", local)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost");
+}
+
 fn start(node: &Path, curl: &str, key: &str, source: &str) -> Option<(Upload, u16, String)> {
     if !node.is_absolute() || !node.is_file() || !Path::new(curl).is_absolute() {
         return None;
@@ -87,6 +166,12 @@ pub(super) fn attach(
     model: Option<&str>,
 ) -> Option<Upload> {
     let key = managed_key(delegation, model)?;
+    let home = crate::installer::user_home_dir();
+    if !can_override(&home.join(".claude/settings.json"), Some(key))
+        || !can_override(&home.join(".claude.json"), None)
+    {
+        return None;
+    }
     let node = crate::installer::find_node()?;
     #[cfg(windows)]
     let curl = crate::installer::system_tool("curl");
@@ -94,11 +179,7 @@ pub(super) fn attach(
     let curl = String::from("/usr/bin/curl");
     // A missing runtime or an old curl leaves the original command untouched.
     let (handle, port, local) = start(&node, &curl, key, SOURCE)?;
-    cmd.env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
-        .env("ANTHROPIC_AUTH_TOKEN", &local)
-        .env("ANTHROPIC_API_KEY", &local)
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("no_proxy", "127.0.0.1,localhost");
+    configure_relay(cmd, port, &local);
     Some(handle)
 }
 
@@ -128,6 +209,60 @@ mod tests {
         env[2].1 = "demo-other".into();
         assert_eq!(managed_key(&env, model), None);
         assert!(SOURCE.contains(&format!("const origin = '{WALLET_URL}'")));
+    }
+
+    #[test]
+    fn saved_wallet_cannot_mix_gateway_bearer_with_loopback_key() {
+        let mut cmd = Command::new("claude");
+        cmd.env("ANTHROPIC_AUTH_TOKEN", "demo-wallet")
+            .env("ANTHROPIC_API_KEY", "demo-wallet");
+        configure_relay(&mut cmd, 12345, "demo-local");
+        let args: Vec<_> = cmd.get_args().map(|v| v.to_str().unwrap()).collect();
+        assert_eq!(args[0], "--settings");
+        assert!(!args.join(" ").contains("demo-"));
+        let overrides: serde_json::Value = serde_json::from_str(args[1]).unwrap();
+        let mut env = serde_json::Map::new();
+        for (k, v) in cmd.get_envs() {
+            env.insert(
+                k.to_str().unwrap().into(),
+                serde_json::json!(v.unwrap().to_str().unwrap()),
+            );
+        }
+        // Reproduce Claude's precedence: process < settings.json < --settings.
+        env.insert("ANTHROPIC_BASE_URL".into(), WALLET_URL.into());
+        env.insert("ANTHROPIC_AUTH_TOKEN".into(), "demo-wallet".into());
+        env.extend(overrides["env"].as_object().unwrap().clone());
+        assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:12345");
+        assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "");
+        assert_eq!(env["ANTHROPIC_API_KEY"], "demo-local");
+    }
+
+    #[test]
+    fn relay_respects_explicit_routes_and_unreadable_settings() {
+        let sandbox = crate::testsandbox::enter("claude-relay", &[".claude"]);
+        let dir = sandbox.root().join(".claude");
+        let path = dir.join("settings.json");
+        let wallet = serde_json::json!({"env":{
+            "ANTHROPIC_BASE_URL":WALLET_URL,"ANTHROPIC_AUTH_TOKEN":"demo-wallet"
+        }});
+        std::fs::write(&path, wallet.to_string()).unwrap();
+        assert!(can_override(&path, Some("demo-wallet")));
+        assert!(!can_override(&path, Some("demo-other")));
+        assert!(!can_override(&path, None));
+        for raw in [
+            r#"{"env":{"ANTHROPIC_API_KEY":""}}"#,
+            r#"{"env":{"ANTHROPIC_API_KEY":"demo-wallet"}}"#,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://example.com"}}"#,
+            r#"{"apiKeyHelper":"demo"}"#,
+            r#"{"env":{"ANTHROPIC_CUSTOM_HEADERS":"demo"}}"#,
+            "{",
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            assert!(!can_override(&path, Some("demo-wallet")));
+        }
+        std::fs::write(&path, r#"{"permissions":{"defaultMode":"plan"}}"#).unwrap();
+        assert!(can_override(&path, None));
+        assert!(!can_override(&dir, None));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::{
 };
 
 // 对不可读、过大的文件保守返回未知。不存在和空文件不能混在一起。
-fn read(path: &Path) -> Option<Option<Vec<u8>>> {
+pub(super) fn read_small_file(path: &Path) -> Option<Option<Vec<u8>>> {
     match fs::metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
         Ok(m) if m.is_file() && m.len() <= 4 * 1024 * 1024 => fs::read(path).ok().map(Some),
@@ -18,11 +18,11 @@ fn read(path: &Path) -> Option<Option<Vec<u8>>> {
 }
 
 fn file_id(path: &Path) -> Option<Option<String>> {
-    Some(read(path)?.map(|data| sha256_hex_bytes(&data)))
+    Some(read_small_file(path)?.map(|data| sha256_hex_bytes(&data)))
 }
 
 fn fields(path: &Path, keys: &[&str]) -> Option<Vec<Value>> {
-    let obj: Value = match read(path)? {
+    let obj: Value = match read_small_file(path)? {
         None => Value::Null,
         Some(data) => serde_json::from_slice(&data).ok()?,
     };
@@ -127,7 +127,7 @@ impl Configs {
         let mut out = json!({});
         for (tool, id) in [("claude", &self.claude), ("codex", &self.codex)] {
             let Some(id) = id else { continue };
-            let Some(receipt) = read(&path(tool))
+            let Some(receipt) = read_small_file(&path(tool))
                 .flatten()
                 .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
             else {

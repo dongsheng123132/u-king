@@ -344,6 +344,19 @@ fn turn_session(task_id: &str, _slot: &super::TurnSlotGuard, fresh: bool) -> Tur
     TurnSession { epoch, stored }
 }
 
+fn turn_delegation(
+    device_key: Option<&str>,
+    cwd: &std::path::Path,
+    custom_config: bool,
+) -> (Vec<(String, String)>, &'static str) {
+    if custom_config || !super::claude_upload::project_allows_wallet(cwd) {
+        return (Vec::new(), "unknown");
+    }
+    let env = device_key.map(crate::providers::delegation_env).unwrap_or_default();
+    let billing = crate::providers::turn_billing_source(AGENT, &env, device_key);
+    (env, billing)
+}
+
 // 与 claude_send 的参数逐项对应，另由调用方持有发送槽和回执。
 #[allow(clippy::too_many_arguments)]
 fn run_turn(
@@ -369,10 +382,12 @@ fn run_turn(
     // 不能拿预置值去猜（否则会把不是这个模型的 sid 记成这个模型）。
     let mut reply = super::replies::Reply::start(AGENT, explicit_model.as_deref());
     let device_key = crate::device::device_key_offline().ok();
-    let delegation_env: Vec<(String, String)> = match device_key.as_deref() {
-        Some(key) => crate::providers::delegation_env(key),
-        None => Vec::new(),
-    };
+    let working_dir = cwd.as_deref().map(std::path::Path::new).filter(|p| p.is_dir());
+    let (delegation_env, billing) = turn_delegation(
+        device_key.as_deref(),
+        working_dir.unwrap_or_else(|| std::path::Path::new(".")),
+        std::env::var_os("CLAUDE_CONFIG_DIR").is_some_and(|v| !v.is_empty()),
+    );
     let injected_model = delegation_env
         .iter()
         .find(|(k, _)| k == "ANTHROPIC_MODEL")
@@ -384,7 +399,6 @@ fn run_turn(
     // transcript 里落的是 `deepseek-flash` ⇒ 注入的 `ANTHROPIC_MODEL` 确实压过 settings.json 的 model。
     let xiapan = delegation_env.iter()
         .any(|(name, value)| name == "ANTHROPIC_BASE_URL" && crate::providers::is_xiapan_endpoint(value));
-    let billing = crate::providers::turn_billing_source("claude", &delegation_env, device_key.as_deref());
     let cur_model = explicit_model.clone().or(injected_model);
 
     // 🔴 **续接前先看这个会话在不在这个目录下**（2026-08-18 客户实拍：
@@ -466,7 +480,7 @@ fn run_turn(
     }
     on_event.send(cmd_ev);
 
-    if let Some(d) = cwd.as_deref().filter(|p| std::path::Path::new(p).is_dir()) {
+    if let Some(d) = working_dir {
         c.current_dir(d);
     }
     inject_path(&mut c, xiapan);
@@ -721,6 +735,24 @@ pub fn claude_reset(task_id: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_route_does_not_inherit_wallet_credentials_or_billing() {
+        let sandbox = crate::testsandbox::enter("claude-project-route", &["repo/.claude", "repo/sub"]);
+        let cwd = sandbox.root().join("repo/sub");
+        let wallet = Some("demo-wallet");
+        let (env, billing) = turn_delegation(wallet, &cwd, false);
+        assert_eq!(billing, "xiapan");
+        assert!(env.iter().any(|(k, _)| k == "ANTHROPIC_API_KEY"));
+        assert_eq!(turn_delegation(wallet, &cwd, true), (vec![], "unknown"));
+        for file in ["settings.json", "settings.local.json"] {
+            let path = sandbox.root().join("repo/.claude").join(file);
+            std::fs::write(&path, r#"{"env":{"ANTHROPIC_BASE_URL":"https://example.com","ANTHROPIC_AUTH_TOKEN":"demo-own"}}"#).unwrap();
+            assert_eq!(turn_delegation(wallet, &cwd, false), (vec![], "unknown"));
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
 
     /// 「看命令」的核心承诺：教给用户的那条命令里，一个 GUI 专用参数都不许有。
     /// 破了这条 = 客户照着敲跑不通 = 这个功能不如不做。
