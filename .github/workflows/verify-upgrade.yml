@@ -48,7 +48,7 @@ jobs:
             $install = Start-Process $exe -ArgumentList "--webview2-install $env:RUNNER_TEMP --yes" -PassThru -Wait
             if ($install.ExitCode) {throw "runtime install $($install.ExitCode)"}
           }
-      - name: Install, seed, upgrade, verify, restart
+      - name: Check installation and upgrade (full history on Windows 2022)
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'uking-profile'
           $dir = Join-Path $env:LOCALAPPDATA 'U-King'
@@ -65,11 +65,17 @@ jobs:
             if ($LASTEXITCODE) { throw "failed $mode" }
           }
           Install-Checked old 1.6.5 '/S /NS'
-          Test-Archive seed
+          $withHistory = '${{ matrix.os }}' -eq 'windows-2022'
+          if ($withHistory) { Test-Archive seed }
           Install-Checked new 1.6.6 '/S /UPDATE /NS'
-          Test-Archive verify
-          Test-Archive restart
+          if ($withHistory) {
+            Test-Archive verify
+            Test-Archive restart
+          } else {
+            Test-Archive smoke
+          }
       - name: Isolated portable app with Unicode profile
+        if: success() || failure()
         run: |
           $exe = (Resolve-Path new/U-King.exe).Path
           $profileDir = Join-Path $env:RUNNER_TEMP '中文用户'
