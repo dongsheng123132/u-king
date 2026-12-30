@@ -37,7 +37,7 @@ jobs:
       - name: Prepare WebView2
         run: |
           foreach ($line in Get-Content new/SHA256SUMS) {
-            if ($line -notmatch '^([a-f0-9]{64})  (U-King(?:-Setup)?\.exe)$') { throw 'invalid checksum' }
+            if ($line -notmatch '^([a-f0-9]{64}) [ *](U-King(?:-Setup)?\.exe)$') { throw 'invalid checksum' }
             if ((Get-FileHash ("new/" + $Matches[2])).Hash -ne $Matches[1]) { throw 'unexpected binary' }
           }
           Get-Content new/SHA256SUMS
