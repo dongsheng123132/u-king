@@ -1,0 +1,63 @@
+name: Windows upgrade check
+on:
+  push:
+    branches: [verify/upgrade-166]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  migration:
+    runs-on: windows-2022
+    timeout-minutes: 16
+    env:
+      UKING_DISABLE_AUTO_REPORT: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52670986271
+          name: windows-installer
+          path: new
+      - name: Get previous installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.6.5 --pattern U-King-Setup.exe --dir old
+          if ((Get-FileHash old/U-King-Setup.exe).Hash -ne '126d816af96f869503f50bd5f74fddbca2a88899388753beb64530a742b80542') { throw 'unexpected old installer' }
+      - name: Prepare WebView2
+        run: |
+          Get-Content new/SHA256SUMS
+          $exe = (Resolve-Path new/U-King.exe).Path
+          $check = Start-Process $exe -ArgumentList '--webview2-check' -PassThru -Wait
+          Write-Host "runtime check" $check.ExitCode
+          if ($check.ExitCode -ne 0) {
+            $install = Start-Process $exe -ArgumentList "--webview2-install $env:RUNNER_TEMP --yes" -PassThru -Wait
+            if ($install.ExitCode) {throw "runtime install $($install.ExitCode)"}
+          }
+      - name: Install, seed, upgrade, verify, restart
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'uking-profile'
+          $dir = Join-Path $env:LOCALAPPDATA 'U-King'
+          $app = Join-Path $dir 'u-king-mini.exe'
+          function Install-Checked($folder, $version, $flags) {
+            $setup = (Resolve-Path "$folder/U-King-Setup.exe").Path
+            $run = Start-Process $setup -ArgumentList "$flags /D=$dir" -PassThru -Wait
+            if ($run.ExitCode) { throw "installer failed $($run.ExitCode)" }
+            if ((Get-Item $app).VersionInfo.ProductVersion -notlike "$version*") {throw "version mismatch"}
+            Write-Host "installed $version" (Get-FileHash $app).Hash
+          }
+          function Test-Archive($mode) {
+            node scripts/check-windows-webview.mjs $mode $app $root (Get-FileHash $app).Hash
+            if ($LASTEXITCODE) { throw "failed $mode" }
+          }
+          Install-Checked old 1.6.5 '/S /NS'
+          Test-Archive seed
+          Install-Checked new 1.6.6 '/S /UPDATE /NS'
+          Test-Archive verify
+          Test-Archive restart

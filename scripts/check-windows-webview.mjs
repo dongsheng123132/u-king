@@ -50,7 +50,7 @@ let child, socket;
 async function launch() {
   const started = Date.now();
   const temp = path.join(root,"temp");
-  const proc = spawn(file,["--allow-multi-instance"], {cwd:root,stdio:"ignore",env:{
+  const proc = spawn(file,["--allow-multi-instance"], {cwd:root,stdio:["ignore","ignore","inherit"],env:{
     ...process.env,HOME:envDir,USERPROFILE:envDir,UKING_TEST_HOME:home,TEMP:temp,TMP:temp,
     APPDATA:path.join(envDir,"AppData","Roaming"),LOCALAPPDATA:path.join(envDir,"AppData","Local"),
     UKING_DISABLE_AUTO_REPORT:"1", WEBVIEW2_USER_DATA_FOLDER:profile,
@@ -58,6 +58,8 @@ async function launch() {
   }});
   child=proc;
   const ports = [profile,path.join(profile,"EBWebView")].map(d=>path.join(d,"DevToolsActivePort"));
+  const timer=setInterval(()=>console.log("launch",mode,proc.pid,ports.map(p=>fs.existsSync(p)),fs.readdirSync(profile).slice(0,6)),12000);
+  timer.unref();
   const page = await waitFor(async () => {
     assert.equal(proc.exitCode,null,"test process exited");
     const info = ports.find(p=>fs.existsSync(p) && fs.statSync(p).mtimeMs>=started);
@@ -71,6 +73,7 @@ async function launch() {
     const targets = await get("list").catch(()=>[]);
     return targets.find(t=>new URL(t.webSocketDebuggerUrl).port===port && t.type==="page" && /^https?:\/\/tauri\.localhost\//.test(t.url));
   },"isolated WebView2",97000);
+  clearInterval(timer);
   assert.match(page.webSocketDebuggerUrl,/^ws:\/\/(127\.0\.0\.1|localhost):\d+\/devtools\/page\//);
   const ws = socket = new WebSocket(page.webSocketDebuggerUrl);
   await Promise.race([once(ws,"open"),delay(14000,null,{ref:false}).then(()=>{throw Error("socket timeout")})]);
