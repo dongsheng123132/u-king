@@ -7,7 +7,11 @@ permissions:
   actions: read
 jobs:
   migration:
-    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 16
     env:
       UKING_DISABLE_AUTO_REPORT: "1"
@@ -21,7 +25,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52670986271
+          run-id: 52672607112
           name: windows-installer
           path: new
       - name: Get previous installer
@@ -32,6 +36,10 @@ jobs:
           if ((Get-FileHash old/U-King-Setup.exe).Hash -ne '126d816af96f869503f50bd5f74fddbca2a88899388753beb64530a742b80542') { throw 'unexpected old installer' }
       - name: Prepare WebView2
         run: |
+          foreach ($line in Get-Content new/SHA256SUMS) {
+            if ($line -notmatch '^([a-f0-9]{64})  (U-King(?:-Setup)?\.exe)$') { throw 'invalid checksum' }
+            if ((Get-FileHash ("new/" + $Matches[2])).Hash -ne $Matches[1]) { throw 'unexpected binary' }
+          }
           Get-Content new/SHA256SUMS
           $exe = (Resolve-Path new/U-King.exe).Path
           $check = Start-Process $exe -ArgumentList '--webview2-check' -PassThru -Wait
@@ -61,3 +69,8 @@ jobs:
           Install-Checked new 1.6.6 '/S /UPDATE /NS'
           Test-Archive verify
           Test-Archive restart
+      - name: Isolated portable app with Unicode profile
+        run: |
+          $exe = (Resolve-Path new/U-King.exe).Path
+          $profileDir = Join-Path $env:RUNNER_TEMP '中文用户'
+          node scripts/check-windows-webview.mjs smoke $exe $profileDir (Get-FileHash $exe).Hash
