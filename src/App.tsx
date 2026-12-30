@@ -271,7 +271,7 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
-    localStorage.setItem("uking.theme", theme);
+    try { localStorage.setItem("uking.theme", theme); } catch { /* 旧存档迁移前配额可能已满，本次设置仍在内存生效。 */ }
   }, [theme]);
 
   const flash = useCallback((msg: string) => {
@@ -830,7 +830,7 @@ export function App() {
     const firstClawx = t.launch_app === "clawx" && localStorage.getItem("uking.clawxNetHintShown") !== "1";
     if (firstClawx) {
       setClawxNetHint(() => () => {
-        localStorage.setItem("uking.clawxNetHintShown", "1");
+        try { localStorage.setItem("uking.clawxNetHintShown", "1"); } catch { /* 旧存档迁移前配额可能已满，本次设置仍在内存生效。 */ }
         setClawxNetHint(null);
         void runLaunchAction(t);
       });

@@ -179,9 +179,13 @@ async function openNativeHistory(sessionId: string): Promise<NativeHistory> {
     };
     let file = await read();
     const write = async (items: Item[]) => {
-      file.revision = revision(await withDeadline(invoke("chat_archive_commit", {
-        sessionId, items, expectedRevision: file.revision,
-      })));
+      const base = file.revision;
+      await withDeadline(invoke("chat_archive_commit", {
+        sessionId, items, expectedRevision: base,
+      }).then(receipt => {
+        const next = revision(receipt);
+        if (file.revision === base) file.revision = next;
+      }));
     };
     const key = legacyChatKey(sessionId);
     const raw = localStorage.getItem(key);

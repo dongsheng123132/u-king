@@ -27,7 +27,7 @@ async function read(taskId: string) {
 }
 
 async function write(taskId: string, raw: string, expectedRevision: string | null, migrating = false) {
-  return revision(await withDeadline(invoke("panel_history_save", { taskId, raw, expectedRevision, migrating })));
+  return revision(await invoke("panel_history_save", { taskId, raw, expectedRevision, migrating }));
 }
 
 async function migrate(taskId: string) {
@@ -39,7 +39,7 @@ async function migrate(taskId: string) {
     // committing and removing the key is safe. Diverging copies are never merged by guess.
     parse(legacy);
     if (file && file.raw !== legacy) throw new Error("History conflict");
-    const saved = await write(taskId, legacy, file?.revision ?? null, true);
+    const saved = await withDeadline(write(taskId, legacy, file?.revision ?? null, true));
     file = await read(taskId);
     if (file?.revision !== saved) throw new Error("History verification failed");
     if (file.raw !== legacy || localStorage.getItem(key) !== legacy) throw new Error("History conflict");
@@ -105,7 +105,11 @@ export function openPanelHistory(taskId: string) {
         if (!copy) { copy = toolCopy(row); copies.set(row, copy); }
         return copy;
       }));
-      expected = await write(taskId, raw, expected);
+      // 超时只结束本次等待。迟到的成功回执更新本窗口的版本，绝不自动发送。
+      const base = expected;
+      await withDeadline(write(taskId, raw, base).then(next => {
+        if (expected === base) expected = next;
+      }));
     });
     return { items, save };
   });

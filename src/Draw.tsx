@@ -827,7 +827,7 @@ export function Draw({
               onClick={() => {
                 const next = !presetsOpen;
                 setPresetsOpen(next);
-                localStorage.setItem("uking.draw.presets", next ? "1" : "0");
+                try { localStorage.setItem("uking.draw.presets", next ? "1" : "0"); } catch { /* 旧存档迁移前配额可能已满，本次设置仍在内存生效。 */ }
               }}
               className="inline-flex items-center gap-1 h-6 px-2 rounded-full text-[11px] text-ink-3 hover:text-ink-1 hover:bg-white/[0.04] transition-colors"
               title={presetsOpen ? t("收起场景预设，把空间让给对话") : t("展开场景预设")}

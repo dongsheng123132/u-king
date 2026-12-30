@@ -1020,7 +1020,7 @@ export function Manager({
         r.ok ? "success" : "error",
       );
     } catch (e) {
-      flash(t("测试异常：{e}", { e: String(e) }), "error");
+      if (activeTabRef.current === activeTab) flash(t("测试异常：{e}", { e: String(e) }), "error");
     } finally {
       testingProviders.current.delete(p.id);
       setBusy(null);

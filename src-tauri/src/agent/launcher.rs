@@ -85,9 +85,8 @@ fn node_exe() -> String {
 fn unwrap_shim(shim: &Path) -> Option<Launcher> {
     let text = std::fs::read(shim).ok()?;
     let text = String::from_utf8_lossy(&text);
-    // `%~dp0` / `%dp0%` 都展开成壳所在目录（壳里紧跟着写 `\`，所以这里不带尾分隔符）
-    let dir = shim.parent()?.display().to_string();
-    let dir = dir.trim_end_matches(['\\', '/']).to_string();
+    // Windows 的批处理目录参数自带尾分隔符，包装器也可能再写一个。
+    let dir = shim.parent()?;
 
     for raw in text.split('"') {
         let low = raw.to_ascii_lowercase();
@@ -96,10 +95,18 @@ fn unwrap_shim(shim: &Path) -> Option<Launcher> {
         if !is_exe && !is_js {
             continue;
         }
-        let expanded = raw
-            .replace("%~dp0", &dir)
-            .replace("%dp0%", &dir)
-            .replace("%~dp0%", &dir);
+        let expanded = if let Some(rest) = raw.strip_prefix("%~dp0%")
+            .or_else(|| raw.strip_prefix("%~dp0"))
+            .or_else(|| raw.strip_prefix("%dp0%"))
+        {
+            let rest = rest.strip_prefix(['\\', '/']).unwrap_or(rest);
+            if Path::new(rest).has_root() || rest.contains(':') {
+                continue;
+            }
+            dir.join(rest).display().to_string()
+        } else {
+            raw.to_owned()
+        };
         // 展开后还留着 `%…%` 说明有我们不认识的变量（如 `%_prog%`），别猜
         if expanded.contains('%') {
             continue;
@@ -313,6 +320,20 @@ mod tests {
         let l = unwrap_shim(&shim).expect("应当跳过不存在的那条，解出 index.js");
         assert!(l.prefix.first().map(|s| s.to_ascii_lowercase().ends_with("index.js")).unwrap_or(false), "取错了脚本: {l:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unwraps_adjacent_script_in_directory_with_spaces() {
+        let root = std::env::temp_dir().join(format!("demo 中文 shim {}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let script = root.join("demo.cjs");
+        std::fs::write(&script, "// demo").unwrap();
+        let shim = root.join("demo.cmd");
+        for prefix in ["%~dp0", "%~dp0\\", "%dp0%\\", "%~dp0/"] {
+            std::fs::write(&shim, format!("node \"{prefix}demo.cjs\" %*")).unwrap();
+            assert_eq!(unwrap_shim(&shim).unwrap().prefix, [script.display().to_string()]);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// 不是包装器的壳（比如自己写的 .cmd）解不开 —— 要老实返回 None，别瞎猜。

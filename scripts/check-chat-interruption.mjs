@@ -53,6 +53,14 @@ async function open(engine, options = {}, page) {
         try { for (let i = 0; i < 60; i++) localStorage.setItem("filler" + i, part); }
         catch (e) { if (e.name === "QuotaExceededError") window.quotaReached = true; }
       }
+      if (quota === "full") {
+        // Fill the small remainder too. One failed large allocation need not block a preference.
+        for (let n = 65536; n; n >>= 1) {
+          try { localStorage.setItem("pad"+n, "中".repeat(n)); } catch {}
+        }
+        try { localStorage.setItem("uking.theme", "light"); }
+        catch (e) { window.themeBlocked = e.name === "QuotaExceededError"; }
+      }
       window.blockPanel = blockMigration;
     }
     window.savedPanels = {};
@@ -93,6 +101,7 @@ async function open(engine, options = {}, page) {
             return file;
           }
           case "panel_history_save":
+            if (quota === "full" && args.migrating) await new Promise(resolve => setTimeout(resolve, 850));
             if (window.blockPanel) { window.denied++; throw Error("disk full"); }
             if (window.holdPanel) await new Promise(resolve => { window.releasePanel = resolve; });
             const revision = await window.writePanel(args);
@@ -263,6 +272,39 @@ async function checkPendingDispatch(accept) {
   assert.equal(await page.getByRole("button", { name: "demo 队首" }).count(), 0);
   assert.equal(await page.evaluate(() => window.turns.length), 0);
   await page.close();
+}
+
+async function checkFullStartupAndLateReceipt() {
+  const old = JSON.stringify([
+    {kind:"tool", id:"demo", name:"Read", output:"文".repeat(3000000), done:true},
+    {kind:"text", role:"user", text:"demo pending", gap:{status:"pending"}},
+  ]);
+  const page = await open("claude", { broken:old, quota:"full" });
+  await recovery(page).waitFor();
+  assert.equal(await page.evaluate(() => window.themeBlocked), true);
+  assert.equal(await page.evaluate(async () => (await window.readPanel("demo-claude")).raw), old);
+  await page.evaluate(() => {
+    window.holdPanel = true;
+    const later = window.setTimeout.bind(window);
+    window.setTimeout = (fn, ms, ...args) => later(fn, ms === 30000 ? 200 : ms, ...args);
+  });
+  await editor(page).fill("demo manual retry");
+  await editor(page).press("Control+Enter");
+  await page.waitForFunction(() => !!window.releasePanel);
+  await page.getByText(/未能保存本轮请求/).waitFor();
+  assert.equal(await editor(page).inputValue(), "demo manual retry");
+  await page.evaluate(() => { window.holdPanel = false; window.releasePanel(); });
+  await page.waitForFunction(() => window.savedPanels["demo-claude"].includes("demo manual retry"));
+  assert.equal(await page.evaluate(() => window.turns.length), 0);
+  await send(page,"demo manual retry");
+  await finish(page,[{kind:"text",text:"demo recovered"}],"ok");
+  await page.waitForFunction(() => window.acks.length === 1);
+  assert.deepEqual(await page.evaluate(async () => {
+    const rows = JSON.parse((await window.readPanel("demo-claude")).raw);
+    return [window.turns.length,rows.length,rows.at(-1).text];
+  }), [1,4,"demo recovered"]);
+  await page.close();
+  console.log("passed completely full startup, late receipt and explicit retry without replay");
 }
 
 async function checkPanelMigration() {
@@ -842,6 +884,7 @@ try {
     await page.close();
   }
   console.log("passed React input bursts, 3 x 130");
+  await checkFullStartupAndLateReceipt();
   await checkPanelMigration();
   await checkPanelRecovery();
   await checkDoneOrdering();

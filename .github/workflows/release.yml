@@ -109,7 +109,7 @@ jobs:
           node -e 'const r = require("./selfcheck-win.json"); if (r.version !== require("./package.json").version || !r.skill?.tools?.length) process.exit(1); console.log("verified", r.version, r.skill.tools.length, "tools")'
 
       - name: Windows 上报回执、重复提交和本机用量回归测试
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib -- report::tests usage_local::tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib -- report::tests usage_local::tests agent::launcher::tests claude_wait_tracks_protocol chatstore::panel::tests
 
       - name: 收集产物 + 生成 SHA256SUMS
         run: |
@@ -159,6 +159,41 @@ jobs:
           name: windows-installer
           path: dist-windows/*
           retention-days: 14
+
+      - name: 在临时 Windows 环境从 1.6.5 覆盖安装并核对旧存档
+        if: github.ref == 'refs/heads/candidate/v1.6.6'
+        shell: pwsh
+        timeout-minutes: 12
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UKING_DISABLE_AUTO_REPORT: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = Join-Path $env:RUNNER_TEMP "uking-upgrade"
+          New-Item -ItemType Directory -Path $root | Out-Null
+          gh release download v1.6.5 --pattern U-King-Setup.exe --dir $root
+          if ($LASTEXITCODE) { throw "previous release unavailable" }
+          Remove-Item Env:GH_TOKEN
+          $old = Join-Path $root "U-King-Setup.exe"
+          if ((Get-FileHash $old).Hash -ne "126d816af96f869503f50bd5f74fddbca2a88899388753beb64530a742b80542") { throw "previous installer mismatch" }
+          $dir = Join-Path $root "app"
+          $app = Join-Path $dir "u-king-mini.exe"
+          $profileRoot = Join-Path $root "模拟用户 demo"
+          function Install-Checked($file, $version) {
+            $run = Start-Process $file -ArgumentList "/S /D=$dir" -PassThru -Wait
+            if ($run.ExitCode -ne 0) { throw "install failed $($run.ExitCode)" }
+            if ((Get-Item $app).VersionInfo.ProductVersion -notlike "$version*") { throw "installed version mismatch" }
+            Write-Host "installed $version" (Get-FileHash $app).Hash
+          }
+          function Test-Archive($mode) {
+            node scripts/check-windows-webview.mjs $mode $app $profileRoot (Get-FileHash $app).Hash
+            if ($LASTEXITCODE) { throw "archive check failed: $mode" }
+          }
+          Install-Checked $old "1.6.5"
+          Test-Archive seed
+          Install-Checked (Resolve-Path "dist-windows/U-King-Setup.exe").Path "1.6.6"
+          Test-Archive verify
+          Test-Archive restart
 
       - name: 避免覆盖已验收并发布的同名版本
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
