@@ -72,10 +72,26 @@ jobs:
             Test-Archive verify
             Test-Archive restart
           } else {
-            Test-Archive smoke
+            Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+            $process = Start-Process $app -PassThru
+            $until = [DateTime]::UtcNow.AddSeconds(90)
+            do {
+              Start-Sleep -Seconds 2
+              $process.Refresh()
+              if ($process.HasExited) { throw "unexpected exit $($process.ExitCode)" }
+              if ($process.MainWindowHandle -eq 0) {continue}
+              $element = [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+              $buttons = $element.FindAll([Windows.Automation.TreeScope]::Descendants,
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button))
+              Write-Host "installed window" $process.Responding "button count" $buttons.Count
+              if ($buttons.Count -ge 5 -and $process.Responding) {break}
+            } while ([DateTime]::UtcNow -lt $until)
+            if ($buttons.Count -lt 5 -or !$process.Responding) {throw "no UI"}
+            Stop-Process -Id $process.Id -ErrorAction Stop
+
           }
       - name: Isolated portable app with Unicode profile
-        if: success() || failure()
+        if: matrix.os == 'windows-2022'
         run: |
           $exe = (Resolve-Path new/U-King.exe).Path
           $profileDir = Join-Path $env:RUNNER_TEMP '中文用户'
