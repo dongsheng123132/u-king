@@ -233,7 +233,8 @@ export async function invokeTurn(
         } else {
           // 纯尾部缺失（所有漏收事件都比已收序号新）：按顺序增量补上即可。
           for (const ev of evs) {
-            if (validCount(ev?.seq) && seenSeq.has(ev.seq)) continue;
+            // 不完整的日志或未提供 replace 时只补纯尾部：旧序号的空洞事件不按乱序追加喂给界面。
+            if (validCount(ev?.seq) && (seenSeq.has(ev.seq) || ev.seq <= maxSeq)) continue;
             handle(ev);
           }
           if (replayed.done) handle(replayed.done);
@@ -354,7 +355,7 @@ export function TurnRecovery({ gap, draft, onHandoff, engine = "chat", taskId, r
       if (!complete && !failure(r.done)) {
         reportDelivery(command, gap.received === r.events ? "incomplete" : "missing_events", gap.received, r.events);
       }
-      restore(gap, failure(end) && r.events !== gap.received ? { ...end, uncertain: true } : end);
+      restore(gap, { ...end, expected: r.events, ...(failure(end) && r.events !== gap.received ? { uncertain: true } : {}) });
     });
     return () => { alive = false; };
   }, [gap, engine, taskId, restore, attempt, hasOutput, hasOpenTools]);
