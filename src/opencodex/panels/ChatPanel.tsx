@@ -12,7 +12,9 @@ import { Bot, Brain, FileEdit, Terminal as TermIcon, Eye, Globe, Wrench, RotateC
 import { resolvePath } from "../term/fileLinks";
 import { useHistoryWindow } from "../HistoryWindow";
 import { usePanelHistory } from "./usePanelHistory";
-import { TurnRecovery, finishTurn, invokeTurn, lastUser, latestGap, pendingTurn, readForReview, recordEvent, turnGap, type TurnEnd, type TurnGap, type Stage } from "../TurnRecovery";
+import { TurnRecovery, finishTurn, invokeTurn, lastUser, latestGap, pendingTurn, readForReview, readTurnJournal, recordEvent, turnGap, type TurnEnd, type TurnGap, type Stage } from "../TurnRecovery";
+import { applyDeltaBatch, closeUnconfirmedTools, reducePanelEvent, reduceStreamMode, type PanelItem, type StreamMode, type ThinkingItem } from "../panelReducer";
+export type { PanelItem } from "../panelReducer";
 import { DiffView } from "./DiffView";
 import { copyToClipboard } from "../../lib/clipboard";
 import { useDropZone, pathsToText } from "../../lib/fileDrop";
@@ -54,11 +56,6 @@ const CODEX_MODELS: { id: string; label: string }[] = [
   { id: "gpt-5.3-codex", label: "GPT-5.3 Codex · 更强（约 6 倍价）" },
 ];
 const MODEL_KEY = "uking.chatpanel.model.";
-
-function closeUnconfirmedTools(items: Item[]): Item[] {
-  return items.map((it) => it.kind === "tool" && !it.done
-    ? { ...it, done: true, isError: true, unconfirmed: true } : it);
-}
 
 /** 界面先提醒，实际等待时限由后端按模型、压缩、工具和重试阶段决定。 */
 const IDLE_HINT_SECS = 90;
@@ -107,65 +104,10 @@ function fmtTok(n: number): string {
 /** 「看命令」：后端 agent/cmdline.rs 每轮发来的真实命令 + 终端交互式等价写法。 */
 type CmdInfo = { display: string; teach: string; program: string; prompt_inlined: boolean };
 
-type ToolItem = {
-  kind: "tool";
-  id: string;
-  name: string;
-  input?: unknown;
-  output?: string;
-  isError?: boolean;
-  done: boolean;
-  unconfirmed?: boolean;
-  historyTrimmed?: boolean;
-};
-type TextItem = { kind: "text"; gap?: TurnGap; role: "user" | "assistant"; text: string; detail?: string; needRecharge?: boolean };
-/** 思考块（扩展思考 / reasoning）：只展示过程，不算正文。 */
-type ThinkingItem = { kind: "thinking"; text: string };
-type UsageItem = { kind: "usage"; inTok: number; outTok: number; cacheRead: number; cacheWrite: number; costUsd: number; ms: number };
-export type PanelItem = TextItem | ThinkingItem | ToolItem | UsageItem;
 type Item = PanelItem;
 
-/** text_done / thinking_done 落定：流式中的尾块直接替换；同一 assistant 消息里
- *  先思考后正文（或反过来）时，完成事件可能晚于另一种块的 delta —— 此时往回找
- *  同一消息里内容为前缀的那块原地替换，绝不重复插入一块。 */
-function settleStream(prev: Item[], kind: "text" | "thinking", text: string, append: boolean): Item[] {
-  const last = prev[prev.length - 1];
-  if (append && kind === "text" && last?.kind === "text" && last.role === "assistant") {
-    return [...prev.slice(0, -1), { ...last, text: text || last.text }];
-  }
-  if (append && kind === "thinking" && last?.kind === "thinking") {
-    return [...prev.slice(0, -1), { ...last, text: text || last.text }];
-  }
-  // 同一 assistant 消息里先思考后正文（或反过来）：完成事件可能晚于另一种块的
-  // delta 且被它顶到后面。往回跨过另一种块，同类的第一块若是完整文本的前缀就原地替换。
-  for (let i = prev.length - 1; i >= 0; i--) {
-    const it = prev[i];
-    if (it.kind === "text" && it.role === "assistant") {
-      if (kind === "text") {
-        if (it.text && text.startsWith(it.text)) {
-          const next = [...prev];
-          next[i] = { ...it, text };
-          return next;
-        }
-        break;
-      }
-      continue;
-    }
-    if (it.kind === "thinking") {
-      if (kind === "thinking") {
-        if (it.text && text.startsWith(it.text)) {
-          const next = [...prev];
-          next[i] = { ...it, text };
-          return next;
-        }
-        break;
-      }
-      continue;
-    }
-    break;
-  }
-  if (!text) return prev;
-  return [...prev, kind === "text" ? { kind: "text", role: "assistant", text } : { kind: "thinking", text }];
+function validCount(n: unknown): n is number {
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 }
 
 function completePanelTurn(items: Item[], gap: TurnGap | undefined, text?: string): Item[] {
@@ -681,7 +623,7 @@ export function ChatPanel({
   void tick; // tick 只用来触发重渲，值本身不参与计算（时长一律现算，切后台回来也准）
   const scrollRef = useRef<HTMLDivElement>(null);
   /** 上一段流式 delta 属于正文还是思考块（null = 当前没有在流）。 */
-  const streamMode = useRef<"text" | "thinking" | null>(null);
+  const streamMode = useRef<StreamMode>(null);
   /** 待合并的流式 delta：同帧内的多个 text/thinking 片段攒到一次 setItems 里刷。
    *  任何非 delta 事件（工具/用量/结束/提示…）到达前先 flush，保证顺序与事件计数。 */
   const pendingDeltas = useRef<{ events: number; stage: Stage; segments: { kind: "text" | "thinking"; append: boolean; text: string }[] } | null>(null);
@@ -731,22 +673,7 @@ export function ChatPanel({
     setItems((prev) => {
       let next = prev;
       for (let n = 0; n < p.events; n++) next = recordEvent(next, p.stage);
-      for (const seg of p.segments) {
-        if (!seg.text) continue;
-        const last = next[next.length - 1];
-        if (seg.kind === "text") {
-          if (seg.append && last?.kind === "text" && last.role === "assistant") {
-            next = [...next.slice(0, -1), { ...last, text: last.text + seg.text }];
-          } else {
-            next = [...next, { kind: "text", role: "assistant", text: seg.text }];
-          }
-        } else if (seg.append && last?.kind === "thinking") {
-          next = [...next.slice(0, -1), { ...last, text: last.text + seg.text }];
-        } else {
-          next = [...next, { kind: "thinking", text: seg.text }];
-        }
-      }
-      return next;
+      return applyDeltaBatch({ items: next, stream: streamMode.current }, p.segments).items;
     });
     scrollToEnd();
   }, [scrollToEnd]);
@@ -801,9 +728,36 @@ export function ChatPanel({
     })} />, [tail, recovery, cwd, onPreview]);
   const restore = useCallback((gap: TurnGap, end: TurnEnd) => {
     if (inFlightRef.current || isClosingRef.current?.()) return;
-    setItems(prev => latestGap(prev) === gap
+    const finalize = () => setItems(prev => latestGap(prev) === gap
       ? completePanelTurn(prev, turnGap(end, gap.stage ?? "startup"), end.finalText) : prev);
-  }, []);
+    // 刷新/重开后用权威日志把那一轮的事件重放成消息（和实时同一套 reducer）。
+    const turnId = gap.turnId;
+    if (!turnId) { finalize(); return; }
+    void readTurnJournal(agent, taskId, turnId).then((replay) => {
+      if (inFlightRef.current || isClosingRef.current?.()) return;
+      if (!replay || !replay.events.length || (validCount(end.received) && replay.events.length < end.received)) {
+        finalize();
+        return;
+      }
+      setItems(prev => {
+        if (latestGap(prev) !== gap) return prev;
+        const start = lastUser(prev);
+        if (start < 0) return prev;
+        let items: Item[] = prev.slice(0, start + 1);
+        let stream: StreamMode = null;
+        for (const ev of replay.events) {
+          const kind = ev.kind;
+          if (kind === "command" || kind === "notice" || kind === "session") continue;
+          items = recordEvent(items, "stream");
+          const next = reducePanelEvent({ items, stream }, ev);
+          items = next.items;
+          stream = next.stream;
+        }
+        const projected = items;
+        return completePanelTurn(projected, turnGap(end, gap.stage ?? "startup"), end.finalText);
+      });
+    }).catch(finalize);
+  }, [agent, taskId]);
   useEffect(() => {
     if (active && recovery) scrollToEnd();
   }, [active, recovery, scrollToEnd]);
@@ -827,20 +781,20 @@ export function ChatPanel({
       } else if (kind === "text" || kind === "thinking" || kind === "text_done" || kind === "thinking_done") {
         stage.current = "stream";
       } else if (kind === "session") {
-        streamMode.current = null;
         stage.current = "await";
       }
+      const currentStage = stage.current;
+      const streamBefore = streamMode.current;
       if (isDelta) {
-        const append = streamMode.current === kind;
+        const append = streamBefore === kind;
         streamMode.current = kind as "text" | "thinking";
-        const p = pendingDeltas.current ?? (pendingDeltas.current = { events: 0, stage: stage.current, segments: [] });
+        const p = pendingDeltas.current ?? (pendingDeltas.current = { events: 0, stage: currentStage, segments: [] });
         p.events += 1;
         const lastSeg = p.segments[p.segments.length - 1];
         if (lastSeg && lastSeg.kind === kind) lastSeg.text += ev.text;
         else p.segments.push({ kind: kind as "text" | "thinking", append, text: ev.text });
-      } else if (kind !== "done") {
-        const currentStage = stage.current;
-        setItems(prev => recordEvent(prev, currentStage));
+      } else {
+        streamMode.current = reduceStreamMode(streamBefore, ev);
       }
       const evBilling: BillingSource | null =
         ev?.billing === "xiapan" || ev?.billing === "official" || ev?.billing === "other" || ev?.billing === "unknown"
@@ -852,11 +806,13 @@ export function ChatPanel({
       // 「看命令」事件不进消息流（它描述的是这一轮怎么跑的，不是对话内容）
       if (kind === "command") {
         streamMode.current = null;
+        setItems(prev => recordEvent(prev, currentStage));
         setCmd({ display: ev.display ?? "", teach: ev.teach ?? "", program: ev.program ?? agent, prompt_inlined: !!ev.prompt_inlined });
         return;
       }
       // 瞬时状态（网络重连）——同样不进消息流，只更新那一行提示
       if (kind === "notice") {
+        setItems(prev => recordEvent(prev, currentStage));
         setNotice(ev.compact === "begin" ? t("正在压缩对话历史…")
           : ev.compact === "end" ? t("历史已压缩，正在等待回复…") : ev.text ?? "");
         return;
@@ -872,33 +828,14 @@ export function ChatPanel({
         }
         return;
       }
-      if (kind === "text_done" || kind === "thinking_done") {
-        const itemKind = kind === "text_done" ? "text" as const : "thinking" as const;
-        const append = streamMode.current === itemKind;
-        streamMode.current = null;
-        setItems((prev) => settleStream(prev, itemKind, typeof ev.text === "string" ? ev.text : "", append));
-      } else if (kind === "tool_start" || kind === "tool_input" || kind === "tool_end") {
-        streamMode.current = null;
-        setItems((prev) => {
-          // 工具 id 可能跨轮重复。已收尾的文件卡和历史结果不接受新一轮的更新。
-          const i = prev.findIndex((it) => it.kind === "tool" && !it.done && it.id === ev.id);
-          const next = [...prev];
-          const item = i >= 0 ? next[i] as ToolItem : { kind: "tool" as const, id: ev.id, name: ev.name, done: false };
-          next[i >= 0 ? i : next.length] = kind === "tool_end"
-            ? { ...item, done: true, output: ev.output, isError: ev.is_error }
-            : kind === "tool_input" ? { ...item, input: ev.input } : item;
-          return next;
-        });
+      if (kind === "text_done" || kind === "thinking_done" || kind === "tool_start" || kind === "tool_input" || kind === "tool_end") {
+        setItems(prev => reducePanelEvent({ items: recordEvent(prev, currentStage), stream: streamBefore }, ev).items);
       } else if (kind === "usage") {
-        streamMode.current = null;
         const inTok = ev.input_tokens ?? 0, outTok = ev.output_tokens ?? 0;
         const cr = ev.cache_read_input_tokens ?? ev.cache_read_tokens ?? 0;
         const cw = ev.cache_creation_input_tokens ?? ev.cache_write_tokens ?? 0;
-        setItems((prev) => [...prev, {
-          kind: "usage", inTok, outTok, cacheRead: cr, cacheWrite: cw,
-          costUsd: ev.cost_usd ?? 0, ms: ev.duration_ms ?? 0,
-        }]);
         setSpentTok((v) => v + inTok + outTok + cr + cw);
+        setItems(prev => reducePanelEvent({ items: recordEvent(prev, currentStage), stream: streamBefore }, ev).items);
       } else if (kind === "done") {
         const gap = turnGap(ev, stage.current);
         setItems((prev) => completePanelTurn(prev, gap, ev.finalText));
@@ -937,6 +874,8 @@ export function ChatPanel({
           setItems((prev) => [...prev, { kind: "text", role: "assistant", text, detail: detailText, needRecharge }]);
           void checkReady();
         }
+      } else {
+        setItems(prev => recordEvent(prev, currentStage));
       }
       scrollToEnd();
     },

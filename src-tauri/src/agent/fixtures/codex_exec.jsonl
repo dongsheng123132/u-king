@@ -1,0 +1,11 @@
+{"type":"thread.started","thread_id":"demo-thread"}
+{"type":"item.started","item":{"id":"i1","type":"reasoning","text":"先核对"}}
+{"type":"item.updated","item":{"id":"i1","type":"reasoning","text":"先核对目录"}}
+{"type":"item.completed","item":{"id":"i1","type":"reasoning","summary":["先核对目录","再动手"]}}
+{"type":"item.started","item":{"id":"i2","type":"agent_message","text":""}}
+{"type":"item.updated","item":{"id":"i2","type":"agent_message","text":"已改好"}}
+{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"已改好，请查收"}}
+{"type":"item.started","item":{"id":"i3","type":"command_execution","command":"echo demo"}}
+{"type":"item.completed","item":{"id":"i3","type":"command_execution","command":"echo demo","aggregated_output":"demo\n","exit_code":0}}
+{"type":"item.started","item":{"id":"i4","type":"todo_list","items":[]}}
+{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5,"cached_input_tokens":2}}

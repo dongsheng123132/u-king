@@ -11,6 +11,8 @@ pub(super) struct TurnDelivery {
     done: RefCell<Option<Value>>,
     final_text: RefCell<Option<String>>,
     key: Option<super::turn_store::Key>,
+    /// (engine, task, turn)：把每条事件追加进任务级 JSONL 日志并回填 seq。
+    journal: Option<(String, String, Option<String>)>,
 }
 
 impl TurnDelivery {
@@ -22,12 +24,14 @@ impl TurnDelivery {
             done: RefCell::new(None),
             final_text: RefCell::new(None),
             key: None,
+            journal: None,
         }
     }
 
     pub(super) fn tracked(channel: Channel<Value>, engine: &str, task: &str, turn: Option<&str>) -> Self {
         let mut delivery = Self::new(channel);
         delivery.key = turn.and_then(|id| super::turn_store::Key::new(engine, task, id));
+        delivery.journal = Some((engine.to_string(), task.to_string(), turn.map(str::to_string)));
         delivery
     }
 
@@ -35,6 +39,13 @@ impl TurnDelivery {
         if self.done.borrow().is_some() {
             return;
         }
+        // 事件先落任务日志（带单调 seq、工具大输出按字节预算截断），再转发给前端。
+        let event = match &self.journal {
+            Some((engine, task, turn)) => {
+                super::turn_journal::record(engine, task, turn.as_deref(), event)
+            }
+            None => event,
+        };
         if event["kind"] == "done" {
             // 先提交本机回执，再让界面收到 done。即使窗口此时关闭也能核对同一轮。
             if let Some(key) = &self.key {

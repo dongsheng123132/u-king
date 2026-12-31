@@ -34,6 +34,7 @@ fn count(raw: &str) -> io::Result<u64> {
                 row["name"].is_string() && (row["output"].is_null() || row["output"].is_string())
             }
             Some("usage") => row["inTok"].is_number() && row["outTok"].is_number(),
+            Some("thinking") => row["text"].is_string(),
             _ => false,
         };
         if !valid {
@@ -346,6 +347,18 @@ mod tests {
             assert!(load(TASK).unwrap().is_none());
             assert!(load("demo-codex").unwrap().is_none());
             assert!(save_snapshot(TASK, NEW, Some(&rev)).is_err());
+        });
+    }
+
+    #[test]
+    fn thinking_rows_are_valid_and_invalid_kinds_still_rejected() {
+        crate::testsandbox::with_sandbox("panel-thinking", &[], |_| {
+            let raw = r#"[{"kind":"text","role":"user","text":"你好"},{"kind":"thinking","text":"先看文件。"},{"kind":"text","role":"assistant","text":"好了"}]"#;
+            let rev = save_snapshot(TASK, raw, None).unwrap();
+            assert_eq!(load(TASK).unwrap().unwrap().raw, raw);
+            assert!(save_snapshot(TASK, r#"[{"kind":"thinking"}]"#, Some(&rev)).is_err());
+            assert!(save_snapshot(TASK, r#"[{"kind":"mystery","text":"x"}]"#, Some(&rev)).is_err());
+            assert_eq!(load(TASK).unwrap().unwrap().raw, raw);
         });
     }
 

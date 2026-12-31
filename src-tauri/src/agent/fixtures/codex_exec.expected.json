@@ -1,0 +1,12 @@
+[
+  {"kind":"session","session_id":"demo-thread"},
+  {"kind":"thinking","text":"先核对"},
+  {"kind":"thinking","text":"先核对目录"},
+  {"kind":"thinking_done","text":"先核对目录\n再动手"},
+  {"kind":"text","text":"已改好"},
+  {"kind":"text_done","text":"已改好，请查收"},
+  {"kind":"tool_start","id":"i3","name":"Bash"},
+  {"kind":"tool_input","id":"i3","name":"Bash","input":{"command":"echo demo"}},
+  {"kind":"tool_end","id":"i3","name":"Bash","output":"demo\n","is_error":false},
+  {"kind":"usage","input_tokens":10,"output_tokens":5,"cache_read_tokens":2}
+]

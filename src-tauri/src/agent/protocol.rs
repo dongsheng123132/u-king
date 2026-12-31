@@ -467,4 +467,21 @@ mod tests {
         });
         assert_eq!(st.map_event(&wrapped)[0]["kind"], "text");
     }
+
+    /// 金样回放：录下的真实形状 stdout 信封（demo 占位）→ 统一事件序列逐条比对。
+    /// 上游 CLI 改字段/顺序时这里先红，不用等客户现场才炸。
+    #[test]
+    fn golden_claude_stream_envelope_replays_to_expected_events() {
+        let mut st = ProtocolState::new(false);
+        let raw = include_str!("fixtures/claude_stream.jsonl");
+        let mut events = Vec::new();
+        for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let v: Value = serde_json::from_str(line).expect("fixture line is JSON");
+            events.extend(st.map_event(&v));
+        }
+        let expected: Value =
+            serde_json::from_str(include_str!("fixtures/claude_stream.expected.json")).unwrap();
+        assert_eq!(Value::Array(events), expected);
+        assert!(st.completed());
+    }
 }

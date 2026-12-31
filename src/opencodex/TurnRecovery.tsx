@@ -155,25 +155,34 @@ export async function invokeTurn(
   let conflict = false;
   let output = false;
   const tools = new Set<string>();
-  channel.onmessage = (event) => {
-    if (closed) return;
+  const seenSeq = new Set<number>();
+  const handle = (event: any) => {
     if (event?.kind === "done") {
       if (end && end.status !== event.status) conflict = true;
       if (!end || failure(event)) end = event;
-    } else if (typeof event?.kind === "string") {
-      received++;
-      if (["text", "text_done", "delta", "thinking", "thinking_done"].includes(event.kind)) {
-        if (typeof event.text !== "string") { conflict = true; return; }
-        if (event.kind !== "thinking" && event.kind !== "thinking_done" && event.text.trim()) output = true;
-      }
-      if (event.kind === "tool_start" || event.kind === "tool_input") tools.add(event.id);
-      if (event.kind === "tool_end") { tools.delete(event.id); output = true; }
-      if (event.kind === "tool") {
-        if (event.phase === "start") tools.add(event.name);
-        if (event.phase === "result" || event.phase === "error") { tools.delete(event.name); output = true; }
-      }
-      receive(event);
-    } else conflict = true;
+      return;
+    }
+    if (typeof event?.kind !== "string") { conflict = true; return; }
+    if (validCount(event.seq)) {
+      if (seenSeq.has(event.seq)) return;
+      seenSeq.add(event.seq);
+    }
+    received++;
+    if (["text", "text_done", "delta", "thinking", "thinking_done"].includes(event.kind)) {
+      if (typeof event.text !== "string") { conflict = true; return; }
+      if (event.kind !== "thinking" && event.kind !== "thinking_done" && event.text.trim()) output = true;
+    }
+    if (event.kind === "tool_start" || event.kind === "tool_input") tools.add(event.id);
+    if (event.kind === "tool_end") { tools.delete(event.id); output = true; }
+    if (event.kind === "tool") {
+      if (event.phase === "start") tools.add(event.name);
+      if (event.phase === "result" || event.phase === "error") { tools.delete(event.name); output = true; }
+    }
+    receive(event);
+  };
+  channel.onmessage = (event) => {
+    if (closed) return;
+    handle(event);
     wake?.();
   };
   try {
@@ -187,6 +196,19 @@ export async function invokeTurn(
     }
   } catch (err) {
     if (!failure(end)) end = { kind: "done", status: "error", message: String(err) };
+  }
+  // Channel 丢包/漏掉 done 时，用 Rust 权威日志按 seq 补齐（同一 seq 只收一次）。
+  if (!end || (validCount(receipt?.events) && receipt.events !== received)) {
+    const engine = command === "claude_send" ? "claude" : command === "codex_send" ? "codex" : command === "chat_send" ? "chat" : null;
+    const turnId = typeof args.turnId === "string" ? args.turnId : "";
+    const taskId = typeof args.taskId === "string" ? args.taskId : "";
+    if (engine && turnId && taskId) {
+      const replayed = await readTurnJournal(engine, taskId, turnId);
+      if (replayed) {
+        for (const ev of replayed.events) handle(ev);
+        if (replayed.done) handle(replayed.done);
+      }
+    }
   }
   closed = true;
   const expected = receipt?.events;
@@ -230,6 +252,34 @@ export async function readForReview<T>(request: Promise<T>): Promise<T | null> {
 
 function readReceipt(taskId: string, engine: Engine, turnId: string) {
   return readForReview(invoke<Receipt | null>("agent_turn_receipt", { taskId, engine, turnId }));
+}
+
+/** 读 Rust 权威 JSONL 日志里某一轮的完整事件序列（含可能漏收的尾部与 done）。
+ *  同一任务的事件连续编号，用 afterSeq 游标翻页；读不到返回 null 由调用方按原路径收尾。 */
+export async function readTurnJournal(engine: Engine, taskId: string, turnId: string): Promise<{ events: any[]; done: any | null } | null> {
+  const events: any[] = [];
+  let done: any = null;
+  let afterSeq = 0;
+  for (let page = 0; page < 200; page++) {
+    const res = await readForReview(invoke<{ entries?: any[]; latest?: number; truncated?: boolean }>(
+      "agent_journal_read", { engine, taskId, afterSeq, turnId, limit: 500 }));
+    const entries = Array.isArray(res?.entries) ? res!.entries! : [];
+    if (!entries.length) break;
+    let last = afterSeq;
+    for (const entry of entries) {
+      const seq = typeof entry?.seq === "number" ? entry.seq : undefined;
+      if (seq !== undefined) last = Math.max(last, seq);
+      if (entry?.turnId && entry.turnId !== turnId) continue;
+      const ev = entry?.event && typeof entry.event === "object"
+        ? (typeof entry.event.seq === "number" ? entry.event : { ...entry.event, seq }) : null;
+      if (!ev) continue;
+      if (ev.kind === "done") done = ev;
+      else if (typeof ev.kind === "string") events.push(ev);
+    }
+    if (!res?.truncated || last <= afterSeq) break;
+    afterSeq = last;
+  }
+  return events.length || done ? { events, done } : null;
 }
 
 /** 只读本地回执。核对和续做按钮只填写可编辑的草稿，不附加原任务、命令或图片。 */

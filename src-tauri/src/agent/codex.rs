@@ -479,6 +479,7 @@ pub fn codex_interrupt(task_id: String, turn_id: Option<String>) -> Result<(), S
 pub fn codex_reset(task_id: String) -> Result<(), String> {
     super::threads::forget(AGENT, &task_id);
     super::turn_store::clear(AGENT, &task_id);
+    super::turn_journal::clear(AGENT, &task_id);
     Ok(())
 }
 
@@ -656,6 +657,20 @@ mod resume_guard_tests {
 
         assert!(map_codex_event(&serde_json::json!({"type":"thread.started"}), "test-codex-thread-start-missing").is_empty());
         assert_eq!(super::super::threads::recall("codex", "test-codex-thread-start-missing"), None);
+    }
+
+    /// 金样回放：录下的 codex exec --json 信封（demo 占位）→ 统一事件逐条比对。
+    #[test]
+    fn golden_codex_exec_envelope_replays_to_expected_events() {
+        let raw = include_str!("fixtures/codex_exec.jsonl");
+        let mut events = Vec::new();
+        for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let v: Value = serde_json::from_str(line).expect("fixture line is JSON");
+            events.extend(map_codex_event(&v, "demo-codex"));
+        }
+        let expected: Value =
+            serde_json::from_str(include_str!("fixtures/codex_exec.expected.json")).unwrap();
+        assert_eq!(Value::Array(events), expected);
     }
 
     #[test]

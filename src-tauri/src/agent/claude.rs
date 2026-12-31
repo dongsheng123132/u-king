@@ -729,6 +729,7 @@ pub fn claude_interrupt(task_id: String, turn_id: Option<String>) -> Result<(), 
 pub fn claude_reset(task_id: String) -> Result<(), String> {
     super::threads::forget(AGENT, &task_id);
     super::turn_store::clear(AGENT, &task_id);
+    super::turn_journal::clear(AGENT, &task_id);
     Ok(())
 }
 

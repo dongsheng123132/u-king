@@ -200,7 +200,10 @@ async fn chat_session_restore(session_id: String) -> Result<tasks::Task, String>
 
 #[tauri::command]
 fn chat_session_purge(session_id: String) -> Result<(), String> {
-    chatstore::purge_archived_session(session_id, agent::turn_store::clear_archived_session)
+    chatstore::purge_archived_session(session_id, |session| {
+        agent::turn_store::clear_archived_session(session);
+        agent::turn_journal::clear_archived_session(session);
+    })
 }
 
 #[test]
@@ -8931,6 +8934,7 @@ pub fn run() {
             agent::claude::claude_send,
             agent::turn_store::agent_turn_receipt,
             agent::turn_store::agent_turn_ack,
+            agent::turn_journal::agent_journal_read,
             agent::claude::claude_interrupt,
             agent::claude::claude_reset,
             agent::codex::codex_send,

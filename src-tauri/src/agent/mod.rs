@@ -21,6 +21,7 @@ mod process;
 mod protocol;
 pub(crate) mod replies;
 pub mod threads;
+pub(crate) mod turn_journal;
 
 /// 「AI 工具专项修复」体检的两个对象。加一个新的 agent 只改这里。
 pub const PROBE_TARGETS: &[&str] = &["claude", "codex"];
