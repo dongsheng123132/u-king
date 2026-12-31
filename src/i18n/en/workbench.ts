@@ -717,4 +717,5 @@ export const workbench: Record<string, string> = {
   "{n} 天前": "{n} days ago",
   "终端等价命令（交互式）": "Interactive terminal command",
   "查看完整底层调用参数": "View full raw command arguments",
+  "思考过程": "Thinking",
 };

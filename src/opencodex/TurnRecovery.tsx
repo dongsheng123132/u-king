@@ -162,9 +162,9 @@ export async function invokeTurn(
       if (!end || failure(event)) end = event;
     } else if (typeof event?.kind === "string") {
       received++;
-      if (["text", "text_done", "delta"].includes(event.kind)) {
+      if (["text", "text_done", "delta", "thinking", "thinking_done"].includes(event.kind)) {
         if (typeof event.text !== "string") { conflict = true; return; }
-        if (event.text.trim()) output = true;
+        if (event.kind !== "thinking" && event.kind !== "thinking_done" && event.text.trim()) output = true;
       }
       if (event.kind === "tool_start" || event.kind === "tool_input") tools.add(event.id);
       if (event.kind === "tool_end") { tools.delete(event.id); output = true; }

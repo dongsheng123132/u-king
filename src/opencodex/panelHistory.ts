@@ -11,6 +11,7 @@ function parse(raw: string): PanelItem[] {
   const arr = JSON.parse(raw);
   if (!Array.isArray(arr) || !arr.every(it => {
     if (it?.kind === "text") return (it.role === "user" || it.role === "assistant") && typeof it.text === "string" && validStoredGap(it.gap);
+    if (it?.kind === "thinking") return typeof it.text === "string";
     if (it?.kind === "tool") return typeof it.name === "string" && (it.output == null || typeof it.output === "string");
     return it?.kind === "usage" && typeof it.inTok === "number" && typeof it.outTok === "number";
   })) throw new Error("Invalid panel history");

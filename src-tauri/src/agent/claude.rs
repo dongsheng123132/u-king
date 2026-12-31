@@ -282,7 +282,7 @@ fn claude_progress(raw: &Value, events: &[Value], current: Duration) -> Option<D
             Some("session" | "tool_end") => CLAUDE_LONG_WAIT,
             Some("notice") if ev["compact"].is_string() => CLAUDE_LONG_WAIT,
             Some("tool_input") if ev["name"] == "Bash" => CLAUDE_LONG_WAIT,
-            Some("text" | "text_done" | "tool_start" | "tool_input") => normal,
+            Some("text" | "text_done" | "thinking" | "thinking_done" | "tool_start" | "tool_input") => normal,
             _ => limit,
         };
     }
@@ -576,7 +576,7 @@ fn run_turn(
                     }
                     // `text_done` 也算：整段回复一次性回来（没有流式 text 分片）时只有它，
                     // 漏掉它会把「看到回复后按停止」的那种轮判成「没出过内容」（sol 第三轮）。
-                    "text" | "text_done" | "tool_start" | "tool_input" | "tool_end" => saw_output = true,
+                    "text" | "text_done" | "thinking" | "thinking_done" | "tool_start" | "tool_input" | "tool_end" => saw_output = true,
                     _ => {}
                 }
                 on_event.send(ev);

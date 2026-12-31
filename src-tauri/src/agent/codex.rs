@@ -168,7 +168,34 @@ fn map_codex_event(v: &Value, _threads_key: &str) -> Vec<Value> {
                     }
                     vec![]
                 }
-                _ => vec![], // reasoning / todo_list 等暂不渲染，避免噪声
+                "reasoning" => {
+                    // 思考块：兼容 text 与 summary/content 字符串数组两种载荷；没有正文就不渲染。
+                    let text = item
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            ["summary", "content"].iter().find_map(|key| {
+                                let parts: Vec<&str> = item
+                                    .get(*key)?
+                                    .as_array()?
+                                    .iter()
+                                    .filter_map(|x| x.as_str())
+                                    .collect();
+                                (!parts.is_empty()).then(|| parts.join("\n"))
+                            })
+                        })
+                        .unwrap_or_default();
+                    if text.is_empty() {
+                        return vec![];
+                    }
+                    if completed {
+                        vec![json!({ "kind": "thinking_done", "text": text })]
+                    } else {
+                        vec![json!({ "kind": "thinking", "text": text })]
+                    }
+                }
+                _ => vec![], // todo_list 等暂不渲染，避免噪声
             }
         }
         "turn.completed" => {
@@ -535,6 +562,16 @@ mod resume_guard_tests {
         ] {
             assert!(map_codex_event(&input, "t").is_empty(), "{input}");
         }
+        let thinking = map_codex_event(&serde_json::json!({
+            "type":"item.updated","item":{"type":"reasoning","text":"先核对"}
+        }), "t");
+        assert_eq!(thinking[0]["kind"], "thinking");
+        assert_eq!(thinking[0]["text"], "先核对");
+        let thinking_done = map_codex_event(&serde_json::json!({
+            "type":"item.completed","item":{"type":"reasoning","summary":["先核对","再动手"]}
+        }), "t");
+        assert_eq!(thinking_done[0]["kind"], "thinking_done");
+        assert_eq!(thinking_done[0]["text"], "先核对\n再动手");
 
         let started = serde_json::json!({"type":"item.started","item":{"type":"command_execution","id":"cmd-1","command":"git status --short"}});
         let evs = map_codex_event(&started, "t");

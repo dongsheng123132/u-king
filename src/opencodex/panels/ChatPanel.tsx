@@ -1,14 +1,14 @@
 /**
  * 任务对话面板 —— Codex 式结构化对话。Claude Code 走 stream-json，渲染成卡片而非裸终端。
  *
- * 后端 agent/claude.rs 发统一事件（kind: session/text/text_done/tool_start/tool_input/tool_end/usage/done），
+ * 后端 agent/claude.rs 发统一事件（kind: session/text/text_done/thinking/thinking_done/tool_start/tool_input/tool_end/usage/done），
  * 经 claude_send 的 Channel 流回。前端据此拼消息流：用户气泡 + assistant 文本 + 工具卡片 + 内联 diff + 用量。
  *
  * 会话历史存组件内 state；面板靠 PanelArea 的 display 切换保活（切任务不丢历史）。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
-import { Bot, FileEdit, Terminal as TermIcon, Eye, Globe, Wrench, RotateCcw, AlertTriangle, Copy, Check, X, ChevronDown, ChevronRight, Info, Play, Loader2, FolderOpen, Cpu, File as FileIcon, Sparkles } from "lucide-react";
+import { Bot, Brain, FileEdit, Terminal as TermIcon, Eye, Globe, Wrench, RotateCcw, AlertTriangle, Copy, Check, X, ChevronDown, ChevronRight, Info, Play, Loader2, FolderOpen, Cpu, File as FileIcon, Sparkles } from "lucide-react";
 import { resolvePath } from "../term/fileLinks";
 import { useHistoryWindow } from "../HistoryWindow";
 import { usePanelHistory } from "./usePanelHistory";
@@ -119,9 +119,54 @@ type ToolItem = {
   historyTrimmed?: boolean;
 };
 type TextItem = { kind: "text"; gap?: TurnGap; role: "user" | "assistant"; text: string; detail?: string; needRecharge?: boolean };
+/** 思考块（扩展思考 / reasoning）：只展示过程，不算正文。 */
+type ThinkingItem = { kind: "thinking"; text: string };
 type UsageItem = { kind: "usage"; inTok: number; outTok: number; cacheRead: number; cacheWrite: number; costUsd: number; ms: number };
-export type PanelItem = TextItem | ToolItem | UsageItem;
+export type PanelItem = TextItem | ThinkingItem | ToolItem | UsageItem;
 type Item = PanelItem;
+
+/** text_done / thinking_done 落定：流式中的尾块直接替换；同一 assistant 消息里
+ *  先思考后正文（或反过来）时，完成事件可能晚于另一种块的 delta —— 此时往回找
+ *  同一消息里内容为前缀的那块原地替换，绝不重复插入一块。 */
+function settleStream(prev: Item[], kind: "text" | "thinking", text: string, append: boolean): Item[] {
+  const last = prev[prev.length - 1];
+  if (append && kind === "text" && last?.kind === "text" && last.role === "assistant") {
+    return [...prev.slice(0, -1), { ...last, text: text || last.text }];
+  }
+  if (append && kind === "thinking" && last?.kind === "thinking") {
+    return [...prev.slice(0, -1), { ...last, text: text || last.text }];
+  }
+  // 同一 assistant 消息里先思考后正文（或反过来）：完成事件可能晚于另一种块的
+  // delta 且被它顶到后面。往回跨过另一种块，同类的第一块若是完整文本的前缀就原地替换。
+  for (let i = prev.length - 1; i >= 0; i--) {
+    const it = prev[i];
+    if (it.kind === "text" && it.role === "assistant") {
+      if (kind === "text") {
+        if (it.text && text.startsWith(it.text)) {
+          const next = [...prev];
+          next[i] = { ...it, text };
+          return next;
+        }
+        break;
+      }
+      continue;
+    }
+    if (it.kind === "thinking") {
+      if (kind === "thinking") {
+        if (it.text && text.startsWith(it.text)) {
+          const next = [...prev];
+          next[i] = { ...it, text };
+          return next;
+        }
+        break;
+      }
+      continue;
+    }
+    break;
+  }
+  if (!text) return prev;
+  return [...prev, kind === "text" ? { kind: "text", role: "assistant", text } : { kind: "thinking", text }];
+}
 
 function completePanelTurn(items: Item[], gap: TurnGap | undefined, text?: string): Item[] {
   const next = finishTurn(closeUnconfirmedTools(items), gap);
@@ -635,7 +680,14 @@ export function ChatPanel({
   const idle = busy && lastBeatAt.current ? Math.floor((Date.now() - lastBeatAt.current) / 1000) : 0;
   void tick; // tick 只用来触发重渲，值本身不参与计算（时长一律现算，切后台回来也准）
   const scrollRef = useRef<HTMLDivElement>(null);
-  const streaming = useRef(false);
+  /** 上一段流式 delta 属于正文还是思考块（null = 当前没有在流）。 */
+  const streamMode = useRef<"text" | "thinking" | null>(null);
+  /** 待合并的流式 delta：同帧内的多个 text/thinking 片段攒到一次 setItems 里刷。
+   *  任何非 delta 事件（工具/用量/结束/提示…）到达前先 flush，保证顺序与事件计数。 */
+  const pendingDeltas = useRef<{ events: number; stage: Stage; segments: { kind: "text" | "thinking"; append: boolean; text: string }[] } | null>(null);
+  const flushTimer = useRef<number | null>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   // 本轮后端事件上报的实际计费归属（由后端在 spawn 前计算并随 command / done 事件下发，
   // 彻底与界面上的 driver 状态快照解耦，避免未写驱动配置漏掉充值或运行中刷新串轮）。
   const turnBillingRef = useRef<BillingSource>("unknown");
@@ -664,6 +716,57 @@ export function ChatPanel({
       const el = scrollRef.current;
       if (el) el.scrollTop = el.scrollHeight;
     });
+  }, []);
+
+  /** 把攒着的流式片段合并成一次 setItems：先按原始事件数补 recordEvent（回执核对
+   *  的 received 必须和收到的事件数一致），再按到达顺序拼接正文/思考段。 */
+  const flushPendingDeltas = useCallback(() => {
+    if (flushTimer.current !== null) {
+      window.clearTimeout(flushTimer.current);
+      flushTimer.current = null;
+    }
+    const p = pendingDeltas.current;
+    if (!p || p.events === 0) return;
+    pendingDeltas.current = null;
+    setItems((prev) => {
+      let next = prev;
+      for (let n = 0; n < p.events; n++) next = recordEvent(next, p.stage);
+      for (const seg of p.segments) {
+        if (!seg.text) continue;
+        const last = next[next.length - 1];
+        if (seg.kind === "text") {
+          if (seg.append && last?.kind === "text" && last.role === "assistant") {
+            next = [...next.slice(0, -1), { ...last, text: last.text + seg.text }];
+          } else {
+            next = [...next, { kind: "text", role: "assistant", text: seg.text }];
+          }
+        } else if (seg.append && last?.kind === "thinking") {
+          next = [...next.slice(0, -1), { ...last, text: last.text + seg.text }];
+        } else {
+          next = [...next, { kind: "thinking", text: seg.text }];
+        }
+      }
+      return next;
+    });
+    scrollToEnd();
+  }, [scrollToEnd]);
+
+  // 隐藏时（面板被宿主 display:none 保活）放慢合并节奏，可见时立刻补刷。
+  useEffect(() => {
+    if (active) flushPendingDeltas();
+  }, [active, flushPendingDeltas]);
+  // 切任务或卸载：丢掉旧任务的待刷片段，别把上一轮的尾巴贴进新会话。
+  useEffect(() => {
+    if (flushTimer.current !== null) {
+      window.clearTimeout(flushTimer.current);
+      flushTimer.current = null;
+    }
+    pendingDeltas.current = null;
+    streamMode.current = null;
+  }, [taskId]);
+  useEffect(() => () => {
+    if (flushTimer.current !== null) window.clearTimeout(flushTimer.current);
+    flushTimer.current = null;
   }, []);
 
   const recovery = useMemo(() => busy ? undefined : latestGap(items), [busy, items]);
@@ -710,6 +813,10 @@ export function ChatPanel({
     (ev: any) => {
       const kind = ev?.kind as string;
       lastBeatAt.current = Date.now(); // 收到任何事件都算「那头还活着」
+      // 流式正文/思考 delta 先攒批；其余任何事件都是屏障，先把攒着的片段刷进消息流，
+      // 保证「正文→工具」顺序与 received 事件计数不丢。
+      const isDelta = (kind === "text" || kind === "thinking") && typeof ev?.text === "string" && ev.text.length > 0;
+      if (!isDelta) flushPendingDeltas();
       // 顺手记下「接下来这段静默属于哪个阶段」—— 卡住时那行提示要靠它说实话
       if (kind === "tool_start" || kind === "tool_input") {
         stage.current = "tool";
@@ -717,13 +824,21 @@ export function ChatPanel({
       } else if (kind === "tool_end") {
         stage.current = "await";
         stageTool.current = null;
-      } else if (kind === "text" || kind === "text_done") {
+      } else if (kind === "text" || kind === "thinking" || kind === "text_done" || kind === "thinking_done") {
         stage.current = "stream";
       } else if (kind === "session") {
-        streaming.current = false;
+        streamMode.current = null;
         stage.current = "await";
       }
-      if (kind !== "done") {
+      if (isDelta) {
+        const append = streamMode.current === kind;
+        streamMode.current = kind as "text" | "thinking";
+        const p = pendingDeltas.current ?? (pendingDeltas.current = { events: 0, stage: stage.current, segments: [] });
+        p.events += 1;
+        const lastSeg = p.segments[p.segments.length - 1];
+        if (lastSeg && lastSeg.kind === kind) lastSeg.text += ev.text;
+        else p.segments.push({ kind: kind as "text" | "thinking", append, text: ev.text });
+      } else if (kind !== "done") {
         const currentStage = stage.current;
         setItems(prev => recordEvent(prev, currentStage));
       }
@@ -736,7 +851,7 @@ export function ChatPanel({
       }
       // 「看命令」事件不进消息流（它描述的是这一轮怎么跑的，不是对话内容）
       if (kind === "command") {
-        streaming.current = false;
+        streamMode.current = null;
         setCmd({ display: ev.display ?? "", teach: ev.teach ?? "", program: ev.program ?? agent, prompt_inlined: !!ev.prompt_inlined });
         return;
       }
@@ -746,21 +861,24 @@ export function ChatPanel({
           : ev.compact === "end" ? t("历史已压缩，正在等待回复…") : ev.text ?? "");
         return;
       }
-      if (kind === "text" || kind === "text_done" || kind === "tool_start") setNotice(null);
-      if (kind === "text" || kind === "text_done") {
-        // React 可能重放更新函数。流式片段不在函数中修改 ref，也不原地修改上一帧。
-        const append = streaming.current;
-        streaming.current = kind === "text";
-        setItems((prev) => {
-          const last = prev[prev.length - 1];
-          if (append && last?.kind === "text" && last.role === "assistant") {
-            const text = kind === "text" ? last.text + ev.text : ev.text || last.text;
-            return [...prev.slice(0, -1), { ...last, text }];
-          }
-          return ev.text ? [...prev, { kind: "text", role: "assistant", text: ev.text }] : prev;
-        });
+      if (kind === "text" || kind === "text_done" || kind === "thinking" || kind === "thinking_done" || kind === "tool_start") setNotice(null);
+      if (isDelta) {
+        // 攒批：50ms 刷一次（隐藏面板 300ms）；心跳与阶段已在上面逐条记过。
+        if (flushTimer.current === null) {
+          flushTimer.current = window.setTimeout(() => {
+            flushTimer.current = null;
+            flushPendingDeltas();
+          }, activeRef.current ? 50 : 300);
+        }
+        return;
+      }
+      if (kind === "text_done" || kind === "thinking_done") {
+        const itemKind = kind === "text_done" ? "text" as const : "thinking" as const;
+        const append = streamMode.current === itemKind;
+        streamMode.current = null;
+        setItems((prev) => settleStream(prev, itemKind, typeof ev.text === "string" ? ev.text : "", append));
       } else if (kind === "tool_start" || kind === "tool_input" || kind === "tool_end") {
-        streaming.current = false;
+        streamMode.current = null;
         setItems((prev) => {
           // 工具 id 可能跨轮重复。已收尾的文件卡和历史结果不接受新一轮的更新。
           const i = prev.findIndex((it) => it.kind === "tool" && !it.done && it.id === ev.id);
@@ -772,7 +890,7 @@ export function ChatPanel({
           return next;
         });
       } else if (kind === "usage") {
-        streaming.current = false;
+        streamMode.current = null;
         const inTok = ev.input_tokens ?? 0, outTok = ev.output_tokens ?? 0;
         const cr = ev.cache_read_input_tokens ?? ev.cache_read_tokens ?? 0;
         const cw = ev.cache_creation_input_tokens ?? ev.cache_write_tokens ?? 0;
@@ -784,7 +902,7 @@ export function ChatPanel({
       } else if (kind === "done") {
         const gap = turnGap(ev, stage.current);
         setItems((prev) => completePanelTurn(prev, gap, ev.finalText));
-        streaming.current = false;
+        streamMode.current = null;
         inFlightRef.current = false;
         stopping.current = false;
         activeTurn.current = null;
@@ -822,7 +940,7 @@ export function ChatPanel({
       }
       scrollToEnd();
     },
-    [scrollToEnd, checkReady, t, agent, onStatus],
+    [scrollToEnd, flushPendingDeltas, checkReady, t, agent, onStatus],
   );
 
   /**
@@ -862,7 +980,12 @@ export function ChatPanel({
     // 阶段跟着这一轮重置：不重置的话，上一轮停在「工具执行」，新一轮刚卡住就会报上一轮的工具名
     stage.current = "startup";
     stageTool.current = null;
-    streaming.current = false;
+    streamMode.current = null;
+    if (flushTimer.current !== null) {
+      window.clearTimeout(flushTimer.current);
+      flushTimer.current = null;
+    }
+    pendingDeltas.current = null;
     setCmd(null);
     scrollToEnd();
     const sendModel = modelPicker ? modelPicker.value : model;
@@ -936,7 +1059,12 @@ export function ChatPanel({
       if (!ok) return;
       setItems(empty);
       setSendBlocked(false);
-      streaming.current = false;
+      streamMode.current = null;
+      if (flushTimer.current !== null) {
+        window.clearTimeout(flushTimer.current);
+        flushTimer.current = null;
+      }
+      pendingDeltas.current = null;
       await invoke(`${agent}_reset`, { taskId }).catch(() => {});
     }).finally(() => {
       inFlightRef.current = false;
@@ -958,14 +1086,16 @@ export function ChatPanel({
   const { start, earlier } = useHistoryWindow(items.length, active);
   const historyRows = useMemo(() => <>{items.slice(start).map((it, offset) => {
     const i = start + offset;
+    // 稳定回调（removeItem 按索引移除，不再每条内联新函数）——否则 React.memo(Bubble) 形同虚设。
+    const dismiss = busy || preparing ? undefined : removeItem;
     /* A3：本轮文件汇总放在消耗尾注上方，只在 usage 节点前插一次（2026-09-06 Astra UI 规格） */
     return it.kind === "usage" ? (
       <div key={i}>
         <TurnFiles files={collectTurnFiles(items, i, cwd)} onPreview={onPreview} />
-        <Bubble item={it} onDismiss={busy || preparing ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
+        <Bubble item={it} index={i} onDismiss={dismiss} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
       </div>
     ) : (
-      <Bubble key={i} cwd={cwd} item={it} onDismiss={busy || preparing ? undefined : () => removeItem(i)} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
+      <Bubble key={i} index={i} cwd={cwd} item={it} onDismiss={dismiss} onPreview={onPreview} onRunInTerminal={onRunInTerminal} onRecharge={onRecharge} />
     );
   })}</>, [start, items, cwd, busy, preparing, removeItem, onPreview, onRunInTerminal, onRecharge]);
 
@@ -1442,9 +1572,34 @@ function MsgActions({ text, onDismiss, inline = false }: { text: string; onDismi
   );
 }
 
-/* ---- 单条消息渲染（成熟桌面对话流：用户右柔和气泡 + AI 左精致标识文档流）---- */
-function Bubble({ item, cwd, onDismiss, onPreview, onRunInTerminal, onRecharge }: { item: Item; cwd?: string; onDismiss?: () => void; onPreview?: (path: string) => void; onRunInTerminal?: (cmd: string) => void; onRecharge?: () => void }) {
+/** 思考块：默认折叠成一行「思考过程」，点开看模型的过程（只展示，不当正文）。 */
+function ThinkingBubble({ item }: { item: ThinkingItem }) {
   const { t } = useI18n();
+  return (
+    <div className="flex items-start gap-3 pr-12">
+      <span className="shrink-0 w-6" aria-hidden />
+      <details data-testid="thinking-block" className="group/think min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-bg-1/50">
+        <summary className="flex items-center gap-1.5 px-3 py-1.5 cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden text-[12px] text-ink-3 hover:text-ink-1">
+          <Brain size={13} className="shrink-0" />
+          <span>{t("思考过程")}</span>
+          <ChevronRight size={12} className="transition-transform group-open/think:rotate-90" />
+        </summary>
+        <div className="px-3 pb-2 pt-1.5 border-t border-white/[0.05] text-[12px] leading-relaxed text-ink-3 whitespace-pre-wrap break-words max-h-72 overflow-y-auto">
+          {item.text}
+        </div>
+      </details>
+    </div>
+  );
+}
+
+/* ---- 单条消息渲染（成熟桌面对话流：用户右柔和气泡 + AI 左精致标识文档流）----
+ * memo：流式合并后只有正在变的那一条 item 引用变化；其余气泡（含工具卡）跳过重渲。 */
+const Bubble = memo(function Bubble({ item, cwd, index, onDismiss, onPreview, onRunInTerminal, onRecharge }: { item: Item; cwd?: string; index: number; onDismiss?: (index: number) => void; onPreview?: (path: string) => void; onRunInTerminal?: (cmd: string) => void; onRecharge?: () => void }) {
+  const { t } = useI18n();
+  const dismiss = onDismiss ? () => onDismiss(index) : undefined;
+  if (item.kind === "thinking") {
+    return <ThinkingBubble item={item} />;
+  }
   if (item.kind === "text") {
     const user = item.role === "user";
     if (user) {
@@ -1453,7 +1608,7 @@ function Bubble({ item, cwd, onDismiss, onPreview, onRunInTerminal, onRecharge }
           <div className="relative max-w-[82%] rounded-2xl rounded-tr-md bg-accent/[0.10] border border-accent/20 px-4 py-2.5 text-[13.5px] leading-relaxed text-ink-0 whitespace-pre-wrap break-words">
             {item.text}
             <div className="absolute -left-14 top-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
-              <MsgActions text={item.text} onDismiss={onDismiss} inline />
+              <MsgActions text={item.text} onDismiss={dismiss} inline />
             </div>
           </div>
         </div>
@@ -1485,7 +1640,7 @@ function Bubble({ item, cwd, onDismiss, onPreview, onRunInTerminal, onRecharge }
             </details>
           )}
         </div>
-        <MsgActions text={item.detail ? `${item.text}\n\n${item.detail}` : item.text} onDismiss={onDismiss} />
+        <MsgActions text={item.detail ? `${item.text}\n\n${item.detail}` : item.text} onDismiss={dismiss} />
       </div>
     );
   }
@@ -1494,7 +1649,7 @@ function Bubble({ item, cwd, onDismiss, onPreview, onRunInTerminal, onRecharge }
   }
   // tool 卡片
   return <ToolBubble item={item} cwd={cwd} onPreview={onPreview} />;
-}
+});
 
 /**
  * 轮次尾注（2026-09-06 Astra UI 规格 A1）：以前是一行 10.5px/ink-5 的裸 token 数字，

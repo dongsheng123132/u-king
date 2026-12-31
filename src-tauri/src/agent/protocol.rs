@@ -11,6 +11,8 @@
 //! ## 输出事件 kind
 //! - session：会话 init（session_id / model / cwd / tools）
 //! - text：流式文本片段（delta）
+//! - thinking：流式思考片段（delta，扩展思考块；只展示、不计入正文）
+//! - thinking_done：完整思考块（assistant 的 thinking content block）
 //! - tool_start：工具开始（id / name）
 //! - tool_input：工具参数就绪（id / name / input；含 Edit/Write 时前端渲染内联 diff）
 //! - tool_end：工具结果（id / name / output / is_error）
@@ -167,6 +169,19 @@ impl ProtocolState {
                     vec![json!({ "kind": "text", "text": text })]
                 }
             }
+            // 扩展思考块：字段名是 thinking（不是 text）。只发流式片段，
+            // 完整块由 assistant 事件里的 thinking content block 发 thinking_done 收口。
+            Some("thinking_delta") => {
+                let text = delta
+                    .and_then(|d| d.get("thinking"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                if text.is_empty() {
+                    vec![]
+                } else {
+                    vec![json!({ "kind": "thinking", "text": text })]
+                }
+            }
             Some("input_json_delta") => {
                 // 累积工具参数分片到最近的 tool_use_id
                 if let Some(id) = self.last_tool_use_id.clone() {
@@ -199,6 +214,12 @@ impl ProtocolState {
                     let text = b.get("text").and_then(|s| s.as_str()).unwrap_or("");
                     if !text.is_empty() {
                         out.push(json!({ "kind": "text_done", "text": text }));
+                    }
+                }
+                Some("thinking") => {
+                    let text = b.get("thinking").and_then(|s| s.as_str()).unwrap_or("");
+                    if !text.is_empty() {
+                        out.push(json!({ "kind": "thinking_done", "text": text }));
                     }
                 }
                 Some("tool_use") => {
@@ -391,6 +412,50 @@ mod tests {
                 assert!(!state.completed());
             }
         }
+    }
+
+    #[test]
+    fn thinking_deltas_and_full_block() {
+        let mut st = ProtocolState::new(false);
+        // 非 thinking 的 content_block_start（如 thinking/text）不产事件
+        let bs = serde_json::json!({
+            "type":"content_block_start","content_block":{"type":"thinking","thinking":""}
+        });
+        assert!(st.map_event(&bs).is_empty());
+        let d = serde_json::json!({
+            "type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"先看文件"}
+        });
+        let evs = st.map_event(&d);
+        assert_eq!(evs[0]["kind"], "thinking");
+        assert_eq!(evs[0]["text"], "先看文件");
+        // 空 thinking_delta 与 signature_delta 不产事件
+        let sig = serde_json::json!({
+            "type":"content_block_delta","delta":{"type":"signature_delta","signature":"x"}
+        });
+        assert!(st.map_event(&sig).is_empty());
+        let empty = serde_json::json!({
+            "type":"content_block_delta","delta":{"type":"thinking_delta","thinking":""}
+        });
+        assert!(st.map_event(&empty).is_empty());
+        // assistant 整块：text 与 thinking 各发各的，互不吞
+        let a = serde_json::json!({
+            "type":"assistant",
+            "message":{"content":[
+                {"type":"thinking","thinking":"先看文件再改","signature":"x"},
+                {"type":"text","text":"好了"}
+            ]}
+        });
+        let evs = st.map_event(&a);
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0]["kind"], "thinking_done");
+        assert_eq!(evs[0]["text"], "先看文件再改");
+        assert_eq!(evs[1]["kind"], "text_done");
+        assert_eq!(evs[1]["text"], "好了");
+        // 无正文的 thinking 块不发空事件
+        let a2 = serde_json::json!({
+            "type":"assistant","message":{"content":[{"type":"thinking","thinking":""}]}
+        });
+        assert!(st.map_event(&a2).is_empty());
     }
 
     #[test]
