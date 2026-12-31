@@ -236,7 +236,7 @@ fn prune(dir: &Path, keep: &str) {
         }
         others.push((modified, entry.path(), name));
     }
-    others.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    others.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
     for (_, path, _) in others.into_iter().skip(MAX_JOURNALS.saturating_sub(1)) {
         let _ = fs::remove_file(path);
     }
@@ -477,7 +477,7 @@ mod tests {
         let name = journal_name("claude", "demo-claude");
         let current = dir.join(&name);
         // 预置一个接近上限的文件，使下一条触发轮转。
-        let pad = "x".repeat(MAX_TOOL_OUTPUT_BYTES as usize);
+        let pad = "x".repeat(MAX_TOOL_OUTPUT_BYTES);
         let mut bulk = String::new();
         for i in 0..520u64 {
             let line = json!({"seq": i + 1, "turnId":"t0", "at": 1, "event": { "kind":"tool_end", "id": "0", "output": pad }}).to_string();

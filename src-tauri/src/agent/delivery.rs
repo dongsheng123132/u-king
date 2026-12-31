@@ -48,7 +48,7 @@ impl TurnDelivery {
             Some((engine, task, turn))
                 if self
                     .epoch
-                    .map_or(true, |e| super::threads::reset_epoch(task) == e) =>
+                    .is_none_or(|e| super::threads::reset_epoch(task) == e) =>
             {
                 super::turn_journal::record(engine, task, turn.as_deref(), event)
             }

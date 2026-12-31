@@ -108,6 +108,7 @@ fn codex_thread_on_disk(tid: &str) -> bool {
 
 /// 把一行 codex JSONL 事件映射成 ChatPanel 认的统一事件（与 protocol.rs 同形）。
 /// 单条事件的无状态入口（每条事件独立成块）；跨事件累计文本见 [`map_codex_event_tracked`]。
+#[cfg(test)]
 fn map_codex_event(v: &Value, threads_key: &str) -> Vec<Value> {
     let mut seen = HashMap::new();
     map_codex_event_tracked(v, threads_key, &mut seen)
