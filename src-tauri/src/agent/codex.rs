@@ -12,6 +12,7 @@
 //! ## 零依赖 + 免配置
 //! 纯 std Command + serde_json。注入虾盘云 env（delegation_env）让 Codex 大脑免客户单独配置直连同一套计费。
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -106,7 +107,27 @@ fn codex_thread_on_disk(tid: &str) -> bool {
 }
 
 /// 把一行 codex JSONL 事件映射成 ChatPanel 认的统一事件（与 protocol.rs 同形）。
-fn map_codex_event(v: &Value, _threads_key: &str) -> Vec<Value> {
+/// 单条事件的无状态入口（每条事件独立成块）；跨事件累计文本见 [`map_codex_event_tracked`]。
+fn map_codex_event(v: &Value, threads_key: &str) -> Vec<Value> {
+    let mut seen = HashMap::new();
+    map_codex_event_tracked(v, threads_key, &mut seen)
+}
+
+/// codex 的 `item.updated` 给的是**累计全文**（不是增量），而前端统一事件是增量语义。
+/// 这里按 item id 记住上次发到哪，只发新增后缀；改写（非前缀）时用 *_done 落定旧块。
+fn cumulative_delta(seen: &mut HashMap<String, String>, key: &str, text: &str) -> Option<String> {
+    let last = seen.get(key).cloned().unwrap_or_default();
+    if text.starts_with(&last) {
+        let delta = text[last.len()..].to_string();
+        seen.insert(key.to_string(), text.to_string());
+        (!delta.is_empty()).then_some(delta)
+    } else {
+        None
+    }
+}
+
+/// 带累计文本游标的映射入口：一次 `codex exec` 期间共用同一份 `seen`。
+fn map_codex_event_tracked(v: &Value, _threads_key: &str, seen: &mut HashMap<String, String>) -> Vec<Value> {
     let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
     match ty {
         "thread.started" => {
@@ -126,12 +147,21 @@ fn map_codex_event(v: &Value, _threads_key: &str) -> Vec<Value> {
                     if text.is_empty() {
                         return vec![];
                     }
-                    // completed 给全文 → text_done（ChatPanel 会整体替换本轮 assistant 文本）
                     if completed {
-                        vec![json!({ "kind": "text_done", "text": text })]
-                    } else {
-                        vec![json!({ "kind": "text", "text": text })]
+                        // completed 给全文 → text_done（ChatPanel 会整体替换本轮 assistant 文本）
+                        seen.remove(&format!("text\0{id}"));
+                        return vec![json!({ "kind": "text_done", "text": text })];
                     }
+                    let key = format!("text\0{id}");
+                    if let Some(delta) = cumulative_delta(seen, &key, text) {
+                        return vec![json!({ "kind": "text", "text": delta })];
+                    }
+                    // 累计文本被改写（非前缀）：旧块用 text_done 落定，后续增量另起新块。
+                    if seen.get(&key).map(String::as_str) == Some(text) {
+                        return vec![];
+                    }
+                    seen.insert(key, text.to_string());
+                    vec![json!({ "kind": "text_done", "text": text })]
                 }
                 "command_execution" => {
                     let cmd = item.get("command").and_then(|c| c.as_str()).unwrap_or("");
@@ -190,10 +220,18 @@ fn map_codex_event(v: &Value, _threads_key: &str) -> Vec<Value> {
                         return vec![];
                     }
                     if completed {
-                        vec![json!({ "kind": "thinking_done", "text": text })]
-                    } else {
-                        vec![json!({ "kind": "thinking", "text": text })]
+                        seen.remove(&format!("thinking\0{id}"));
+                        return vec![json!({ "kind": "thinking_done", "text": text })];
                     }
+                    let key = format!("thinking\0{id}");
+                    if let Some(delta) = cumulative_delta(seen, &key, &text) {
+                        return vec![json!({ "kind": "thinking", "text": delta })];
+                    }
+                    if seen.get(&key).map(String::as_str) == Some(text.as_str()) {
+                        return vec![];
+                    }
+                    seen.insert(key, text.to_string());
+                    vec![json!({ "kind": "thinking_done", "text": text })]
                 }
                 _ => vec![], // todo_list 等暂不渲染，避免噪声
             }
@@ -374,6 +412,7 @@ fn run_turn(slot: super::TurnSlotGuard, task_id: String, prompt: String, cwd: Op
     });
 
     let mut turn = CodexTurn::default();
+    let mut text_seen = HashMap::new();
     if let Some(so) = stdout {
         for line in BufReader::new(so).lines().map_while(Result::ok) {
             wd.beat(); // 有一行就算「还活着」——空行/非 JSON 行也算
@@ -384,7 +423,7 @@ fn run_turn(slot: super::TurnSlotGuard, task_id: String, prompt: String, cwd: Op
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            for ev in map_codex_event(&v, &task_id) {
+            for ev in map_codex_event_tracked(&v, &task_id, &mut text_seen) {
                 if !turn.accept(&ev) { continue; }
                 reply.observe(&ev);
                 tlog.on_event(
@@ -664,13 +703,38 @@ mod resume_guard_tests {
     fn golden_codex_exec_envelope_replays_to_expected_events() {
         let raw = include_str!("fixtures/codex_exec.jsonl");
         let mut events = Vec::new();
+        let mut seen = HashMap::new();
         for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let v: Value = serde_json::from_str(line).expect("fixture line is JSON");
-            events.extend(map_codex_event(&v, "demo-codex"));
+            events.extend(map_codex_event_tracked(&v, "demo-codex", &mut seen));
         }
         let expected: Value =
             serde_json::from_str(include_str!("fixtures/codex_exec.expected.json")).unwrap();
         assert_eq!(Value::Array(events), expected);
+    }
+
+    #[test]
+    fn cumulative_reasoning_and_message_updates_emit_only_new_suffix() {
+        let mut seen = HashMap::new();
+        let map = |v: Value, seen: &mut HashMap<String, String>| map_codex_event_tracked(&v, "t", seen);
+        let a = map(json!({"type":"item.started","item":{"id":"r1","type":"reasoning","text":"先"}}), &mut seen);
+        let b = map(json!({"type":"item.updated","item":{"id":"r1","type":"reasoning","text":"先看"}}), &mut seen);
+        let dup = map(json!({"type":"item.updated","item":{"id":"r1","type":"reasoning","text":"先看"}}), &mut seen);
+        let done = map(json!({"type":"item.completed","item":{"id":"r1","type":"reasoning","text":"先看文件"}}), &mut seen);
+        let joined: String = [a, b].concat().iter().map(|e| e["text"].as_str().unwrap().to_string()).collect();
+        assert_eq!(joined, "先看");
+        assert!(dup.is_empty(), "重复的累计快照不再重复发出");
+        assert_eq!(done[0]["kind"], "thinking_done");
+        assert_eq!(done[0]["text"], "先看文件");
+
+        let m1 = map(json!({"type":"item.updated","item":{"id":"m1","type":"agent_message","text":"好的"}}), &mut seen);
+        let m2 = map(json!({"type":"item.updated","item":{"id":"m1","type":"agent_message","text":"好的，已改"}}), &mut seen);
+        assert_eq!(m1[0]["text"], "好的");
+        assert_eq!(m2[0]["text"], "，已改");
+        // 非前缀改写：用 *_done 落定，不把整段重复拼在后面
+        let m3 = map(json!({"type":"item.updated","item":{"id":"m1","type":"agent_message","text":"换一句"}}), &mut seen);
+        assert_eq!(m3[0]["kind"], "text_done");
+        assert_eq!(m3[0]["text"], "换一句");
     }
 
     #[test]

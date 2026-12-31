@@ -70,19 +70,25 @@ export function SettingsDialog({
 }) {
   const { t, lang, setLang } = useI18n();
   const panelRef = useRef<HTMLDivElement>(null);
+  // 宿主可能传内联 onClose；它每次重渲染都变，直接放依赖数组会在后台轮询刷新时
+  // 反复把焦点抢回弹层，打断键盘导航。用 ref 取最新回调，只在打开时挂监听并聚焦一次。
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  });
 
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKey);
     panelRef.current?.focus();
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -195,7 +201,9 @@ export function SettingsDialog({
                   </div>
                   <div className="mt-0.5 text-[11.5px] text-ink-3" role="status">
                     {updating
-                      ? t("升级中 {pct}%", { pct: updatePct ?? 0 })
+                      ? updatePct == null
+                        ? t("检查中…")
+                        : t("升级中 {pct}%", { pct: updatePct })
                       : hasUpdate
                         ? updateFailed > 0
                           ? t("自动升级失败过 {n} 次，可下载官网安装包覆盖安装", { n: updateFailed })

@@ -44,11 +44,12 @@ function liveProject(events) {
   return items;
 }
 
-// 刷新/重放路径：逐事件喂给同一个 reducer。
+// 刷新/重放路径：逐事件喂给同一个 reducer（command/session 收口当前流，notice 不动消息项）。
 function replayProject(events) {
   let state = { items: [], stream: null };
   for (const ev of events) {
-    if (ev.kind === "command" || ev.kind === "notice" || ev.kind === "session") continue;
+    if (ev.kind === "command" || ev.kind === "session") { state = { items: state.items, stream: null }; continue; }
+    if (ev.kind === "notice") continue;
     state = reducePanelEvent(state, ev);
   }
   return state.items;
@@ -69,6 +70,13 @@ for (const [name, file] of fixtures) {
   assert.equal(live.filter(it => it.kind === "tool")[0].done, true, `${name}: 工具卡应已收尾`);
   assert.equal(live.filter(it => it.kind === "usage").length, 1, `${name}: 应有且只有一条用量`);
   console.log(`ok ${name}: ${JSON.stringify(live)}`);
+  // 流式中间态：只喂到 *_done 之前的增量事件，块内文本必须已完整且不重复。
+  const beforeDone = expected.filter(ev => ev.kind !== "text_done" && ev.kind !== "thinking_done");
+  const mid = replayProject(beforeDone);
+  assert.deepEqual(mid.filter(it => it.kind === "thinking").map(it => it.text),
+    [name === "claude" ? "先看文件。" : "先核对目录"], `${name}: 流式思考文本不重复`);
+  assert.deepEqual(mid.filter(it => it.kind === "text").map(it => it.text),
+    [name === "claude" ? "好的，这就改。" : "已改好"], `${name}: 流式正文文本不重复`);
 }
 
 // Claude 金样具体值：完成事件晚于工具卡和 another-kind delta，仍原地替换。
@@ -94,13 +102,31 @@ for (const [name, file] of fixtures) {
   assert.deepEqual(a.map(it => it.kind === "thinking" ? it.text : it.kind), ["text", "先看文件。", "text", "tool"]);
   const b = settleStream(a, "thinking", "直接成块", false);
   assert.deepEqual(b.filter(it => it.kind === "thinking").map(it => it.text), ["先看文件。", "直接成块"]);
+  // 已收尾的工具卡之后的新正文另起一段，不再以「前缀扩展」覆写工具调用之前的旧气泡
   const c = settleStream(b, "text", "甲乙丙丁", false);
-  assert.deepEqual(c.filter(it => it.kind === "text" && it.role === "assistant").map(it => it.text), ["甲乙丙丁"]);
+  assert.deepEqual(c.filter(it => it.kind === "text" && it.role === "assistant").map(it => it.text), ["甲乙丙", "甲乙丙丁"]);
+  // 未越过工具卡时，前缀扩展仍原地替换
+  const c2 = settleStream([{ kind: "text", role: "user", text: "q" }, { kind: "text", role: "assistant", text: "甲乙丙" }], "text", "甲乙丙丁", false);
+  assert.deepEqual(c2.filter(it => it.kind === "text" && it.role === "assistant").map(it => it.text), ["甲乙丙丁"]);
   // 不跨过 user 行去替换上一轮
   const d = settleStream([{ kind: "text", role: "user", text: "q1" }, { kind: "text", role: "assistant", text: "旧" }, { kind: "text", role: "user", text: "q2" }], "text", "旧回答", false);
   assert.deepEqual(d.filter(it => it.kind === "text").map(it => it.text), ["q1", "旧", "q2", "旧回答"]);
   // 空文本不产生空块
   assert.deepEqual(settleStream(base, "thinking", "", false), base);
+  // 不跨过已收尾的工具卡去覆写工具调用之前的旧气泡
+  const e = settleStream([
+    { kind: "text", role: "user", text: "q" },
+    { kind: "text", role: "assistant", text: "好的" },
+    { kind: "tool", id: "t", name: "Edit", done: true },
+  ], "text", "好的，已修改完成。", false);
+  assert.deepEqual(e.map(it => it.kind === "text" ? it.text : it.kind), ["q", "好的", "tool", "好的，已修改完成。"]);
+  // 工具卡尚未收尾（tool_start 后到达的完成事件）仍原地替换
+  const f = settleStream([
+    { kind: "text", role: "user", text: "q" },
+    { kind: "text", role: "assistant", text: "好的" },
+    { kind: "tool", id: "t", name: "Bash", done: false },
+  ], "text", "好的，这就改。", false);
+  assert.deepEqual(f.filter(it => it.kind === "text").map(it => it.text), ["q", "好的，这就改。"]);
 }
 
 // 流式合并：连续同类 append 合并成一个块；切换 kind 自动新开块。

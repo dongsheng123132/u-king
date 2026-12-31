@@ -35,7 +35,9 @@ export function closeUnconfirmedTools(items: PanelItem[]): PanelItem[] {
 
 /** text_done / thinking_done 落定：流式中的尾块直接替换；完成事件可能晚于另一种块、
  *  工具卡或别的小块（先思考后正文、工具卡插在中间等），所以在本轮范围内往回找
- *  同类且文本是完整文本前缀（或已相等）的块原地替换，绝不重复插入一块。 */
+ *  同类且文本是完整文本前缀（或已相等）的块原地替换，绝不重复插入一块。
+ *  但**已收尾的工具卡是硬边界**：工具返回之后的新正文属于下一段回复，不能跨过去
+ *  覆写工具调用之前的旧气泡（否则「好的」+ 工具 + 「好的，已修改完成」会把前文吞掉）。 */
 export function settleStream(prev: PanelItem[], kind: "text" | "thinking", text: string, append: boolean): PanelItem[] {
   const last = prev[prev.length - 1];
   if (append && kind === "text" && last?.kind === "text" && last.role === "assistant") {
@@ -45,13 +47,22 @@ export function settleStream(prev: PanelItem[], kind: "text" | "thinking", text:
     return [...prev.slice(0, -1), { ...last, text: text || last.text }];
   }
   if (!text) return prev;
+  let boundary = false;
   for (let i = prev.length - 1; i >= 0; i--) {
     const it = prev[i];
     if (it.kind === "text" && it.role === "user") break;
+    // 已收尾的工具卡/用量是硬边界：越过它之后只允许「完全相等」的幂等落定
+    // （迟到的同一块完成事件），不许以「前缀扩展」为由改写工具调用之前的旧气泡。
+    if ((it.kind === "tool" && it.done) || it.kind === "usage") { boundary = true; continue; }
     if (kind === "text") {
       if (it.kind !== "text" || it.role !== "assistant") continue;
     } else if (it.kind !== "thinking") continue;
-    if (it.text === text || (it.text && text.startsWith(it.text))) {
+    if (it.text === text) {
+      const next = [...prev];
+      next[i] = { ...it, text };
+      return next;
+    }
+    if (!boundary && it.text && text.startsWith(it.text)) {
       const next = [...prev];
       next[i] = { ...it, text };
       return next;

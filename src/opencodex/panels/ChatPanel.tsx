@@ -127,6 +127,28 @@ function completePanelTurn(items: Item[], gap: TurnGap | undefined, text?: strin
   return next;
 }
 
+/** 用权威日志重放本轮投影（刷新恢复、实时中间丢包补齐共用同一份）。
+ *  只替换最后一条用户消息之后的行；用户行上的 gap.received 从 0 重新计数，
+ *  日志里的每条事件（含 command/notice/session）都算一次 received，与实时一致。 */
+function replayTurnItems(prev: Item[], events: any[]): Item[] {
+  const start = lastUser(prev);
+  if (start < 0) return prev;
+  let items: Item[] = prev.slice(0, start + 1);
+  const user = items[start];
+  if (user.kind === "text" && user.gap) items[start] = { ...user, gap: { ...user.gap, received: 0 } };
+  let stream: StreamMode = null;
+  for (const ev of events) {
+    items = recordEvent(items, "stream");
+    const kind = ev?.kind;
+    if (kind === "command" || kind === "session") { stream = null; continue; }
+    if (kind === "notice") continue;
+    const next = reducePanelEvent({ items, stream }, ev);
+    items = next.items;
+    stream = next.stream;
+  }
+  return items;
+}
+
 /**
  * 工具名 → 人话。小白在对话里看到的一屏 `Bash` / `Glob` / `Grep` 是天书，
  * 而这些卡片**每一轮都出现** —— 翻译它的收益比任何一处文案都高。
@@ -728,35 +750,38 @@ export function ChatPanel({
     })} />, [tail, recovery, cwd, onPreview]);
   const restore = useCallback((gap: TurnGap, end: TurnEnd) => {
     if (inFlightRef.current || isClosingRef.current?.()) return;
-    const finalize = () => setItems(prev => latestGap(prev) === gap
-      ? completePanelTurn(prev, turnGap(end, gap.stage ?? "startup"), end.finalText) : prev);
+    const finalize = (finalEnd: TurnEnd = end) => setItems(prev => latestGap(prev) === gap
+      ? completePanelTurn(prev, turnGap(finalEnd, gap.stage ?? "startup"), finalEnd.finalText) : prev);
     // 刷新/重开后用权威日志把那一轮的事件重放成消息（和实时同一套 reducer）。
     const turnId = gap.turnId;
     if (!turnId) { finalize(); return; }
     void readTurnJournal(agent, taskId, turnId).then((replay) => {
       if (inFlightRef.current || isClosingRef.current?.()) return;
-      if (!replay || !replay.events.length || (validCount(end.received) && replay.events.length < end.received)) {
+      // 日志至少要覆盖「本地已收 + 回执总数」中最大的那个，残缺日志不许覆盖本地已有内容。
+      const need = Math.max(gap.received ?? 0,
+        validCount(end.received) ? end.received : 0,
+        validCount(end.expected) ? end.expected : 0);
+      if (!replay || !replay.events.length || replay.events.length < need) {
         finalize();
         return;
       }
       setItems(prev => {
         if (latestGap(prev) !== gap) return prev;
-        const start = lastUser(prev);
-        if (start < 0) return prev;
-        let items: Item[] = prev.slice(0, start + 1);
-        let stream: StreamMode = null;
-        for (const ev of replay.events) {
-          const kind = ev.kind;
-          if (kind === "command" || kind === "notice" || kind === "session") continue;
-          items = recordEvent(items, "stream");
-          const next = reducePanelEvent({ items, stream }, ev);
-          items = next.items;
-          stream = next.stream;
-        }
-        const projected = items;
-        return completePanelTurn(projected, turnGap(end, gap.stage ?? "startup"), end.finalText);
+        const projected = replayTurnItems(prev, replay.events);
+        if (projected === prev) return prev;
+        const tail = projected.slice(lastUser(projected) + 1);
+        const openTools = tail.some(it => it.kind === "tool" && !it.done);
+        const hasOut = tail.some(it => it.kind === "tool" || (it.kind === "text" && !!it.text.trim()));
+        // 回执已确认本轮完整结束，只是本地当时没收到这么多事件：用日志里的 done 正常收口。
+        const recovered = end.status === "unconfirmed" && replay.done?.status === "ok"
+          && validCount(end.expected) && replay.events.length === end.expected
+          && !openTools && (hasOut || !!end.finalText);
+        const finalEnd: TurnEnd = recovered
+          ? { ...replay.done, finalText: end.finalText ?? replay.done?.finalText }
+          : { ...end, received: replay.events.length };
+        return completePanelTurn(projected, turnGap(finalEnd, gap.stage ?? "startup"), finalEnd.finalText);
       });
-    }).catch(finalize);
+    }).catch(() => finalize());
   }, [agent, taskId]);
   useEffect(() => {
     if (active && recovery) scrollToEnd();
@@ -882,6 +907,36 @@ export function ChatPanel({
     [scrollToEnd, flushPendingDeltas, checkReady, t, agent, onStatus],
   );
 
+  /** Channel 丢了中间事件时由 invokeTurn 调用：丢掉未刷的流式缓冲，按权威日志
+   *  整轮重放最后一条用户消息之后的投影（含命令条与计费归属），后续事件照常增量追加。 */
+  const replaceTurnEvents = useCallback((events: any[]) => {
+    if (flushTimer.current !== null) {
+      window.clearTimeout(flushTimer.current);
+      flushTimer.current = null;
+    }
+    pendingDeltas.current = null;
+    let stream: StreamMode = null;
+    let cmdEv: any = null;
+    for (const ev of events) {
+      const kind = ev?.kind;
+      if (ev?.billing === "xiapan" || ev?.billing === "official" || ev?.billing === "other" || ev?.billing === "unknown") {
+        turnBillingRef.current = ev.billing;
+      }
+      if (kind === "command") { cmdEv = ev; stream = null; continue; }
+      if (kind === "session") { stream = null; continue; }
+      if (kind === "notice") continue;
+      if ((kind === "text" || kind === "thinking") && typeof ev.text === "string" && ev.text.length > 0) {
+        stream = kind;
+        continue;
+      }
+      stream = reduceStreamMode(stream, ev);
+    }
+    streamMode.current = stream;
+    if (cmdEv) setCmd({ display: cmdEv.display ?? "", teach: cmdEv.teach ?? "", program: cmdEv.program ?? agent, prompt_inlined: !!cmdEv.prompt_inlined });
+    setItems(prev => replayTurnItems(prev, events));
+    scrollToEnd();
+  }, [agent, scrollToEnd]);
+
   /**
    * 真正发一轮。**从 `send` 里抽出来的**，为的是让「不是用户敲进输入框」的那一轮也能走同一条路——
    * 护照交接就是这种：会话是被一张任务护照点名建出来的，进来第一轮由机器发。
@@ -929,9 +984,9 @@ export function ChatPanel({
     scrollToEnd();
     const sendModel = modelPicker ? modelPicker.value : model;
     await invokeTurn(`${agent}_send`, { taskId, turnId, prompt: text, cwd, model: sendModel || null, system: system ?? null,
-      ...(detach ? { freshContext: true } : {}) }, applyEvent);
+      ...(detach ? { freshContext: true } : {}) }, applyEvent, replaceTurnEvents);
     return true;
-  }, [taskId, cwd, applyEvent, scrollToEnd, agent, system, model, modelPicker, onStatus, persist, ready, onFirstPrompt]);
+  }, [taskId, cwd, applyEvent, replaceTurnEvents, scrollToEnd, agent, system, model, modelPicker, onStatus, persist, ready, onFirstPrompt]);
 
   const send = useCallback(async () => {
     if (!ready || isClosingRef.current?.()) return;

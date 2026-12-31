@@ -141,10 +141,13 @@ function resultText(command: string, receipt?: Receipt | null) {
 }
 
 // Channel 和命令可能乱序。先等发送槽释放，再等齐本次回执里的非 done 事件。
+// `replace` 可选：Channel 丢了**中间**事件时，逐条补在尾部会把工具卡/正文顺序拼错，
+// 此时改用它把权威日志整轮重放替换本轮投影（ChatPanel 传入；老调用方可省略）。
 export async function invokeTurn(
   command: string,
   args: Record<string, unknown>,
   receive: (event: any) => void,
+  replace?: (events: any[]) => void,
 ) {
   const channel = new Channel<any>();
   let end: TurnEnd | undefined;
@@ -156,20 +159,23 @@ export async function invokeTurn(
   let output = false;
   const tools = new Set<string>();
   const seenSeq = new Set<number>();
-  const handle = (event: any) => {
+  let maxSeq = 0;
+  // 记账并去重；返回 true 表示这条事件应转给界面。
+  const account = (event: any): boolean => {
     if (event?.kind === "done") {
       if (end && end.status !== event.status) conflict = true;
       if (!end || failure(event)) end = event;
-      return;
+      return false;
     }
-    if (typeof event?.kind !== "string") { conflict = true; return; }
+    if (typeof event?.kind !== "string") { conflict = true; return false; }
     if (validCount(event.seq)) {
-      if (seenSeq.has(event.seq)) return;
+      if (seenSeq.has(event.seq)) return false;
       seenSeq.add(event.seq);
+      if (event.seq > maxSeq) maxSeq = event.seq;
     }
     received++;
     if (["text", "text_done", "delta", "thinking", "thinking_done"].includes(event.kind)) {
-      if (typeof event.text !== "string") { conflict = true; return; }
+      if (typeof event.text !== "string") { conflict = true; return false; }
       if (event.kind !== "thinking" && event.kind !== "thinking_done" && event.text.trim()) output = true;
     }
     if (event.kind === "tool_start" || event.kind === "tool_input") tools.add(event.id);
@@ -178,7 +184,10 @@ export async function invokeTurn(
       if (event.phase === "start") tools.add(event.name);
       if (event.phase === "result" || event.phase === "error") { tools.delete(event.name); output = true; }
     }
-    receive(event);
+    return true;
+  };
+  const handle = (event: any) => {
+    if (account(event)) receive(event);
   };
   channel.onmessage = (event) => {
     if (closed) return;
@@ -205,8 +214,30 @@ export async function invokeTurn(
     if (engine && turnId && taskId) {
       const replayed = await readTurnJournal(engine, taskId, turnId);
       if (replayed) {
-        for (const ev of replayed.events) handle(ev);
-        if (replayed.done) handle(replayed.done);
+        const evs = replayed.events;
+        const need = validCount(receipt?.events) ? receipt!.events! : received;
+        // 中间空洞：日志里存在早于「已收最大序号」但当时没收到的事件。
+        let hole = false;
+        if (replace && evs.length >= need) {
+          for (const ev of evs) {
+            if (validCount(ev?.seq) && ev.seq < maxSeq && !seenSeq.has(ev.seq)) { hole = true; break; }
+          }
+        }
+        if (hole && replace) {
+          // 权威日志完整：按日志从头重算本轮记账，并让界面整轮重放。
+          received = 0; output = false; maxSeq = 0;
+          tools.clear(); seenSeq.clear();
+          for (const ev of evs) account(ev);
+          if (replayed.done) account(replayed.done);
+          replace(evs);
+        } else {
+          // 纯尾部缺失（所有漏收事件都比已收序号新）：按顺序增量补上即可。
+          for (const ev of evs) {
+            if (validCount(ev?.seq) && seenSeq.has(ev.seq)) continue;
+            handle(ev);
+          }
+          if (replayed.done) handle(replayed.done);
+        }
       }
     }
   }
@@ -263,8 +294,10 @@ export async function readTurnJournal(engine: Engine, taskId: string, turnId: st
   for (let page = 0; page < 200; page++) {
     const res = await readForReview(invoke<{ entries?: any[]; latest?: number; truncated?: boolean }>(
       "agent_journal_read", { engine, taskId, afterSeq, turnId, limit: 500 }));
-    const entries = Array.isArray(res?.entries) ? res!.entries! : [];
-    if (!entries.length) break;
+    // 翻页中途超时/失败：返回 null 让调用方按「读不到」处理，绝不把半截日志当完整。
+    if (!res) return null;
+    const entries = Array.isArray(res.entries) ? res.entries : [];
+    if (!entries.length) return res.truncated ? null : (events.length || done ? { events, done } : null);
     let last = afterSeq;
     for (const entry of entries) {
       const seq = typeof entry?.seq === "number" ? entry.seq : undefined;
@@ -276,7 +309,9 @@ export async function readTurnJournal(engine: Engine, taskId: string, turnId: st
       if (ev.kind === "done") done = ev;
       else if (typeof ev.kind === "string") events.push(ev);
     }
-    if (!res?.truncated || last <= afterSeq) break;
+    if (!res.truncated) break;
+    // 还有下一页但游标没前进，或已到翻页上限仍未读完：按不完整处理。
+    if (last <= afterSeq || page === 199) return null;
     afterSeq = last;
   }
   return events.length || done ? { events, done } : null;

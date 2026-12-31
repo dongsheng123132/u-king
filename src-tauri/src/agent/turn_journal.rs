@@ -103,6 +103,45 @@ pub(crate) fn truncate_tool_output(output: &str) -> Option<String> {
     ))
 }
 
+/// 工具输入（如 Write/Edit 的大段正文）里单个字符串字段的字节上限。
+const MAX_INPUT_STRING_BYTES: usize = 8 * 1024;
+
+/// 递归截断工具输入里的超长字符串（头尾保留并标注原长），返回是否有改动。
+fn budget_input(value: &mut Value) -> bool {
+    match value {
+        Value::String(s) => {
+            if s.len() <= MAX_INPUT_STRING_BYTES {
+                return false;
+            }
+            let head_end = head_boundary(s, MAX_INPUT_STRING_BYTES / 2);
+            let tail_start = tail_boundary(s, MAX_INPUT_STRING_BYTES - MAX_INPUT_STRING_BYTES / 2);
+            let removed = tail_start.saturating_sub(head_end);
+            let original = s.len();
+            *s = format!(
+                "{}\n…（输入过长，已截断 {removed} 字节；原文共 {original} 字节，仅保留开头与结尾）…\n{}",
+                &s[..head_end],
+                &s[tail_start..],
+            );
+            true
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items.iter_mut() {
+                changed |= budget_input(item);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for item in map.values_mut() {
+                changed |= budget_input(item);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 /// 落盘（以及转发给前端）前的事件字节预算。只动已知的大字段，不改事件语义。
 pub(crate) fn budget_event(mut event: Value) -> Value {
     let kind = event["kind"].as_str().unwrap_or("").to_string();
@@ -114,6 +153,17 @@ pub(crate) fn budget_event(mut event: Value) -> Value {
                 obj.insert("output".into(), Value::String(truncated));
                 obj.insert("output_truncated".into(), Value::Bool(true));
                 obj.insert("output_bytes".into(), json!(original));
+            }
+        }
+    }
+    if kind == "tool_input" {
+        let changed = event
+            .get_mut("input")
+            .map(budget_input)
+            .unwrap_or(false);
+        if changed {
+            if let Some(obj) = event.as_object_mut() {
+                obj.insert("input_truncated".into(), Value::Bool(true));
             }
         }
     }
@@ -131,22 +181,33 @@ fn last_seq_in(path: &Path) -> u64 {
         return 0;
     }
     let window = len.min(64 * 1024);
-    if file.seek(SeekFrom::Start(len - window)).is_err() {
-        return 0;
-    }
-    let mut buf = Vec::new();
-    if file.take(window).read_to_end(&mut buf).is_err() {
-        return 0;
-    }
-    let text = String::from_utf8_lossy(&buf);
-    for line in text.lines().rev() {
-        if let Ok(entry) = serde_json::from_str::<Value>(line) {
-            if let Some(seq) = entry["seq"].as_u64() {
-                return seq;
+    if file.seek(SeekFrom::Start(len - window)).is_ok() {
+        let mut buf = Vec::new();
+        if (&file).take(window).read_to_end(&mut buf).is_ok() {
+            let text = String::from_utf8_lossy(&buf);
+            for line in text.lines().rev() {
+                if let Ok(entry) = serde_json::from_str::<Value>(line) {
+                    if let Some(seq) = entry["seq"].as_u64() {
+                        return seq;
+                    }
+                }
             }
         }
     }
-    0
+    // 尾窗里没有完整可解析行（最后一条事件超过 64 KiB）时，顺序扫全文件取最大 seq；
+    // 绝不能返回 0，否则重启后同文件 seq 从 1 重新编号，破坏单调性与前端去重。
+    let Ok(file) = fs::File::open(path) else {
+        return 0;
+    };
+    let mut max = 0u64;
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if let Ok(entry) = serde_json::from_str::<Value>(&line) {
+            if let Some(seq) = entry["seq"].as_u64() {
+                max = max.max(seq);
+            }
+        }
+    }
+    max
 }
 
 fn prune(dir: &Path, keep: &str) {
@@ -185,6 +246,10 @@ fn prune(dir: &Path, keep: &str) {
 /// 绝不阻塞或打断对话）。`event` 的 `seq` 同时写进日志信封与事件本身，前端据此去重/续读。
 pub(crate) fn record(engine: &str, task: &str, turn: Option<&str>, event: Value) -> Value {
     let mut event = budget_event(event);
+    // 并行调试实例只读：不许往主实例的日志里追加、轮转或清理。
+    if super::threads::readonly() {
+        return event;
+    }
     if !valid_engine(engine) || task.is_empty() || task.len() > 1024 {
         return event;
     }
@@ -291,7 +356,8 @@ pub(crate) fn read(
                     continue;
                 }
             }
-            if entries.len() >= cap || bytes + line.len() > READ_PAGE_BYTES {
+            // 单条事件本身超过整页预算时也至少放进一条，保证前端游标能前进（绝不返回空页 + truncated）。
+            if entries.len() >= cap || (!entries.is_empty() && bytes + line.len() > READ_PAGE_BYTES) {
                 truncated = true;
                 break 'files;
             }
@@ -304,7 +370,7 @@ pub(crate) fn read(
 
 /// 清掉某个任务的全部日志（清空对话/归档删除时与回执一起清）。
 pub(super) fn clear(engine: &str, task: &str) {
-    if !valid_engine(engine) || task.is_empty() {
+    if super::threads::readonly() || !valid_engine(engine) || task.is_empty() {
         return;
     }
     let name = journal_name(engine, task);
@@ -312,11 +378,15 @@ pub(super) fn clear(engine: &str, task: &str) {
         return;
     };
     let current = dir.join(&name);
-    if let Ok(mut map) = seq_map().lock() {
-        map.remove(current.to_string_lossy().as_ref());
-    }
+    // 持锁期间删文件：否则并发 record 可能刚新建文件并写入新 seq，随后被这里删掉，文件与 seq 缓存失步。
+    let mut map = match seq_map().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    map.remove(current.to_string_lossy().as_ref());
     let _ = fs::remove_file(&current);
     let _ = fs::remove_file(dir.join(format!("{name}.1")));
+    drop(map);
 }
 
 pub(crate) fn clear_archived_session(session: &str) {
@@ -426,6 +496,69 @@ mod tests {
         assert_eq!(latest["entries"].as_array().unwrap().len(), 1);
         assert_eq!(latest["entries"][0]["turnId"], "t1");
         assert_eq!(latest["latest"], 521);
+    }
+
+    #[test]
+    fn oversized_last_line_keeps_seq_continuous_after_restart() {
+        let _sb = crate::testsandbox::enter("turn-journal-bigline", &[".uking"]);
+        let dir = journal_dir(true).unwrap();
+        let name = journal_name("claude", "demo-claude");
+        let current = dir.join(&name);
+        // 最后一行是超过 64 KiB 尾窗的 tool_input：旧实现尾窗解析失败会返回 0，重启后 seq 从 1 重来。
+        let big = json!({"seq": 7, "turnId":"t0", "at": 1,
+            "event": {"kind":"tool_input","id":"x","input":{"content":"中".repeat(30_000)}}}).to_string();
+        assert!(big.len() > 64 * 1024);
+        fs::write(&current, format!("{big}\n")).unwrap();
+        let key = current.to_string_lossy().into_owned();
+        seq_map().lock().unwrap().remove(&key);
+        let next = record("claude", "demo-claude", Some("t1"), json!({"kind":"text","text":"续"}));
+        assert_eq!(next["seq"], 8);
+        // 单条事件超过页预算时也要能读出来（空页 + truncated 会让前端游标死停）
+        let page = read("claude", "demo-claude", Some(7), Some("t1"), None).unwrap();
+        assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(page["entries"][0]["event"]["text"], "续");
+        // 超过整页预算的单条事件本身仍能第一页返回，游标前进
+        let huge_line = json!({"seq": 9, "turnId":"t2", "at": 1,
+            "event": {"kind":"text_done","text":"长".repeat(1_200_000)}}).to_string();
+        assert!(huge_line.len() > READ_PAGE_BYTES);
+        fs::write(&current, format!("{huge_line}\n")).unwrap();
+        seq_map().lock().unwrap().remove(&key);
+        let first = read("claude", "demo-claude", Some(7), Some("t2"), None).unwrap();
+        assert_eq!(first["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(first["entries"][0]["seq"], 9);
+        assert_eq!(first["truncated"], false);
+    }
+
+    #[test]
+    fn tool_input_strings_are_budgeted_and_readonly_blocks_writes() {
+        struct ResetReadonly;
+        impl Drop for ResetReadonly {
+            fn drop(&mut self) {
+                super::super::threads::set_readonly(false);
+            }
+        }
+        let _sb = crate::testsandbox::enter("turn-journal-input-readonly", &[".uking"]);
+        let body = format!("HEAD{}TAIL", "中".repeat(20_000));
+        let ev = record("claude", "demo-claude", Some("t1"),
+            json!({"kind":"tool_input","id":"1","input":{"file_path":"a.txt","content":body}}));
+        assert_eq!(ev["input_truncated"], true);
+        let content = ev["input"]["content"].as_str().unwrap();
+        assert!(content.len() < MAX_INPUT_STRING_BYTES + 512);
+        assert!(content.starts_with("HEAD中"));
+        assert!(content.ends_with("中TAIL"));
+        assert_eq!(ev["input"]["file_path"], "a.txt", "短字段原样保留");
+        // 只读实例：不分配 seq、不落盘、不删除
+        super::super::threads::set_readonly(true);
+        let _reset = ResetReadonly;
+        let ro = record("claude", "demo-ro", Some("t1"), json!({"kind":"text","text":"只读"}));
+        assert!(ro.get("seq").is_none());
+        let dir = journal_dir(false).unwrap();
+        assert!(!dir.join(journal_name("claude", "demo-ro")).exists());
+        clear("claude", "demo-claude");
+        assert!(dir.join(journal_name("claude", "demo-claude")).exists(), "只读实例不许清主实例日志");
+        super::super::threads::set_readonly(false);
+        clear("claude", "demo-claude");
+        assert!(!dir.join(journal_name("claude", "demo-claude")).exists());
     }
 
     #[test]

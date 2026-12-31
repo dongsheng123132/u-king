@@ -13,6 +13,8 @@ pub(super) struct TurnDelivery {
     key: Option<super::turn_store::Key>,
     /// (engine, task, turn)：把每条事件追加进任务级 JSONL 日志并回填 seq。
     journal: Option<(String, String, Option<String>)>,
+    /// 开轮时该会话的「显式清空」计数；中途被清空后，在途轮次不再写任务日志。
+    epoch: Option<u64>,
 }
 
 impl TurnDelivery {
@@ -25,6 +27,7 @@ impl TurnDelivery {
             final_text: RefCell::new(None),
             key: None,
             journal: None,
+            epoch: None,
         }
     }
 
@@ -32,6 +35,7 @@ impl TurnDelivery {
         let mut delivery = Self::new(channel);
         delivery.key = turn.and_then(|id| super::turn_store::Key::new(engine, task, id));
         delivery.journal = Some((engine.to_string(), task.to_string(), turn.map(str::to_string)));
+        delivery.epoch = Some(super::threads::reset_epoch(task));
         delivery
     }
 
@@ -41,10 +45,14 @@ impl TurnDelivery {
         }
         // 事件先落任务日志（带单调 seq、工具大输出按字节预算截断），再转发给前端。
         let event = match &self.journal {
-            Some((engine, task, turn)) => {
+            Some((engine, task, turn))
+                if self
+                    .epoch
+                    .map_or(true, |e| super::threads::reset_epoch(task) == e) =>
+            {
                 super::turn_journal::record(engine, task, turn.as_deref(), event)
             }
-            None => event,
+            _ => event,
         };
         if event["kind"] == "done" {
             // 先提交本机回执，再让界面收到 done。即使窗口此时关闭也能核对同一轮。
@@ -93,6 +101,33 @@ mod tests {
             delivery.send(json!({"kind":"done","status":status}));
             assert_eq!(delivery.receipt()["finalText"].as_str(), expected.then_some("demo"));
         }
+    }
+
+    #[test]
+    fn reset_mid_turn_stops_journal_writes() {
+        use std::sync::{Arc, Mutex};
+        let _sb = crate::testsandbox::enter("delivery-epoch", &[".uking"]);
+        let sent: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = sent.clone();
+        let delivery = TurnDelivery::tracked(
+            Channel::new(move |body| {
+                if let Ok(v) = body.deserialize::<Value>() {
+                    sink.lock().unwrap().push(v);
+                }
+                Ok(())
+            }),
+            "claude",
+            "demo-epoch-task",
+            Some("t1"),
+        );
+        delivery.send(json!({"kind":"text","text":"a"}));
+        // 中途清空对话：epoch 递增，在途旧轮次不许再写任务日志。
+        super::super::threads::forget("claude", "demo-epoch-task");
+        delivery.send(json!({"kind":"text","text":"b"}));
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["seq"], 1);
+        assert!(sent[1].get("seq").is_none(), "清空后的在途事件不再落日志");
     }
 
     #[test]
