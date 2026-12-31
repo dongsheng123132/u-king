@@ -14,7 +14,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { OFFICIAL_SITE, openOfficialSite } from "./officialPage";
+import { OFFICIAL_SITE, RIGHTS_URL, openOfficialPage, openOfficialSite } from "./officialPage";
 import { openRecharge } from "./lib/recharge";
 import type { DeviceKey, DriverStatus, EffectiveConfig } from "./lib/types";
 import {
@@ -48,6 +48,7 @@ import type { LaunchPlan } from "./components/LaunchBlocked";
 import { DoctorCard } from "./components/DoctorCard";
 import { ACTION, createTauriActionClient } from "./generated/action-client";
 import { SettingsTabs, type SettingsTab } from "./components/SettingsTabs";
+import { SettingsDialog } from "./components/SettingsDialog";
 import { getLaunchPref } from "./toolhub/launchPref";
 import { CliLesson } from "./toolhub/CliLesson";
 import { LaunchFolderDialog } from "./toolhub/LaunchFolderDialog";
@@ -259,6 +260,8 @@ export function App() {
   const [clawxDismissed, setClawxDismissed] = useState(false);
   // 更新日志弹层（点侧栏版本号打开）。数据全来自已经拉好的 update，不额外请求。
   const [changelogOpen, setChangelogOpen] = useState(false);
+  // 统一设置弹层（侧栏顶部齿轮 / 收起态齿轮打开）：外观、语言、更新、支持与关于。
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [updatePct, setUpdatePct] = useState<number | null>(null);
   const [checking, setChecking] = useState(false);
@@ -1003,6 +1006,24 @@ export function App() {
           )}
         </div>
       )}
+      <SettingsDialog
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        theme={theme}
+        onThemeChange={setTheme}
+        version={APP_VERSION}
+        update={update}
+        checking={checking}
+        onRecheck={() => void recheck(true)}
+        updating={updating}
+        updatePct={updatePct}
+        onUpdate={doSelfUpdate}
+        onReinstall={doReinstall}
+        onShowChangelog={() => { setSettingsOpen(false); setChangelogOpen(true); }}
+        onOpenFeedback={() => { setSettingsOpen(false); setTab("feedback"); }}
+        onOpenSite={() => void openOfficialSite(flash)}
+        onOpenRights={() => void openOfficialPage(RIGHTS_URL, flash)}
+      />
       {changelogOpen && (
         <Changelog
           current={APP_VERSION}
@@ -1028,18 +1049,11 @@ export function App() {
         <Sidebar
           active={tab}
           onSelect={(next) => { if (next === "create") setCreateInitialSub("draw"); setTab(next); }}
-          // 「设置」入口：切到 AI 设置并滚到页底的外观/检查更新/技术支持那一段（否则用户以为没反应）。
-          onOpenSettings={() => {
-            setTab("manage");
-            window.setTimeout(() => {
-              document.getElementById("uking-appearance")?.scrollIntoView({ behavior: "smooth", block: "end" });
-            }, 80);
-          }}
+          // 统一「设置」入口：打开设置弹层（外观 / 语言 / 更新 / 支持与关于），不再滚到 AI 设置页底。
+          onOpenSettings={() => setSettingsOpen(true)}
           version={APP_VERSION}
           onShowChangelog={() => setChangelogOpen(true)}
           platform={env?.platform}
-          theme={theme}
-          onToggleTheme={() => setTheme((m) => (m === "dark" ? "light" : "dark"))}
           onOpenSite={() => void openOfficialSite(flash)}
           // 侧栏常驻升级入口：升级横幅只在管家页 StatusLine 露出，长期待在 U-Workspace 的用户
           // 看不到升级（客户实锤）。侧栏在所有页都在，保证随时点得到。不受 updateDismissed 影响
@@ -1242,10 +1256,6 @@ export function App() {
                 onDeviceKeyChange={setDeviceKey}
                 onRecharge={(url) => openRechargeAndWatch(url)}
                 onAskAI={openRepairDraft}
-                theme={theme}
-                onToggleTheme={() => setTheme((m) => (m === "dark" ? "light" : "dark"))}
-                onRecheckUpdate={recheck}
-                checkingUpdate={checking}
                 tools={tools}
                 settingsTab={settingsTab}
                 setSettingsTab={setSettingsTab}

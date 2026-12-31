@@ -12,7 +12,6 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { openOfficialPage, RIGHTS_URL } from "./officialPage";
 import { openRecharge } from "./lib/recharge";
 import {
   BarChart3,
@@ -32,12 +31,8 @@ import {
   Power,
   RefreshCw,
   ClipboardList,
-  Languages,
-  LifeBuoy,
   Lightbulb,
-  Moon,
   Settings,
-  Sun,
   Trash2,
   Wallet,
   X,
@@ -416,10 +411,6 @@ export function Manager({
   setSettingsTab,
   deviceKey: deviceKeyProp,
   renderAccount,
-  theme,
-  onToggleTheme,
-  onRecheckUpdate,
-  checkingUpdate,
 }: {
   onGoPage?: (tab: "toolhub" | "feedback") => void;
   onDeviceKeyChange?: (dk: DeviceKey) => void;
@@ -446,13 +437,8 @@ export function Manager({
    * 不把它们穿进本组件。`goSubtab` 让它能切回本页别的分区（如「我有自己的 Key」→ 供应商库）。
    */
   renderAccount?: (goSubtab: (tab: SettingsTab) => void) => ReactNode;
-  /** 外观（2026-10-21 从侧栏页脚搬到本页）：深浅主题、语言、手动检查更新。 */
-  theme?: "light" | "dark";
-  onToggleTheme?: () => void;
-  onRecheckUpdate?: () => void;
-  checkingUpdate?: boolean;
 }) {
-  const { t, lang, setLang } = useI18n();
+  const { t } = useI18n();
   /** 「供应商库」右栏快速添加：两 tab（模型厂商／模型平台）当前选中哪个 + 各自是否已展开
    *  全部（超过 8 家才有「展开」）。状态放在 Manager 顶层，不能在下面按 tab 条件渲染的
    *  IIFE 里加 Hook（宪法：Hook 必须无条件调用同一顺序）。 */
@@ -2396,55 +2382,6 @@ export function Manager({
         />
       )}
 
-      {/* 旧版的页脚捷径仍可打开同一个支持页。 */}
-      <div id="uking-appearance" className="mt-5 pt-3 border-t border-white/[0.06] flex flex-wrap items-center gap-x-4 gap-y-2 text-[11.5px] text-ink-3">
-        <div className="inline-flex items-center gap-1.5">
-          <Languages size={13} />
-          <div className="flex items-center gap-0.5 rounded-md bg-white/[0.04] p-0.5">
-            {(["zh", "en"] as const).map((l) => (
-              <button
-                key={l}
-                onClick={() => setLang(l)}
-                title={t("语言")}
-                className={cn(
-                  "px-1.5 py-0.5 rounded text-[11px] font-medium transition-colors",
-                  lang === l ? "bg-accent/[0.18] text-accent" : "text-ink-4 hover:text-ink-1",
-                )}
-              >
-                {l === "zh" ? "中" : "EN"}
-              </button>
-            ))}
-          </div>
-        </div>
-        {onToggleTheme && (
-          <button onClick={onToggleTheme} className="inline-flex items-center gap-1.5 hover:text-ink-0 transition-colors">
-            {theme === "dark" ? <Moon size={13} /> : <Sun size={13} />}
-            {theme === "dark" ? t("夜间开") : t("白天")}
-          </button>
-        )}
-        {onRecheckUpdate && (
-          <button
-            onClick={onRecheckUpdate}
-            disabled={checkingUpdate}
-            className="inline-flex items-center gap-1.5 hover:text-ink-0 transition-colors disabled:opacity-60"
-          >
-            <RefreshCw size={13} className={checkingUpdate ? "animate-spin" : ""} /> {t("检查更新")}
-          </button>
-        )}
-        <span className="text-ink-4">·</span>
-        <button onClick={() => onGoPage?.("feedback")} className="inline-flex items-center gap-1.5 hover:text-ink-0 transition-colors">
-          <LifeBuoy size={13} /> {t("技术支持 · 报告问题")}
-        </button>
-        <span className="text-ink-4">·</span>
-        <button
-          onClick={() => {
-            void openOfficialPage(RIGHTS_URL, flash);
-          }}
-          className="hover:text-ink-0 transition-colors"
-        >
-          {t("商用与版权说明")}
-        </button>
-      </div>
       {toast && (
         <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 animate-fade-in">
           <div className="flex items-center gap-2 rounded-full border border-white/[0.10] bg-bg-3/95 backdrop-blur px-4 py-2 text-[13px] text-ink-1 shadow-card">

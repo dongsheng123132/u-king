@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowUpCircle, Globe, History, LayoutGrid, MessageSquare, Moon, Palette, PanelLeftClose, PanelLeftOpen, PanelTopClose, RefreshCw, Settings, SlidersHorizontal, Sun, Terminal as TerminalIcon, Wand2 } from "lucide-react";
+import { ArrowUpCircle, Globe, History, LayoutGrid, MessageSquare, Palette, PanelLeftClose, PanelLeftOpen, PanelTopClose, Settings, SlidersHorizontal, Terminal as TerminalIcon, Wand2 } from "lucide-react";
 import { Logo } from "./Logo";
 import { cn } from "../lib/cn";
 import { useViewport } from "../lib/useViewport";
@@ -74,8 +74,6 @@ export function Sidebar({
   onShowChangelog,
   platform,
   onOpenSite,
-  theme = "light",
-  onToggleTheme,
   hasUpdate,
   checkedOk,
   latestVersion,
@@ -97,8 +95,6 @@ export function Sidebar({
   onShowChangelog?: () => void;
   /** get_env 探测到的操作系统（"windows"/"macos"/…）。用于隐藏平台专属入口，避免点开就报错。 */
   platform?: string;
-  theme?: "light" | "dark";
-  onToggleTheme?: () => void;
   /** 点底部「官网」打开官网（方便联系/找下载/充值）。 */
   onOpenSite?: () => void;
   /** 有新版可升级——侧栏常驻升级入口。因为升级横幅只在「管家页」的 StatusLine 露出，
@@ -126,14 +122,15 @@ export function Sidebar({
    *  按钮却吃 36px，而 1366×768 客户区才 688px）。不矮的机器上标题栏还在，这里就不传，
    *  免得同一个动作在界面上有两个入口。 */
   onHideToTray?: () => void;
-  /** 页脚「设置」入口（2026-10-21）：跳到 AI 设置并滚到外观/支持那一段。 */
+  /** 统一「设置」入口（2026-12-31）：打开设置弹层（外观 / 语言 / 更新 / 支持与关于）。
+   *  展开态在品牌头右侧的齿轮，收起态在底部，两处打开的是同一个弹层。 */
   onOpenSettings?: () => void;
   /** 内嵌终端页入口平时隐藏（易与「打开终端」弹出的独立窗口混淆）；只在内嵌终端页
    *  已经挂了会话（termMounted）时才露出，让用户能切回去，不留「进得去出不来」的幽灵页。
    *  2026-09-06 修：工具启动改走独立窗口后，唯一还会落进内嵌终端页的是快照恢复。 */
   showTerminal?: boolean;
 }) {
-  const { t, lang, setLang } = useI18n();
+  const { t } = useI18n();
   const progressLabel = updatePct == null ? t("检查中…") : t("升级中 {pct}%", { pct: updatePct });
   /** 高亮用的 tab：没有自己侧栏项的 tab 映射到所属项（见 NAV_ALIAS）。 */
   const navActive: TabId = NAV_ALIAS[active] ?? active;
@@ -227,27 +224,16 @@ export function Sidebar({
               {hasUpdate && <span className={cn("absolute right-1 top-1 w-1.5 h-1.5 rounded-full", updateFailed > 0 ? "bg-amber-500" : "bg-accent")} />}
             </button>
           )}
+          {/* 统一设置入口：语言 / 深浅主题 / 检查更新 / 支持与关于全在这一个弹层里。
+              以前这里是三个无字小图标（刷新 / 中EN / 月亮），客户找不到也认不出。 */}
           <button
-            onClick={onRecheck}
-            disabled={checking}
-            title={checking ? t("检查中…") : t("检查更新")}
-            className="w-10 h-10 grid place-items-center rounded-card text-ink-3 hover:bg-white/[0.04] hover:text-ink-1 disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 focus:outline-none"
-          >
-            <RefreshCw size={16} className={checking ? "animate-spin" : ""} />
-          </button>
-          <button
-            onClick={() => setLang(lang === "en" ? "zh" : "en")}
-            title={`${t("语言")}: ${lang === "en" ? "English" : "中文"}`}
+            data-testid="sidebar-settings-collapsed"
+            onClick={() => (onOpenSettings ? onOpenSettings() : onSelect("manage"))}
+            title={t("设置：语言 / 主题 / 检查更新 / 技术支持")}
+            aria-label={t("设置")}
             className="w-10 h-10 grid place-items-center rounded-card text-ink-3 hover:bg-white/[0.04] hover:text-ink-1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 focus:outline-none"
           >
-            <span className="text-[10px] font-semibold">{lang === "en" ? "EN" : "中"}</span>
-          </button>
-          <button
-            onClick={onToggleTheme}
-            title={theme === "dark" ? t("浅色模式") : t("深色模式")}
-            className="w-10 h-10 grid place-items-center rounded-card text-ink-3 hover:bg-white/[0.04] hover:text-ink-1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 focus:outline-none"
-          >
-            {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+            <Settings size={16} />
           </button>
           {/* 矮屏才有：自定义标题栏被撤，这是「缩到托盘」唯一的界面入口（见 onHideToTray 注释）。
               收起态也必须放 —— 否则客户一收侧栏，这个功能就在界面上消失了。 */}
@@ -273,6 +259,15 @@ export function Sidebar({
         <div className="min-w-0 leading-tight flex-1">
           <div className="text-[13.5px] font-semibold tracking-tight text-ink-0">U-King</div>
         </div>
+        <button
+          data-testid="sidebar-settings"
+          onClick={() => (onOpenSettings ? onOpenSettings() : onSelect("manage"))}
+          title={t("设置：语言 / 主题 / 检查更新 / 技术支持")}
+          aria-label={t("设置")}
+          className="shrink-0 inline-flex items-center justify-center w-7 h-7 rounded-md text-ink-4 hover:text-accent hover:bg-bg-3/70 transition-colors"
+        >
+          <Settings size={15} />
+        </button>
         <button
           onClick={toggleCollapsed}
           title={t("收起侧栏（腾出空间给右侧终端/工作区）")}
@@ -395,13 +390,6 @@ export function Sidebar({
             <span className="font-mono">v{version}</span>
           </button>
           <div className="ml-auto flex items-center gap-2.5">
-            <button
-              onClick={() => (onOpenSettings ? onOpenSettings() : onSelect("manage"))}
-              className="flex items-center gap-1 text-[11px] text-ink-3 hover:text-accent transition-colors"
-              title={t("设置：语言 / 主题 / 检查更新 / 技术支持")}
-            >
-              <Settings size={11} /> {t("设置")}
-            </button>
             <button
               onClick={() => onOpenSite?.()}
               className="flex items-center gap-1 text-[11px] text-ink-4 hover:text-accent transition-colors"

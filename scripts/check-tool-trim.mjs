@@ -192,8 +192,19 @@ try {
     await p.getByTestId("toolhub-tile").first().waitFor();
     await p.locator("main").last().evaluate(el => { el.scrollTop = el.scrollHeight; });
     await nav(p, "AI 设置");
-    await p.locator("#uking-appearance").waitFor();
     assert.equal(await p.locator("main").last().evaluate(el => el.scrollTop), 0);
+    // 统一设置入口（2026-12-31）：侧栏顶部齿轮打开弹层，外观 / 语言 / 更新 / 支持全在里面。
+    await p.getByTestId("sidebar-settings").click();
+    await p.getByTestId("settings-dialog").waitFor();
+    await p.getByTestId("settings-theme-dark").click();
+    assert.equal(await p.evaluate(() => document.documentElement.classList.contains("dark")), true);
+    await p.getByTestId("settings-theme-light").click();
+    assert.equal(await p.evaluate(() => document.documentElement.classList.contains("dark")), false);
+    await p.getByTestId("settings-lang-en").click();
+    await p.getByText("Appearance", {exact:true}).waitFor();
+    await p.getByTestId("settings-lang-zh").click();
+    await p.keyboard.press("Escape");
+    await p.getByTestId("settings-dialog").waitFor({state: "detached"});
     await p.evaluate(() => { window.lostStatus = true; });
     await p.getByTestId("manager-subtab-advanced").click();
     await p.getByText("工具状态", {exact:true}).waitFor();
@@ -228,8 +239,11 @@ try {
     await form.fill("demo local draft");
     await p.getByTestId("manager-subtab-local").click();
     await p.getByTestId("local-models").waitFor();
-    await button(p, "技术支持 · 报告问题").click();
+    // 2026-12-31 统一入口：技术支持从设置弹层进（以前是 AI 设置页底那行小字）。
+    await p.getByTestId("sidebar-settings").click();
+    await p.getByTestId("settings-dialog").getByRole("button", { name: "技术支持 · 报告问题" }).click();
     await form.waitFor();
+    await p.getByTestId("settings-dialog").waitFor({ state: "detached" });
     assert.equal(await form.inputValue(), "demo local draft");
     assert.equal(await p.getByRole("checkbox", {name:/附带诊断日志/}).isChecked(), false);
     assert.ok((await qr.boundingBox()).y < 200, "footer shortcut must return to contact details");
