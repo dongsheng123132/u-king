@@ -81,12 +81,12 @@ export function latestGap(items: Row[]) {
 }
 
 // 与显示数据在同一条 React 更新队列里推进，不能用稍后才读出的 ref 给旧存档补计数。
-export function recordEvent<T extends Row>(items: T[], stage: Stage): T[] {
+export function recordEvent<T extends Row>(items: T[], stage: Stage, count = 1): T[] {
   const i = lastUser(items);
   const row = items[i];
   if (!row || !("gap" in row) || row.gap?.status !== "pending") return items;
   const next = [...items];
-  next[i] = { ...row, gap: { ...row.gap, stage, received: (row.gap.received ?? 0) + 1 } };
+  next[i] = { ...row, gap: { ...row.gap, stage, received: (row.gap.received ?? 0) + count } };
   return next;
 }
 
@@ -160,6 +160,8 @@ export async function invokeTurn(
   const tools = new Set<string>();
   const seenSeq = new Set<number>();
   let maxSeq = 0;
+  let minSeq = Infinity;
+  let outOfOrder = false;
   // 记账并去重；返回 true 表示这条事件应转给界面。
   const account = (event: any): boolean => {
     if (event?.kind === "done") {
@@ -170,6 +172,12 @@ export async function invokeTurn(
     if (typeof event?.kind !== "string") { conflict = true; return false; }
     if (validCount(event.seq)) {
       if (seenSeq.has(event.seq)) return false;
+      // 迟到的前段不能拼到尾部。先留在日志中，只有核对全轮后才替换。
+      minSeq = Math.min(minSeq, event.seq);
+      if (event.seq < maxSeq) {
+        outOfOrder = true;
+        return false;
+      }
       seenSeq.add(event.seq);
       if (event.seq > maxSeq) maxSeq = event.seq;
     }
@@ -206,8 +214,10 @@ export async function invokeTurn(
   } catch (err) {
     if (!failure(end)) end = { kind: "done", status: "error", message: String(err) };
   }
+  // 宽限期后冻结实时输入，防止翻页时又把迟到事件写入同一轮。
+  closed = true;
   // Channel 丢包/漏掉 done 时，用 Rust 权威日志按 seq 补齐（同一 seq 只收一次）。
-  if (!end || (validCount(receipt?.events) && receipt.events !== received)) {
+  if (outOfOrder || !end || (validCount(receipt?.events) && receipt.events !== received)) {
     const engine = command === "claude_send" ? "claude" : command === "codex_send" ? "codex" : command === "chat_send" ? "chat" : null;
     const turnId = typeof args.turnId === "string" ? args.turnId : "";
     const taskId = typeof args.taskId === "string" ? args.taskId : "";
@@ -215,22 +225,24 @@ export async function invokeTurn(
       const replayed = await readTurnJournal(engine, taskId, turnId);
       if (replayed) {
         const evs = replayed.events;
-        const need = validCount(receipt?.events) ? receipt!.events! : received;
-        // 中间空洞：日志里存在早于「已收最大序号」但当时没收到的事件。
-        let hole = false;
-        if (replace && evs.length >= need) {
-          for (const ev of evs) {
-            if (validCount(ev?.seq) && ev.seq < maxSeq && !seenSeq.has(ev.seq)) { hole = true; break; }
-          }
-        }
-        if (hole && replace) {
+        const expected = receipt?.events;
+        const mismatch = replayed.done && [end, receipt?.done].some(
+          e => e && e.status !== replayed.done.status);
+        if (mismatch) conflict = true;
+        // 读日志时已核对序号连续，覆盖首尾即覆盖所有已收片段。无序号的事件不能混算。
+        const coversLive = received === 0 || (seenSeq.size === received && evs.length > 0
+          && evs[0].seq <= minSeq && evs[evs.length - 1].seq >= maxSeq);
+        const complete = !conflict && coversLive && validCount(expected) && evs.length === expected;
+        const hole = evs.some(ev => ev.seq < maxSeq && !seenSeq.has(ev.seq));
+        if (complete && replace && (hole || outOfOrder)) {
+          outOfOrder = false;
           // 权威日志完整：按日志从头重算本轮记账，并让界面整轮重放。
-          received = 0; output = false; maxSeq = 0;
+          received = 0; output = false; minSeq = Infinity; maxSeq = 0;
           tools.clear(); seenSeq.clear();
           for (const ev of evs) account(ev);
           if (replayed.done) account(replayed.done);
           replace(evs);
-        } else {
+        } else if (complete && !hole && !outOfOrder) {
           // 纯尾部缺失（所有漏收事件都比已收序号新）：按顺序增量补上即可。
           for (const ev of evs) {
             // 不完整的日志或未提供 replace 时只补纯尾部：旧序号的空洞事件不按乱序追加喂给界面。
@@ -242,7 +254,7 @@ export async function invokeTurn(
       }
     }
   }
-  closed = true;
+  conflict ||= outOfOrder;
   const expected = receipt?.events;
   const fallback = receipt?.done;
   const missing = validCount(expected) && expected !== received;
@@ -298,17 +310,20 @@ export async function readTurnJournal(engine: Engine, taskId: string, turnId: st
     // 翻页中途超时/失败：返回 null 让调用方按「读不到」处理，绝不把半截日志当完整。
     if (!res) return null;
     const entries = Array.isArray(res.entries) ? res.entries : [];
-    if (!entries.length) return res.truncated ? null : (events.length || done ? { events, done } : null);
+    if (!entries.length) return null;
     let last = afterSeq;
     for (const entry of entries) {
-      const seq = typeof entry?.seq === "number" ? entry.seq : undefined;
-      if (seq !== undefined) last = Math.max(last, seq);
-      if (entry?.turnId && entry.turnId !== turnId) continue;
-      const ev = entry?.event && typeof entry.event === "object"
-        ? (typeof entry.event.seq === "number" ? entry.event : { ...entry.event, seq }) : null;
-      if (!ev) continue;
+      const seq = entry?.seq;
+      const raw = entry?.event;
+      // Rust 已按轮次过滤。首条可以从任意正序号开始，后面必须连续且 done 必须在最后。
+      if (!validCount(seq) || !seq || (last && seq !== last + 1) || entry.turnId !== turnId
+        || done || typeof raw?.kind !== "string" || (raw.seq !== undefined && raw.seq !== seq)) return null;
+      if (["text", "text_done", "thinking", "thinking_done", "delta"].includes(raw.kind)
+        && typeof raw.text !== "string") return null;
+      last = seq;
+      const ev = { ...raw, seq };
       if (ev.kind === "done") done = ev;
-      else if (typeof ev.kind === "string") events.push(ev);
+      else events.push(ev);
     }
     if (!res.truncated) break;
     // 还有下一页但游标没前进，或已到翻页上限仍未读完：按不完整处理。
@@ -323,7 +338,7 @@ export function TurnRecovery({ gap, draft, onHandoff, engine = "chat", taskId, r
   files: ReactNode;
   onHandoff?: () => void;
   gap?: TurnGap; draft?: (text: string) => void; engine?: Engine; taskId: string;
-  restore: (gap: TurnGap, end: TurnEnd) => void; hasOutput: boolean; hasOpenTools: boolean;
+  restore: (gap: TurnGap, end: TurnEnd) => void | Promise<boolean | undefined>; hasOutput: boolean; hasOpenTools: boolean;
 }) {
   const { t } = useI18n();
   const [attempt, setAttempt] = useState(0);
@@ -341,10 +356,10 @@ export function TurnRecovery({ gap, draft, onHandoff, engine = "chat", taskId, r
     if (!gap.turnId) { if (!gap.stage) report(); return; }
     let alive = true;
     setChecking(true);
-    void readReceipt(taskId, engine, gap.turnId).then((r) => {
+    void readReceipt(taskId, engine, gap.turnId).then(async (r) => {
       if (!alive) return;
-      setChecking(false);
       if (!r || !validCount(r.events) || r.done?.kind !== "done" || (!failure(r.done) && r.done.status !== "ok")) {
+        setChecking(false);
         report();
         return;
       }
@@ -352,10 +367,18 @@ export function TurnRecovery({ gap, draft, onHandoff, engine = "chat", taskId, r
       const complete = r.events === gap.received && !hasOpenTools && (hasOutput || !!finalText);
       const end = failure(r.done) || complete ? { ...r.done, finalText }
         : { kind: "done", status: "unconfirmed", received: gap.received, expected: r.events, uncertain: true, finalText };
-      if (!complete && !failure(r.done)) {
+      // 先核对磁盘上的事件，已完整补齐的轮次不再上报为缺失。
+      const recovered = await restore(gap, { ...end, expected: r.events,
+        ...(failure(end) && r.events !== gap.received ? { uncertain: true } : {}) });
+      if (!alive) return;
+      setChecking(false);
+      if (!failure(r.done) && (recovered === false || (engine === "chat" && !complete))) {
         reportDelivery(command, gap.received === r.events ? "incomplete" : "missing_events", gap.received, r.events);
       }
-      restore(gap, { ...end, expected: r.events, ...(failure(end) && r.events !== gap.received ? { uncertain: true } : {}) });
+    }).catch(() => {
+      if (!alive) return;
+      setChecking(false);
+      report();
     });
     return () => { alive = false; };
   }, [gap, engine, taskId, restore, attempt, hasOutput, hasOpenTools]);

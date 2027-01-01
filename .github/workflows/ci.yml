@@ -91,8 +91,17 @@ jobs:
       - name: 类型检查（tsc --noEmit）
         run: pnpm exec tsc --noEmit
       # pnpm build = 一串静态自检（模块耦合/主题/i18n/技能包/模型目录…）+ tsc + vite build + webkit 兼容。
+      - name: U-Chat 实时与重放一致性
+        run: node --experimental-strip-types scripts/check-panel-reducer.mjs
       - name: 前端构建（pnpm build）
         run: pnpm build
+      - name: U-Chat 草稿与异常恢复（本地模拟）
+        timeout-minutes: 5
+        env:
+          UKING_TEST_CHANNEL: chrome
+        run: |
+          npm install --prefix "$RUNNER_TEMP/uchat" --ignore-scripts --no-audit --no-fund playwright@1.58.2
+          NODE_PATH="$RUNNER_TEMP/uchat/node_modules" node scripts/check-chat-interruption.mjs --chat-smoke
 
   rust:
     runs-on: ubuntu-latest

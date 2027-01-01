@@ -48,6 +48,7 @@ export function Composer({
   left,
   right,
   disabled,
+  draftOnly,
   hint,
   footer,
   enterToSend = true,
@@ -72,7 +73,8 @@ export function Composer({
   left?: ReactNode;
   /** 卡内底部**右**槽：动作（清空…）。发送/停止圆钮由本组件自己摆在最右。 */
   right?: ReactNode;
-  /** 禁用输入（如 Claude 正在跑一轮）。 */
+  /** 能起草下一条，但本轮结束前不能通过快捷键或按钮派发。 */
+  draftOnly?: boolean;
   disabled?: boolean;
   /** 卡片下方的一行小字（成本提醒之类）。 */
   hint?: ReactNode;
@@ -100,7 +102,7 @@ export function Composer({
     el.style.height = `${Math.min(MAX_H, Math.max(MIN_H, el.scrollHeight))}px`;
   }, [value, ref]);
 
-  const canSend = !!value.trim() && !disabled;
+  const canSend = !!value.trim() && !disabled && !draftOnly;
 
   return (
     <div className="relative">
@@ -113,18 +115,18 @@ export function Composer({
           onBlur={onBlur}
           onPaste={onPaste}
           onKeyDown={(e) => {
-            // 菜单开着时 Enter 归菜单（选中项），否则才是发送 —— 不然挑个文件把半截话发出去了
-            if (onKeyDown?.(e)) return;
-            if (e.key !== "Enter" || e.shiftKey) return;
             /* 🔴 输入法正在选词时，这一下 Enter 属于候选框，既不该发送也不该被吞掉。
                中文 / 日文输入法确认候选词就是按 Enter —— 以前它会直接把半截话发出去。
                两个判据都要：`isComposing` 是新标准，`keyCode === 229` 兜老旧 WebKit。 */
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            // 菜单开着时 Enter 归菜单（选中项），否则才是发送 —— 不然挑个文件把半截话发出去了
+            if (onKeyDown?.(e)) return;
+            if (e.key !== "Enter" || e.shiftKey) return;
             const withMod = e.metaKey || e.ctrlKey;
             // 非「回车即发送」模式：裸 Enter 交给 textarea 正常换行，只有 ⌘/Ctrl+Enter 才发送
             if (!enterToSend && !withMod) return;
             e.preventDefault();
-            if (canSend) onSend();
+            if (canSend && !e.repeat) onSend();
           }}
           rows={2}
           style={{ height: MIN_H }}

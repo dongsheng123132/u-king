@@ -60,37 +60,34 @@ const MODEL_KEY = "uking.chatpanel.model.";
 /** 界面先提醒，实际等待时限由后端按模型、压缩、工具和重试阶段决定。 */
 const IDLE_HINT_SECS = 90;
 
-/** 卡住的时候**它到底停在哪一步**。跟后端 `agent/mod.rs::TurnLog` 的阶段一一对应，
- *  但这边不需要后端多发事件 —— 事件流本身就够推：tool_start→工具、tool_end→等模型、text→流中。
- *
- *  为什么非要分：原先这行写死「多半卡在一条很慢的命令上」。pc-***（2026-08-03）那次静默
- *  21 分钟，**一条命令都没在跑**，它停在「等模型回话」上 —— 客户照着这句去查自己的电脑，
- *  查一整天也查不到。替人做判断还把判断说错，比不说更伤。 */
-
-/** 每个阶段一句**只陈述事实**的话（都是从事件流直接读出来的，不含推测），外加下一步怎么办。 */
-function stageHint(
-  stage: Stage,
-  tool: string | null,
-  t: (s: string, v?: Record<string, string | number>) => string,
-): string {
-  switch (stage) {
-    case "tool":
-      return tool ? t("还在跑「{n}」这一步", { n: tool }) : t("还在跑一条命令");
-    case "await":
-      return t("上一步已经做完了，正在等 AI 回话");
-    case "stream":
-      return t("AI 回了一半停住了");
-    default:
-      return t("还没开始跑，卡在启动这一步");
-  }
+// 实时、重放和冷恢复共用阶段判断，避免某个并行工具结束后误报整轮已转入等待。
+function advanceStage(stage: Stage, tools: Map<string, string>, ev: any): Stage {
+  const kind = ev.kind;
+  if (kind === "tool_start" || kind === "tool_input") tools.set(ev.id, ev.name || tools.get(ev.id) || "");
+  if (kind === "tool_end") tools.delete(ev.id);
+  if (tools.size) return "tool";
+  if (kind === "tool_end" || kind === "session") return "await";
+  if (kind === "text" || kind === "thinking" || kind === "text_done" || kind === "thinking_done") return "stream";
+  return stage;
 }
 
-/** 秒 → 人话时长。**故意不显示毫秒/小数**：这行字是给等着的人看的，不是性能报表。 */
-function fmtDur(sec: number): string {
-  if (sec < 60) return `${sec} 秒`;
+function progressText(tools: Map<string, string>, stage: Stage, stream: StreamMode, t: ReturnType<typeof useI18n>["t"]) {
+  if (tools.size) {
+    const name = Array.from(tools.values())[tools.size - 1];
+    const label = Object.prototype.hasOwnProperty.call(TOOL_LABELS, name) ? t(TOOL_LABELS[name]) : t("工具");
+    return t("正在使用工具 · {name}", { name: label });
+  }
+  if (stage === "startup") return t("正在启动");
+  if (stream === "thinking") return t("正在思考");
+  if (stream === "text") return t("正在回复");
+  return t("正在等待回复");
+}
+
+function fmtDur(sec: number, lang: string): string {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
-  return s ? `${m} 分 ${s} 秒` : `${m} 分钟`;
+  if (lang === "en") return m ? (s ? `${m}m ${s}s` : `${m}m`) : `${s}s`;
+  return m ? (s ? `${m} 分 ${s} 秒` : `${m} 分钟`) : `${s} 秒`;
 }
 
 /** 45600 → "45.6k"；1200000 → "1.2M"。对话里 token 数动辄几十万，原样打出来没人读得出量级。
@@ -133,12 +130,12 @@ function completePanelTurn(items: Item[], gap: TurnGap | undefined, text?: strin
 function replayTurnItems(prev: Item[], events: any[]): Item[] {
   const start = lastUser(prev);
   if (start < 0) return prev;
-  let items: Item[] = prev.slice(0, start + 1);
-  const user = items[start];
-  if (user.kind === "text" && user.gap) items[start] = { ...user, gap: { ...user.gap, received: 0 } };
+  // 重放时只处理本轮，避免每个片段复制整份历史。
+  const user = prev[start];
+  let items: Item[] = [user];
+  if (user.kind === "text" && user.gap) items[0] = { ...user, gap: { ...user.gap, received: events.length } };
   let stream: StreamMode = null;
   for (const ev of events) {
-    items = recordEvent(items, "stream");
     const kind = ev?.kind;
     if (kind === "command" || kind === "session") { stream = null; continue; }
     if (kind === "notice") continue;
@@ -146,7 +143,7 @@ function replayTurnItems(prev: Item[], events: any[]): Item[] {
     items = next.items;
     stream = next.stream;
   }
-  return items;
+  return prev.slice(0, start).concat(items);
 }
 
 /**
@@ -464,7 +461,7 @@ export function ChatPanel({
    *  **宁可没这个按钮，也不给一个点了没反应的**。 */
   onPreview?: (path: string) => void;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   /** 矮屏（1366×768 客户区 ~688px）：这一栏的固定占用（顶部留白 + 空态留白 + 起手词 + 输入框）
    *  加起来能吃掉一半高度，客户看到的就是「一边要滚一边大片空白」。见 lib/useViewport.ts。 */
   const { short } = useViewport();
@@ -631,9 +628,9 @@ export function ChatPanel({
    * ------------------------------------------------------------------------ */
   const startedAt = useRef(0);
   const lastBeatAt = useRef(0);
-  /** 静默是从**哪个阶段**开始的（配 [`stageHint`]）。用 ref 同 lastBeatAt：每秒重渲那一行时现读。 */
+  // 沿用回执记录的阶段，流式片段不单独触发渲染。
   const stage = useRef<Stage>("startup");
-  const stageTool = useRef<string | null>(null);
+  const activeTools = useRef(new Map<string, string>());
   const [tick, setTick] = useState(0); // 每秒 +1，只为让下面那行时长重渲
   useEffect(() => {
     if (!busy) return;
@@ -693,8 +690,7 @@ export function ChatPanel({
     if (!p || p.events === 0) return;
     pendingDeltas.current = null;
     setItems((prev) => {
-      let next = prev;
-      for (let n = 0; n < p.events; n++) next = recordEvent(next, p.stage);
+      const next = recordEvent(prev, p.stage, p.events);
       return applyDeltaBatch({ items: next, stream: streamMode.current }, p.segments).items;
     });
     scrollToEnd();
@@ -748,41 +744,39 @@ export function ChatPanel({
       const input = it.input as { path?: unknown; file_path?: unknown } | undefined;
       return [{ name: it.name, path: input?.file_path ?? input?.path, output: it.output }];
     })} />, [tail, recovery, cwd, onPreview]);
-  const restore = useCallback((gap: TurnGap, end: TurnEnd) => {
-    if (inFlightRef.current || isClosingRef.current?.()) return;
-    const finalize = (finalEnd: TurnEnd = end) => setItems(prev => latestGap(prev) === gap
-      ? completePanelTurn(prev, turnGap(finalEnd, gap.stage ?? "startup"), finalEnd.finalText) : prev);
-    // 刷新/重开后用权威日志把那一轮的事件重放成消息（和实时同一套 reducer）。
-    const turnId = gap.turnId;
-    if (!turnId) { finalize(); return; }
-    void readTurnJournal(agent, taskId, turnId).then((replay) => {
-      if (inFlightRef.current || isClosingRef.current?.()) return;
-      // 日志至少要覆盖「本地已收 + 回执总数」中最大的那个，残缺日志不许覆盖本地已有内容。
-      const need = Math.max(gap.received ?? 0,
-        validCount(end.received) ? end.received : 0,
-        validCount(end.expected) ? end.expected : 0);
-      if (!replay || !replay.events.length || replay.events.length < need) {
-        finalize();
-        return;
+  const restore = useCallback(async (gap: TurnGap, end: TurnEnd) => {
+    if (inFlightRef.current || isClosingRef.current?.() || !gap.turnId) return;
+    const replay = await readTurnJournal(agent, taskId, gap.turnId);
+    const prev = currentItems.current;
+    if (inFlightRef.current || isClosingRef.current?.() || latestGap(prev) !== gap) return;
+    const expected = end.expected;
+    const status = end.status === "unconfirmed" ? "ok" : end.status;
+    let items = prev;
+    let result = end;
+    let restoredStage = gap.stage ?? "startup";
+    // 回执与日志冲突时保留原文。轮转后的日志不能单独证明整轮完整。
+    if (replay?.done && replay.done.status !== status) {
+      result = { kind: "done", status: "unconfirmed", uncertain: true, expected };
+    } else if (replay?.done && replay.events.length && validCount(expected) && replay.events.length === expected
+      && expected >= (gap.received ?? 0)) {
+      const projected = replayTurnItems(prev, replay.events);
+      const tail = projected.slice(lastUser(projected) + 1);
+      const openTools = tail.some(it => it.kind === "tool" && !it.done);
+      const hasOut = tail.some(it => it.kind === "tool" || (it.kind === "text" && !!it.text.trim()));
+      if (status !== "ok") {
+        const tools = new Map<string, string>();
+        for (const ev of replay.events) restoredStage = advanceStage(restoredStage, tools, ev);
+        items = projected;
+        result = { ...end, ...replay.done, received: expected, uncertain: false };
+      } else if (!openTools && (hasOut || end.finalText)) {
+        items = projected;
+        result = { ...replay.done, finalText: end.finalText };
       }
-      setItems(prev => {
-        if (latestGap(prev) !== gap) return prev;
-        const projected = replayTurnItems(prev, replay.events);
-        if (projected === prev) return prev;
-        const tail = projected.slice(lastUser(projected) + 1);
-        const openTools = tail.some(it => it.kind === "tool" && !it.done);
-        const hasOut = tail.some(it => it.kind === "tool" || (it.kind === "text" && !!it.text.trim()));
-        // 回执已确认本轮完整结束，只是本地当时没收到这么多事件：用日志里的 done 正常收口。
-        const recovered = end.status === "unconfirmed" && replay.done?.status === "ok"
-          && validCount(end.expected) && replay.events.length === end.expected
-          && !openTools && (hasOut || !!end.finalText);
-        const finalEnd: TurnEnd = recovered
-          ? { ...replay.done, finalText: end.finalText ?? replay.done?.finalText }
-          : { ...end, received: replay.events.length };
-        return completePanelTurn(projected, turnGap(finalEnd, gap.stage ?? "startup"), finalEnd.finalText);
-      });
-    }).catch(() => finalize());
-  }, [agent, taskId]);
+    }
+    setItems(current => current === prev
+      ? completePanelTurn(items, turnGap(result, restoredStage), result.finalText) : current);
+    return result.status === "ok";
+  }, [agent, taskId, currentItems]);
   useEffect(() => {
     if (active && recovery) scrollToEnd();
   }, [active, recovery, scrollToEnd]);
@@ -796,18 +790,7 @@ export function ChatPanel({
       // 保证「正文→工具」顺序与 received 事件计数不丢。
       const isDelta = (kind === "text" || kind === "thinking") && typeof ev?.text === "string" && ev.text.length > 0;
       if (!isDelta) flushPendingDeltas();
-      // 顺手记下「接下来这段静默属于哪个阶段」—— 卡住时那行提示要靠它说实话
-      if (kind === "tool_start" || kind === "tool_input") {
-        stage.current = "tool";
-        if (ev.name) stageTool.current = ev.name as string;
-      } else if (kind === "tool_end") {
-        stage.current = "await";
-        stageTool.current = null;
-      } else if (kind === "text" || kind === "thinking" || kind === "text_done" || kind === "thinking_done") {
-        stage.current = "stream";
-      } else if (kind === "session") {
-        stage.current = "await";
-      }
+      stage.current = advanceStage(stage.current, activeTools.current, ev);
       const currentStage = stage.current;
       const streamBefore = streamMode.current;
       if (isDelta) {
@@ -838,11 +821,12 @@ export function ChatPanel({
       // 瞬时状态（网络重连）——同样不进消息流，只更新那一行提示
       if (kind === "notice") {
         setItems(prev => recordEvent(prev, currentStage));
+        if (stopping.current) return;
         setNotice(ev.compact === "begin" ? t("正在压缩对话历史…")
           : ev.compact === "end" ? t("历史已压缩，正在等待回复…") : ev.text ?? "");
         return;
       }
-      if (kind === "text" || kind === "text_done" || kind === "thinking" || kind === "thinking_done" || kind === "tool_start") setNotice(null);
+      if (!stopping.current && (isDelta || kind === "text_done" || kind === "thinking_done" || kind === "tool_start" || kind === "tool_end")) setNotice(null);
       if (isDelta) {
         // 攒批：50ms 刷一次（隐藏面板 300ms）；心跳与阶段已在上面逐条记过。
         if (flushTimer.current === null) {
@@ -917,7 +901,10 @@ export function ChatPanel({
     pendingDeltas.current = null;
     let stream: StreamMode = null;
     let cmdEv: any = null;
+    activeTools.current.clear();
+    stage.current = "startup";
     for (const ev of events) {
+      stage.current = advanceStage(stage.current, activeTools.current, ev);
       const kind = ev?.kind;
       if (ev?.billing === "xiapan" || ev?.billing === "official" || ev?.billing === "other" || ev?.billing === "unknown") {
         turnBillingRef.current = ev.billing;
@@ -973,7 +960,7 @@ export function ChatPanel({
     lastBeatAt.current = Date.now();
     // 阶段跟着这一轮重置：不重置的话，上一轮停在「工具执行」，新一轮刚卡住就会报上一轮的工具名
     stage.current = "startup";
-    stageTool.current = null;
+    activeTools.current.clear();
     streamMode.current = null;
     if (flushTimer.current !== null) {
       window.clearTimeout(flushTimer.current);
@@ -1073,7 +1060,7 @@ export function ChatPanel({
     setValue: setInput,
     textareaRef: inputRef,
     workspace: cwd,
-    commands: useMemo(() => [{ label: "清空对话", hint: "这个会话从头开始", run: reset }], [reset]),
+    commands: useMemo(() => busy ? [] : [{ label: "清空对话", hint: "这个会话从头开始", run: reset }], [busy, reset]),
   });
 
   // 草稿和输入法预编辑会频繁更新。历史、操作权限或回调变化时才重建消息和文件卡片。
@@ -1252,14 +1239,10 @@ export function ChatPanel({
         >
         <div className="max-w-2xl mx-auto px-4 py-1.5 text-[11px] flex items-center gap-1.5">
           <Loader2 size={11} className="animate-spin shrink-0" />
-          <span className="shrink-0">{t("正在干活 · 已用 {d}", { d: fmtDur(elapsed) })}</span>
+          <span data-testid="turn-stage" className="truncate" role="status">{progressText(activeTools.current, stage.current, streamMode.current, t)}</span>
+          <span className="shrink-0">· {t("已用 {d}", { d: fmtDur(elapsed, lang) })}</span>
           {idle >= IDLE_HINT_SECS && (
-            <span className="truncate">
-              {t("· 已经 {d} 没有新动静，{w}。等不及就点右边红色按钮停下。", {
-                d: fmtDur(idle),
-                w: stageHint(stage.current, stageTool.current, t),
-              })}
-            </span>
+            <span className="truncate">{t("已有 {d} 没有新进展，可停止本轮", { d: fmtDur(idle, lang) })}</span>
           )}
         </div>
         </div>
@@ -1282,7 +1265,8 @@ export function ChatPanel({
             onSend={() => void send()}
             onStop={interrupt}
             busy={busy}
-            disabled={!ready || preparing || busy || describing}
+            disabled={!ready || preparing || describing}
+            draftOnly={busy}
             textareaRef={inputRef}
             menu={composer.menu}
             onKeyDown={composer.onKeyDown}
@@ -1297,7 +1281,7 @@ export function ChatPanel({
                那个随时点得开；`@` `/` 拖放照常能用。 */
             placeholder={
               historyState === "loading" ? t("正在读取对话…") : busy
-                ? t("{name} 正在干活…", { name: agentName })
+                ? t("可以先写下一条，等本轮结束后手动发送")
                 : t("告诉 U-King，你想完成什么…")
             }
             left={
@@ -1356,6 +1340,9 @@ export function ChatPanel({
             }
             right={
               <>
+              {busy && (input || pendingImages.length > 0) && (
+                <span data-testid="next-turn-draft" className="text-[11px] text-ink-3">{t("草稿 · 尚未发送")}</span>
+              )}
               {brainSlot}
               {/* 🔴 这里**故意不放假按钮**（2026-11-02 会审定案，已删掉一版）。
                *
@@ -1656,10 +1643,10 @@ const Bubble = memo(function Bubble({ item, cwd, index, onDismiss, onPreview, on
  * 跟账单对不上。token 数直接来自 CLI usage 事件，是可核对的原始事实，不需要换算。
  */
 function UsageFooter({ item }: { item: Extract<Item, { kind: "usage" }> }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [open, setOpen] = useState(false);
   const totalTok = item.inTok + item.outTok + item.cacheRead + item.cacheWrite;
-  const secText = item.ms > 0 ? fmtDur(Math.round(item.ms / 1000)) : "";
+  const secText = item.ms > 0 ? fmtDur(Math.round(item.ms / 1000), lang) : "";
   return (
     <div className="mt-2 mb-4 text-[12px] leading-[20px]">
       <div className="flex items-center gap-1 flex-wrap">

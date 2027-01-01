@@ -65,6 +65,7 @@ async function open(engine, options = {}, page) {
     }
     window.savedPanels = {};
     window.turns = [];
+    window.journal = JSON.parse(localStorage.getItem("fixture.journal") || "null");
     window.queries = [];
     window.acks = [];
     window.deliveryReports = [];
@@ -107,6 +108,16 @@ async function open(engine, options = {}, page) {
             const revision = await window.writePanel(args);
             window.savedPanels[args.taskId] = args.raw;
             return revision;
+          case "agent_journal_read": {
+            if (!window.journal) return null;
+            if (window.lateEvent) {
+              window.turns.at(-1).push(window.lateEvent);
+              window.lateEvent = null;
+            }
+            window.pages = (window.pages || 0) + 1;
+            const rows = window.journal.filter(row => row.seq > args.afterSeq);
+            return {entries: rows.slice(0,2), truncated: rows.length > 2};
+          }
           case "agent_turn_receipt":
             window.queries.push(args);
             if (localStorage.getItem("fixture.hold")) return new Promise(resolve => { window.releaseReceipt = resolve; });
@@ -735,7 +746,21 @@ async function measureLongHistory() {
   console.log("long history", JSON.stringify({ms:Date.now()-start,bytes:Buffer.byteLength(raw),nodes:await p.locator("*").count()}));
   assert.equal(await p.getByText("sample-2",{exact:true}).count(),0);
   await send(p,"demo tail");
-  await finish(p,[{kind:"text",text:"demo persisted"}],"ok");
+  // 统计整批真实片段，不用机器相关的耗时阈值判定 CI 结果。
+  const burstMs = await p.evaluate(async () => {
+    const {push} = window.turns.at(-1);
+    const start = performance.now();
+    for (let i=0;i<3000;i++) push({kind:"text",text:"a"});
+    push({kind:"text_done",text:"demo persisted"});
+    while (!document.body.textContent.includes("demo persisted")) {
+      if (performance.now() - start > 10000) throw Error("stream did not settle");
+      await new Promise(requestAnimationFrame);
+    }
+    return performance.now() - start;
+  });
+  console.log("5000 history rows + 3000 deltas", burstMs, "ms");
+  await p.waitForFunction(() => window.savedPanels["demo-claude"]?.includes('"received":3001'));
+  await finish(p,[],"ok");
   await p.waitForFunction(() => window.acks.length === 1);
   const saved = await p.evaluate(async () => JSON.parse((await window.readPanel("demo-claude")).raw));
   assert.deepEqual(saved.slice(0,data.length),data);
@@ -857,7 +882,182 @@ async function checkWorkspaceSafety() {
   console.log("passed pending/hidden terminal archive guards, explicit close and three detached reloads");
 }
 
+async function checkPanelDraft(engine) {
+  const p = await open(engine, {group:true});
+  await send(p, "demo running");
+  const stage = p.getByTestId("turn-stage");
+  const field = editor(p);
+  const draft = "demo 下一条";
+  await stage.filter({hasText:"正在启动"}).waitFor();
+  await field.fill("/");
+  await field.dispatchEvent("keydown", {key:"Enter", isComposing:true});
+  assert.equal(await field.inputValue(), "/");
+  await field.fill(draft);
+  await p.getByTestId("next-turn-draft").waitFor();
+  await field.press("Control+Enter");
+  await field.press("Meta+Enter");
+  await field.dispatchEvent("keydown", { key: "Enter", ctrlKey: true, isComposing: true });
+  assert.equal(await field.inputValue(), draft);
+  // 当前轮次在后台运行，切换任务后草稿各自保留。
+  await p.getByText("other", {exact:true}).first().click();
+  await p.waitForFunction(() => Array.from(document.querySelectorAll("textarea")).some(t => t.offsetWidth && !t.value));
+  await field.fill("demo other draft");
+  await p.getByText("demo running", {exact:true}).first().click();
+  await p.getByTitle("停止这一轮").waitFor();
+  assert.equal(await field.inputValue(), draft);
+  const step = async (event, label) => {
+    await p.evaluate(e => window.turns[0].push(e), event);
+    await stage.filter({hasText:label}).waitFor();
+  };
+  await step({kind:"session"}, "正在等待回复");
+  await step({kind:"thinking", text:"demo thinking"}, "正在思考");
+  await step({kind:"tool_start", name:"Read", id:"a"}, "查看文件");
+  await step({kind:"tool_start", name:"Bash", id:"b"}, "运行命令");
+  await step({kind:"tool_end", id:"b"}, "查看文件");
+  await step({kind:"tool_end", id:"a"}, "正在等待回复");
+  await step({kind:"text", text:"demo answer"}, "正在回复");
+  await finish(p, [], "ok");
+  await p.waitForFunction(() => window.acks.length === 1);
+  assert.equal(await field.inputValue(), draft);
+  assert.equal(await p.evaluate(() => window.turns.length), 1);
+  // 按住快捷键跨过收尾时，自动重复的按键不应发送草稿。
+  await field.dispatchEvent("keydown", {key:"Enter", ctrlKey:true, repeat:true});
+  assert.equal(await field.inputValue(), draft);
+  await field.press("Control+Enter");
+  await p.waitForFunction(() => window.turns.length === 2);
+  assert.equal(await p.evaluate(() => window.turns[1].text), draft);
+  await field.fill("demo keep");
+  await p.getByTitle("停止这一轮").click();
+  await finish(p, [{kind:"text",text:"demo partial"}], "interrupted");
+  await recovery(p).waitFor();
+  assert.equal(await field.inputValue(), "demo keep");
+  assert.equal(await p.evaluate(() => window.turns.length), 2);
+  await p.close();
+  console.log("passed busy draft, explicit dispatch, parallel tools and stop", engine);
+}
+
+async function checkJournalOrdering() {
+  for (const mode of ["reorder", "missing", "tail", "gap", "duplicate", "invalid", "afterDone", "foreign", "conflict"]) {
+    const p = await open("claude");
+    await send(p, "demo journal");
+    await p.evaluate(mode => {
+      const { id, push, release } = window.turns[0];
+      const events = ["甲","乙","丙"].map((text,i) => ({kind:"text",text,seq:i+41}));
+      const done = { kind:"done", status:"ok", seq:44 };
+      const entries = [...events,done].map(event => ({turnId:id,seq:event.seq,event:{...event}}));
+      if (mode === "missing") window.lateEvent = {kind:"text",text:"demo late",seq:45};
+      if (mode === "gap") entries.splice(1,1);
+      if (mode === "invalid") entries[1].event.text = 1;
+      if (mode === "afterDone") entries.push({turnId:id,seq:45,event:{kind:"text",text:"demo late"}});
+      if (mode === "duplicate") entries[1].seq = entries[1].event.seq = 41;
+      if (mode === "foreign") entries[1].turnId = "demo-stale";
+      if (mode === "conflict") entries[3].event.status = "timeout";
+      window.journal = entries;
+      push(events[0]); push(events[0]);
+      if (mode !== "tail") push(events[2]);
+      if (mode === "reorder") push(events[1]);
+      push(done);
+      release({events:3, done});
+    }, mode);
+    await p.waitForFunction(() => window.finished === 1);
+    if (["reorder","missing","tail"].includes(mode)) {
+      await p.waitForFunction(() => window.acks.length === 1);
+      assert.equal(await p.getByText("甲乙丙", {exact:true}).count(), 1);
+      assert.equal(await p.evaluate(() => window.pages), 2);
+      assert.equal(await p.evaluate(() => window.deliveryReports.length), 0);
+    } else {
+      await recovery(p).waitFor();
+      assert.equal(await p.getByText("甲丙", {exact:true}).count(), 1);
+      assert.equal(await p.evaluate(() => window.acks.length), 0);
+    }
+    assert.equal(await p.evaluate(() => window.turns.length), 1);
+    await p.close();
+  }
+  console.log("passed reordered, duplicate, missing, paged, malformed, foreign and conflicting events");
+}
+
+async function checkColdJournal() {
+  for (const mode of ["ok", "conflict", "short", "timeout", "noDone"]) {
+    const p = await open("claude");
+    await send(p, "demo restore");
+    await p.evaluate(mode => {
+      const {id, push} = window.turns[0];
+      push({kind:"text", text:"demo local", seq:11});
+      const status = ["timeout","noDone"].includes(mode) ? "timeout" : "ok";
+      const events = [{kind:"text",text:"demo local"}, {kind:"text",text:" complete"},
+        {kind:"done", status:mode === "conflict" ? "timeout" : status}];
+      if (mode === "noDone") events.pop();
+      if (mode === "short") events.splice(0,1);
+      localStorage.setItem("fixture.journal", JSON.stringify(events.map((event,i) =>
+        ({turnId:id, seq:i+11, event}))));
+      localStorage.setItem("fixture.receipt", JSON.stringify({events:2,done:{kind:"done",status}}));
+    }, mode);
+    await p.waitForFunction(() => window.savedPanels["demo-claude"]?.includes("demo local"));
+    await p.reload();
+    await p.getByTestId("resume-session").click();
+    if (mode === "ok") {
+      await p.waitForFunction(() => window.acks.length === 1);
+      await p.getByText("demo local complete", {exact:true}).waitFor();
+      assert.equal(await p.evaluate(() => window.deliveryReports.length), 0);
+    } else if (mode === "timeout") {
+      await p.getByText("demo local complete", {exact:true}).waitFor();
+      await p.waitForFunction(() => window.savedPanels["demo-claude"]?.includes('"status":"timeout"'));
+      const gap = await p.evaluate(() => JSON.parse(window.savedPanels["demo-claude"])[0].gap);
+      assert.equal(gap.received, 2);
+      assert.equal(gap.uncertain, false);
+      assert.equal(await p.evaluate(() => window.acks.length), 0);
+    } else {
+      await p.waitForFunction(() => window.savedPanels["demo-claude"]?.includes('"uncertain":true'));
+      await p.getByText("demo local", {exact:true}).waitFor();
+      assert.equal(await p.evaluate(() => window.acks.length), 0);
+    }
+    assert.equal(await p.evaluate(() => window.turns.length), 0);
+    await p.close();
+  }
+  console.log("passed cold journal recovery without false reports, conflicting or short logs keep local text");
+}
+
+async function checkTimeoutStage() {
+  for (const replay of [false,true]) {
+    const p = await open("codex");
+    await send(p, "demo tools");
+    await p.evaluate(replay => {
+      const {id, push, release} = window.turns[0];
+      const events = [
+        {kind:"tool_start",name:"Read",id:"demo-a",seq:1},
+        {kind:"tool_start",name:"Bash",id:"demo-b",seq:2},
+        {kind:"tool_end",id:"demo-b",output:"demo",seq:3},
+      ];
+      const done = {kind:"done",status:"timeout",seq:4};
+      window.journal = [...events,done].map(event => ({turnId:id,seq:event.seq,event}));
+      for (const ev of events.slice(replay ? 1 : 0)) push(ev);
+      push(done);
+      release({events:3,done});
+    },replay);
+    await p.getByText("上轮在使用工具时超时", {exact:true}).waitFor();
+    await p.close();
+  }
+  console.log("passed parallel tool timeout live and after journal replay");
+}
+
+async function checkPanelSmoke() {
+  await checkPanelDraft("claude");
+  await checkPanelDraft("codex");
+  await checkJournalOrdering();
+  await checkColdJournal();
+  await checkTimeoutStage();
+  await checkDoneOrdering();
+  assert.deepEqual(errors, []);
+}
+
 try {
+  await checkPanelSmoke();
+  if (!process.argv.includes("--chat-smoke")) await checkAll();
+} finally {
+  await browser.close();
+}
+
+async function checkAll() {
   await measureLongHistory();
   await checkNativeConflict();
   await checkRepairDraft();
@@ -887,7 +1087,6 @@ try {
   await checkFullStartupAndLateReceipt();
   await checkPanelMigration();
   await checkPanelRecovery();
-  await checkDoneOrdering();
   const long = await open("claude");
   await send(long, "demo first");
   await finish(long, [{ kind: "text_done", text: "demo earlier report" }], "ok");
@@ -1000,7 +1199,8 @@ try {
   assert.deepEqual(await panel.evaluate(() => window.turns.map((t) => [t.cmd, t.task])), [["claude_send", "demo-claude"]]);
   await panel.getByTitle("停止这一轮").click();
   await panel.evaluate(() => window.turns[0].push({ kind: "done", status: "interrupted" }));
-  assert.equal(await editor(panel).isDisabled(), true);
+  assert.equal(await editor(panel).isDisabled(), false);
+  await panel.getByTitle("停止这一轮").waitFor();
   await finish(panel, [], null);
   assert.match(await recovery(panel).innerText(), /已中断/);
   assert.equal(await panel.evaluate(() => window.stops), 1);
@@ -1270,6 +1470,4 @@ try {
   await checkCrashRecovery();
   assert.deepEqual(errors, []);
   console.log("passed malformed archive protection and explicit engine choice");
-} finally {
-  await browser.close();
 }

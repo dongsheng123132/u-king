@@ -3,6 +3,15 @@ export const panels: Record<string, string> = {
   "回看较早输出（也可在终端内滚动鼠标滚轮）": "View earlier output (you can also scroll the mouse wheel in the terminal)",
   "回看较早输出": "View earlier output",
   "回到最新输出": "Jump to latest output",
+  "可以先写下一条，等本轮结束后手动发送": "Draft your next message and send it when this turn ends",
+  "草稿 · 尚未发送": "Draft · Not sent",
+  "正在启动": "Starting",
+  "正在等待回复": "Waiting for a reply",
+  "正在使用工具 · {name}": "Using a tool · {name}",
+  "正在思考": "Thinking",
+  "正在回复": "Replying",
+  "已用 {d}": "Elapsed {d}",
+  "已有 {d} 没有新进展，可停止本轮": "No progress for {d}. You can stop this turn.",
   // ChatPanel.tsx —— 任务对话面板
   "{agent} 退出码 {code}": "{agent} exit code {code}",
   "⚠️ 对话失败：{msg}\n（多半是 {agent} 没接驱动 / 没装。点上方「去配驱动」一键修。）":
